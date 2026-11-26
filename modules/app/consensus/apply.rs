@@ -1183,7 +1183,7 @@ unsafe fn emit_committed_entry(s: &mut Apply, sys: &SyscallTable, slot_idx: usiz
     // ok` (durable-but-not-yet-applied) and `[raft] prop` (proposed-
     // but-not-yet-committed). Fires once per applied entry regardless
     // of which downstream ports are wired. Debug level: per-entry
-    // hot-path syscall (test harnesses opt in via RUST_LOG=debug).
+    // hot-path syscall (test harnesses opt in via FLUXOR_LOG=debug).
     dev_log(sys, 4, b"[apply] ok".as_ptr(), 10);
     release_pending(&mut s.pending[slot_idx], sys);
     true
