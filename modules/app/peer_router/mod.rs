@@ -37,12 +37,6 @@
 //!                         partition_id)
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other clustor modules and the \
-              host tests"
-)]
 
 use core::ffi::c_void;
 
@@ -52,16 +46,16 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/log_fmt.rs"]
-mod log_fmt;
+pub mod log_fmt;
 #[path = "../../common/peer_policy.rs"]
-mod peer_policy;
+pub mod peer_policy;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 #[path = "../../common/wire_channels.rs"]
-mod wire_channels;
+pub mod wire_channels;
 
 mod close_owed;
 mod inbound_gate;
@@ -302,7 +296,6 @@ const NMSG_CLOSED: u8 = net_proto::MSG_CLOSED;
 const NMSG_PEER: u8 = net_proto::MSG_PEER;
 const NMSG_HORIZON: u8 = stream_cursor::MSG_CURSOR_HORIZON;
 const NMSG_RESUMED: u8 = stream_cursor::MSG_CURSOR_RESUMED;
-const NMSG_BOUND: u8 = net_proto::MSG_BOUND;
 const NMSG_CONNOK: u8 = net_proto::MSG_CONNECTED;
 
 const NCMD_BIND: u8 = net_proto::CMD_BIND;
@@ -331,6 +324,10 @@ struct Conn {
     bound_ms: u64,
     /// Since when a claim has been held in `frag` (see `claim_held`).
     claim_at: u64,
+    /// The `wire::PEER_CHECK_*` bits `MSG_PEER_IDENTITY` reported ran on
+    /// this connection, valid only while `tls_verified`; the re-keyed
+    /// record on `client_identity` carries the same.
+    checks: u32,
     /// Transport connection id (NetProto u16 LE on the wire), and the
     /// session generation its completion carried (0: none).
     conn_id: u16,
@@ -340,9 +337,10 @@ struct Conn {
     outbound: bool,   // we initiated
     identified: bool, // identity handshake complete
     /// True once `MSG_PEER_IDENTITY` from the TLS layer reported an
-    /// established peer credential on this connection: the chain
-    /// reached a configured anchor and the peer proved possession of
-    /// the key. It does NOT say which replica the peer is: the
+    /// established peer credential on this connection: the peer proved
+    /// possession of the key, and the key was authenticated by a chain
+    /// to a configured anchor or by a configured pin. It does NOT say
+    /// which replica the peer is: the
     /// transport has no notion of a replica id, so
     /// `MSG_PEER_IDENTITY` carries none. What it buys is `peer_fp`:
     /// a plaintext claim of a replica id is refused when another
@@ -397,6 +395,7 @@ impl Conn {
             identity_seen: false,
             claim_held: false,
             claim_at: 0,
+            checks: 0,
             identity_forwarded: false,
             peer_fp: [0; PEER_FP_MAX],
             peer_fp_len: 0,
@@ -430,20 +429,6 @@ struct PeerAddr {
     /// so the existing redial path re-establishes it. Set on identity and on
     /// every received peer frame; meaningless while `!connected`.
     last_rx_ms: u64,
-}
-
-impl PeerAddr {
-    const fn empty() -> Self {
-        Self {
-            authority: [0; PEER_AUTHORITY_MAX],
-            authority_len: 0,
-            port: 0,
-            configured: false,
-            connected: false,
-            last_attempt_ms: 0,
-            last_rx_ms: 0,
-        }
-    }
 }
 
 #[repr(C)]
@@ -660,10 +645,6 @@ fluxor_rt::module_facts! {
     state: ModuleState,
     records: [in 3 CLIENT_RESP_ACCEPTS_RECORD = abi::CHANNEL_BUFFER_SIZE],
 }
-
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
@@ -957,6 +938,7 @@ unsafe fn drain_tls_identity(s: &mut ModuleState, sys: &SyscallTable, now: u64) 
             conn_id: id.conn_id(),
             generation: id.generation(),
             verified: id.is_established() && fp_len > 0,
+            checks: id.flags,
             fp: [0u8; PEER_FP_MAX],
             fp_len: fp_len as u8,
             not_after: id.not_after,
@@ -1120,6 +1102,7 @@ unsafe fn adopt_report(
         let c = &mut s.conns[slot];
         c.identified = false;
         c.tls_verified = false;
+        c.checks = 0;
         c.peer_fp_len = 0;
         c.principal_len = 0;
         dev_log(sys, 2, b"[pr] tls unverified".as_ptr(), 19);
@@ -1127,6 +1110,7 @@ unsafe fn adopt_report(
     }
     let c = &mut s.conns[slot];
     c.tls_verified = true;
+    c.checks = report.checks;
     c.peer_fp = report.fp;
     c.peer_fp_len = report.fp_len;
     c.principal = report.principal;
@@ -1168,7 +1152,7 @@ unsafe fn forward_identity(s: &mut ModuleState, sys: &SyscallTable, slot: usize)
     let c = &s.conns[slot];
     let fp = c.tls_verified.then(|| &c.peer_fp[..c.peer_fp_len as usize]);
     let mut payload = [0u8; wire::PEER_IDENTITY_HDR + wire::PEER_IDENTITY_FP_MAX];
-    let len = wire::encode_peer_identity(&mut payload, slot as u32, fp, c.not_after);
+    let len = wire::encode_peer_identity(&mut payload, slot as u32, fp, c.checks, c.not_after);
     if !wire_channels::writable(sys, s.client_identity)
         || wire_channels::channel_write_msg(
             sys,
@@ -1195,7 +1179,7 @@ unsafe fn flush_revokes(s: &mut ModuleState, sys: &SyscallTable) {
     let mut sent = 0;
     while sent < n && wire_channels::writable(sys, s.client_identity) {
         let mut payload = [0u8; wire::PEER_IDENTITY_HDR];
-        let len = wire::encode_peer_identity(&mut payload, u32::from(s.revokes[sent]), None, 0);
+        let len = wire::encode_peer_identity(&mut payload, u32::from(s.revokes[sent]), None, 0, 0);
         if wire_channels::channel_write_msg(
             sys,
             s.client_identity,
@@ -1503,7 +1487,7 @@ unsafe fn connect_peers(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
     }
 }
 
-/// Ask the transport to close a connection (best-effort) so its fd is freed.
+/// Ask the transport to close a connection (best-effort) so its file is freed.
 ///
 /// # Safety
 ///

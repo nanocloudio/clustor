@@ -162,6 +162,8 @@ rate_class_default = "transaction"
 max_record = 256
 
 [observability]
-# Admission counters from the throttle component. Surface/codec
-# publish flow on data ports, not telemetry.
-metrics = ["requests_admitted", "requests_rejected"]
+# Admission counters from the throttle component, and the surface's
+# counted losses: responses dropped while the retry slot was held, and
+# replies discarded because their `client_requests` producers read none.
+# Surface/codec flow itself is published on data ports, not telemetry.
+metrics = ["requests_admitted", "requests_rejected", "responses_dropped", "client_replies_discarded"]

@@ -60,11 +60,6 @@
 //!   control-plane state, change Raft semantics, alter durability, or
 //!   widen the read-gate predicate.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface so single-module rustc invocations see unused items"
-)]
-
 // ── Public surface constants ───────────────────────────────────────────────
 
 /// Maximum size of an opaque command body proposed through Clustor.

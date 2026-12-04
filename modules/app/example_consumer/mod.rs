@@ -32,12 +32,6 @@
 //! unit-test correct.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other clustor modules and the \
-              host tests"
-)]
 
 use core::ffi::c_void;
 
@@ -47,15 +41,15 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 #[path = "../../common/wire_channels.rs"]
-mod wire_channels;
+pub mod wire_channels;
 
 #[path = "../../common/replica_facade.rs"]
-mod replica_facade;
+pub mod replica_facade;
 
 #[path = "../../common/wal_frame.rs"]
-mod wal_frame;
+pub mod wal_frame;
 
 use replica_facade::{CommitOrderError, CommittedSubscriber};
 
@@ -98,10 +92,6 @@ struct ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_new"]

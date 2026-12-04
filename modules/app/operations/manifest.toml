@@ -30,7 +30,7 @@ hardware_targets = ["bcm2712", "linux"]
 
 # Pulls the kernel-scope step-time histogram over the monitor contract
 # (`STEP_HISTOGRAM_QUERY`), which takes the `monitor` grant. Without it the
-# kernel refuses the call (`EACCES`) and the step histogram is empty.
+# kernel refuses the call (`DENIED`) and the step histogram is empty.
 #
 # `monitor` is a node privilege, which a workload may not hold: a tenant
 # graph (and the clustor-directory stacks) runs `operations_tenant`, this

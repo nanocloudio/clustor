@@ -19,11 +19,6 @@
 //!
 //! Pure, `no_std`, allocation-free.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-mounted core; each consumer uses a subset"
-)]
-
 /// Checks held at once. A full table leaves further checks in their
 /// channel.
 pub const MAX_CHECKS: usize = 8;

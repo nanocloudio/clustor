@@ -66,10 +66,6 @@ path = "src/lib.rs"
 unsafe_code               = "forbid"
 unused_must_use           = "deny"
 elided_lifetimes_in_paths = "warn"
-# `replica_facade.rs` is mounted as the cargo-crate lib and as a
-# `#[path]` include from each PIC module. Different consumers use
-# different subsets; the unused-elsewhere helpers must stay public.
-dead_code                 = "allow"
 
 [lints.clippy]
 all      = { level = "deny",  priority = -1 }

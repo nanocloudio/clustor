@@ -171,6 +171,10 @@ pub const SR_ST_GRANT_INVALID: u8 = 12;
 pub const SR_ST_RESERVATION_BEHIND: u8 = 13;
 /// MIRROR_MARK or COUNTER_FLOOR moving a monotone horizon backwards.
 pub const SR_ST_MIRROR_REGRESSION: u8 = 14;
+/// ACTIVATE of a standby whose lease lapsed: its last MIRROR_MARK carried
+/// a non-zero `lease_ms` and more than that has passed since, unrenewed,
+/// so the primary may have resumed writing under the mirrored counters.
+pub const SR_ST_LEASE_LAPSED: u8 = 15;
 
 // ── Deterministic timing ────────────────────────────────────────────
 
@@ -222,6 +226,7 @@ pub const SR_CONTEXT_DIGEST: usize = 32;
 //   UNBIND           [sid:16][epoch:4]
 //   RECOVERY_MARK    [recovery_epoch:4]
 //   MIRROR_MARK      [sid:16][epoch:4][mirror_epoch:8][mirror_generation:8]
+//                    [lease_ms:4]
 //   KEY_PUT_BOUND    [sid:16][epoch:4][ttl_ms:4][ctx:32][blob_len:2][blob..]
 //   GRANT_TRANSFER   [sid:16][epoch:4][dest_host:16][dest_anchor:8]
 //                    [target_epoch:4][ttl_ms:4]
@@ -240,7 +245,7 @@ pub const SR_FENCE_CONFIRM_LEN: usize = SR_FENCE_LEN + 4;
 pub const SR_ACTIVATE_LEN: usize = 1 + SR_SESSION_ID + 4 + SR_PEER_ID + 4;
 pub const SR_UNBIND_LEN: usize = 1 + SR_SESSION_ID + 4;
 pub const SR_RECOVERY_MARK_LEN: usize = 1 + 4;
-pub const SR_MIRROR_MARK_LEN: usize = 1 + SR_SESSION_ID + 4 + 8 + 8;
+pub const SR_MIRROR_MARK_LEN: usize = 1 + SR_SESSION_ID + 4 + 8 + 8 + 4;
 pub const SR_KEY_PUT_BOUND_HDR: usize = 1 + SR_SESSION_ID + 4 + 4 + SR_CONTEXT_DIGEST + 2;
 pub const SR_GRANT_TRANSFER_LEN: usize = 1 + SR_SESSION_ID + 4 + SR_HOST_ID + SR_PEER_ID + 4 + 4;
 pub const SR_CONSUME_TRANSFER_LEN: usize =
@@ -258,7 +263,8 @@ pub const SR_MAX_CMD: usize = SR_KEY_PUT_BOUND_HDR + SR_MAX_WRAPPED_KEY;
 /// RESERVE → (block
 /// start, block len); RX_FLOOR → (committed floor, 0); RECOVERY_MARK →
 /// (voided-session count, new recovery epoch); FENCE_* → (fence state,
-/// generation); ACTIVATE → (the generation consumed, 0); MIRROR_MARK →
+/// generation); ACTIVATE → (the generation consumed, counter 0's granted
+/// high-water: the floor the new emitter resumes above); MIRROR_MARK →
 /// (committed mirror epoch, committed mirror generation); GRANT_TRANSFER
 /// → (grant id, ttl_ms); CONSUME_TRANSFER → (grant id, key length);
 /// COUNTER_FLOOR → (committed floor, granted high-water); otherwise zero.
@@ -542,12 +548,17 @@ pub fn build_recovery_mark(dst: &mut [u8], recovery_epoch: u32) -> usize {
     SR_RECOVERY_MARK_LEN
 }
 
+/// `lease_ms` is the standby's lease: how long after this mark the session
+/// may still be activated onto it (0: no lease, the counter is granted).
+/// A standby renews only on a delta heard from the primary, so a mark that
+/// stops renewing is a standby that stopped hearing.
 pub fn build_mirror_mark(
     dst: &mut [u8],
     sid: &[u8; SR_SESSION_ID],
     epoch: u32,
     mirror_epoch: u64,
     mirror_generation: u64,
+    lease_ms: u32,
 ) -> usize {
     if dst.len() < SR_MIRROR_MARK_LEN {
         return 0;
@@ -555,6 +566,7 @@ pub fn build_mirror_mark(
     let o = put_common(dst, SR_OP_MIRROR_MARK, sid, epoch);
     dst[o..o + 8].copy_from_slice(&mirror_epoch.to_le_bytes());
     dst[o + 8..o + 16].copy_from_slice(&mirror_generation.to_le_bytes());
+    dst[o + 16..o + 20].copy_from_slice(&lease_ms.to_le_bytes());
     SR_MIRROR_MARK_LEN
 }
 
@@ -684,6 +696,11 @@ pub struct SessionSlot {
     /// Committed mirror horizon (MIRROR_MARK), monotone.
     pub mirror_epoch: u64,
     pub mirror_generation: u64,
+    /// The standby's lease the last MIRROR_MARK carried (0: none), and
+    /// the logical time of that mark. ACTIVATE is refused once
+    /// `marked_ms + lease_ms` is behind logical time.
+    pub lease_ms: u32,
+    pub marked_ms: u64,
     /// Outstanding transfer grant (when `grant_live`).
     pub grant_id: u64,
     /// Generation of the grant's expiry deadline (bumped per grant).
@@ -719,6 +736,8 @@ impl SessionSlot {
             key_ctx: [0; SR_CONTEXT_DIGEST],
             mirror_epoch: 0,
             mirror_generation: 0,
+            lease_ms: 0,
+            marked_ms: 0,
             grant_id: 0,
             grant_gen: 0,
             grant_dest_host: [0; SR_HOST_ID],
@@ -785,6 +804,8 @@ impl SessionSlot {
         dst[180..188].copy_from_slice(&self.grant_gen.to_le_bytes());
         dst[188..220].copy_from_slice(&self.key_ctx);
         dst[220..300].copy_from_slice(&self.key);
+        dst[300..304].copy_from_slice(&self.lease_ms.to_le_bytes());
+        dst[304..312].copy_from_slice(&self.marked_ms.to_le_bytes());
     }
 
     fn u64_at(src: &[u8], o: usize) -> u64 {
@@ -845,6 +866,8 @@ impl SessionSlot {
         s.grant_gen = Self::u64_at(src, 180);
         s.key_ctx.copy_from_slice(&src[188..220]);
         s.key.copy_from_slice(&src[220..300]);
+        s.lease_ms = Self::u32_at(src, 300);
+        s.marked_ms = Self::u64_at(src, 304);
         Some(s)
     }
 }
@@ -1470,6 +1493,7 @@ impl<const N: usize, const D: usize> SessionRegistry<N, D> {
         let Some(i) = self.find(&sid) else {
             return Self::reply_err(SR_OP_ACTIVATE, &sid, 0, SR_ST_UNKNOWN_SESSION);
         };
+        let now_ms = self.timing.logical_now_ms();
         let slot = &mut self.slots[i];
         // Only a session that declared the class has a fenced takeover,
         // and a takeover changes the anchor.
@@ -1484,6 +1508,12 @@ impl<const N: usize, const D: usize> SessionRegistry<N, D> {
         }
         if fence_gen == 0 || fence_gen != slot.fence_gen {
             return Self::reply_err(SR_OP_ACTIVATE, &sid, slot.epoch, SR_ST_FENCE_STALE);
+        }
+        // A leased standby that stopped renewing stopped hearing its
+        // primary, which resumes writing once the lease is out: the
+        // mirrored counters are no longer the standby's to emit under.
+        if slot.lease_ms != 0 && now_ms > slot.marked_ms.saturating_add(u64::from(slot.lease_ms)) {
+            return Self::reply_err(SR_OP_ACTIVATE, &sid, slot.epoch, SR_ST_LEASE_LAPSED);
         }
         if (slot.flags & SR_BIND_COUNTER_FLOOR_GATED) != 0 {
             // The standby must have mirrored every granted block: a
@@ -1510,7 +1540,18 @@ impl<const N: usize, const D: usize> SessionRegistry<N, D> {
         slot.fence_state = SR_FENCE_NONE;
         slot.fence_target = [0; SR_PEER_ID];
         slot.fence_gen = 0;
-        Self::reply_ok(SR_OP_ACTIVATE, &sid, new_epoch, u64::from(fence_gen), 0)
+        // The lease is spent with the activation it admitted.
+        slot.lease_ms = 0;
+        slot.marked_ms = 0;
+        // `b`: the end of every block ever granted on the send counter,
+        // the floor the coordinator hands the new emitter.
+        Self::reply_ok(
+            SR_OP_ACTIVATE,
+            &sid,
+            new_epoch,
+            u64::from(fence_gen),
+            slot.high_water[0],
+        )
     }
 
     fn apply_unbind(&mut self, body: &[u8]) -> SessionReply {
@@ -1585,24 +1626,29 @@ impl<const N: usize, const D: usize> SessionRegistry<N, D> {
 
     /// Committed mirror horizon: `(mirror_epoch, mirror_generation)` is
     /// monotone in lexicographic order; an equal mark is an idempotent
-    /// retry, a lower one a regression. The reply exposes the committed
-    /// pair.
+    /// retry, a lower one a regression. The mark also renews the standby's
+    /// lease (`lease_ms`, from the logical time of this mark). The reply
+    /// exposes the committed pair.
     fn apply_mirror_mark(&mut self, body: &[u8]) -> SessionReply {
         let Some((sid, epoch)) = Self::common(body, SR_MIRROR_MARK_LEN) else {
             return SessionReply::fail(SR_OP_MIRROR_MARK, SR_ST_MALFORMED);
         };
         let mirror_epoch = SessionSlot::u64_at(body, 21);
         let mirror_generation = SessionSlot::u64_at(body, 29);
+        let lease_ms = SessionSlot::u32_at(body, 37);
         let i = match self.slot_at_epoch(SR_OP_MIRROR_MARK, &sid, epoch) {
             Ok(i) => i,
             Err(r) => return r,
         };
+        let now_ms = self.timing.logical_now_ms();
         let slot = &mut self.slots[i];
         if (mirror_epoch, mirror_generation) < (slot.mirror_epoch, slot.mirror_generation) {
             return Self::reply_err(SR_OP_MIRROR_MARK, &sid, slot.epoch, SR_ST_MIRROR_REGRESSION);
         }
         slot.mirror_epoch = mirror_epoch;
         slot.mirror_generation = mirror_generation;
+        slot.lease_ms = lease_ms;
+        slot.marked_ms = now_ms;
         Self::reply_ok(
             SR_OP_MIRROR_MARK,
             &sid,
@@ -2042,7 +2088,7 @@ impl<const N: usize, const D: usize> SessionRegistry<N, D> {
 }
 
 /// Per-slot snapshot record length (see `SessionSlot::encode`).
-pub const SR_SLOT_SNAP_LEN: usize = 300;
+pub const SR_SLOT_SNAP_LEN: usize = 312;
 /// A streamed record: `[slot:u32]` plus the slot record.
 pub const SR_SNAP_RECORD_LEN: usize = 4 + SR_SLOT_SNAP_LEN;
 /// The registry header of a streamed snapshot.

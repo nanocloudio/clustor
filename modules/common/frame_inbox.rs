@@ -93,6 +93,12 @@ pub struct Inbox {
     pub arena_exhausted: u32,
 }
 
+impl Default for Inbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Inbox {
     pub const fn new() -> Self {
         Self {

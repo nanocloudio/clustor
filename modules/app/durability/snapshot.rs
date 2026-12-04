@@ -25,8 +25,9 @@ use super::{fs_step, sealed};
 use fs_step::{later, Io};
 
 use crate::abi::contracts::storage::fs::seek;
+
+use fluxor_abi::answer;
 const FS_OPEN: u32 = crate::abi::registry::fs::OPEN;
-const FS_READ: u32 = crate::abi::registry::fs::READ;
 const FS_SEEK: u32 = crate::abi::registry::fs::SEEK;
 const FS_WRITE: u32 = crate::abi::registry::fs::WRITE;
 const FS_FSYNC: u32 = crate::abi::registry::fs::FSYNC;
@@ -58,13 +59,6 @@ const NAME_FENCE_STRICT: u8 = 1;
 const NAME_FENCE_UNPROBED: u8 = 0;
 const NAME_FENCE_PRESENT: u8 = 1;
 const NAME_FENCE_ABSENT: u8 = 2;
-/// Non-blocking fs (`fs_step`): `EAGAIN` (nothing moved, ask again) and
-/// `EINPROGRESS` (taken, re-ask the same request) are never failures —
-/// in particular never the in-memory-graph case, or we'd signal an install
-/// (and let raft compact the WAL) against a manifest that never landed.
-/// Every sequence below keeps its request in `Snapshot` and resumes it.
-const FS_E_INPROGRESS: i32 = fs_step::E_INPROGRESS;
-const FS_E_NOENT: i32 = fs_step::E_NOENT;
 
 /// How a resumable fs sequence stands after one step's asks.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -139,17 +133,6 @@ const BOOT_EMIT: u8 = 2;
 const BOOT_SIGNAL: u8 = 3;
 /// Restore finished (or nothing to restore) — wal replay may proceed.
 const BOOT_DONE: u8 = 4;
-/// "No FS provider at all" errnos (ENODEV / ENOSYS). ONLY these justify
-/// the in-memory-graph install path: any other open/write failure (EIO,
-/// ENOSPC, E_AGAIN…) means an FS exists but the artefact did not land,
-/// and signalling an install would let raft compact the WAL against a
-/// snapshot that is not on disk.
-const FS_E_NODEV: i32 = -19;
-const FS_E_NOSYS: i32 = -38;
-/// The kernel refusing the call outright: this module holds no `fs` grant.
-/// Distinct from ENODEV/ENOSYS, which say the device or the op is absent —
-/// a refusal says the module may not ask, and no retry will change that.
-const FS_E_ACCES: i32 = -13;
 
 /// Longest path this file builds: the `wal_dir` directory, its `/`, and
 /// the longest name placed in it (`p<NNNN>_snap_<NNNNNNNN>.bin`, 23
@@ -402,11 +385,11 @@ pub struct Snapshot {
     install_had_fs: bool,
     /// `fs` refused this module, said once. A refusal is permanent — the
     /// build's grant set does not carry `fs` — but it arrives as just
-    /// another negative fd, so every caller here treats it as a failure to
+    /// another negative file, so every caller here treats it as a failure to
     /// retry. Retrying is harmless; being silent about it is not.
     fs_refused_logged: bool,
-    /// Open write fd of a snapshot being streamed, or -1.
-    wfd: i32,
+    /// Open write file of a snapshot being streamed, or -1.
+    wfile: i32,
     /// Bytes of body written so far through `snap_append`.
     wbody: u32,
     /// Identity of the snapshot being streamed, for the final header,
@@ -540,7 +523,7 @@ pub struct Snapshot {
     rs_index: Index,
     rs_total: u64,
     rs_off: u64,
-    rs_fd: i32,
+    rs_file: i32,
     rs_ticks: u32,
     rs_held: u16,
     rs_reader: ChunkReader,
@@ -604,7 +587,7 @@ pub struct Snapshot {
     p_index: Index,
     p_mslot: u8,
     p_slot: u8,
-    p_fd: i32,
+    p_file: i32,
     p_seeked: bool,
     p_moved: u8,
     p_got: u8,
@@ -619,7 +602,7 @@ pub struct Snapshot {
     ul_queued: Index,
     /// Export of the stored body to peers (`EX_*`).
     ex_phase: u8,
-    ex_fd: i32,
+    ex_file: i32,
     ex_seeked: bool,
     ex_sealed: bool,
     ex_term: Term,
@@ -636,7 +619,7 @@ pub struct Snapshot {
     /// Boot pointer collection: next slot (2 = the flat record), its
     /// descriptor, bytes, buffer, and what was found.
     bp_slot: u8,
-    bp_fd: i32,
+    bp_file: i32,
     bp_got: u8,
     bp_buf: [u8; SNAP_PTR_SIZE],
     bp_found: [(u64, Index); SNAP_PTR_SLOTS],
@@ -644,7 +627,7 @@ pub struct Snapshot {
     bp_flat: Option<Index>,
     /// Boot load of the candidate snapshot (`BL_*`).
     bl_phase: u8,
-    bl_fd: i32,
+    bl_file: i32,
     bl_got: u32,
     bl_seeked: bool,
     bl_hdr: [u8; SNAP_HDR_LEN],
@@ -738,7 +721,7 @@ pub unsafe fn init(s: &mut Snapshot) {
     s.install_had_fs = false;
     s.capture_had_fs = false;
     s.fs_refused_logged = false;
-    s.wfd = -1;
+    s.wfile = -1;
     s.wbody = 0;
     s.wterm = 0;
     s.windex = 0;
@@ -785,7 +768,7 @@ pub unsafe fn init(s: &mut Snapshot) {
     s.in_app_ack = -1;
     s.rs_phase = RS_IDLE;
     s.rs_install = false;
-    s.rs_fd = -1;
+    s.rs_file = -1;
     s.rs_held = 0;
     s.rs_reader = ChunkReader::new(0, 0, wire::Membership::default());
     s.pi_signal_owed = false;
@@ -818,7 +801,7 @@ pub unsafe fn init(s: &mut Snapshot) {
     s.p_index = 0;
     s.p_mslot = 0;
     s.p_slot = 0;
-    s.p_fd = -1;
+    s.p_file = -1;
     s.p_seeked = false;
     s.p_moved = 0;
     s.p_got = 0;
@@ -830,7 +813,7 @@ pub unsafe fn init(s: &mut Snapshot) {
     s.ul_taken = false;
     s.ul_queued = 0;
     s.ex_phase = EX_IDLE;
-    s.ex_fd = -1;
+    s.ex_file = -1;
     s.ex_seeked = false;
     s.ex_sealed = false;
     s.ex_term = 0;
@@ -843,14 +826,14 @@ pub unsafe fn init(s: &mut Snapshot) {
     s.rs_seeked = false;
     s.rs_got = 0;
     s.bp_slot = 0;
-    s.bp_fd = -1;
+    s.bp_file = -1;
     s.bp_got = 0;
     s.bp_buf = [0; SNAP_PTR_SIZE];
     s.bp_found = [(0, 0); SNAP_PTR_SLOTS];
     s.bp_count = 0;
     s.bp_flat = None;
     s.bl_phase = BL_OPEN;
-    s.bl_fd = -1;
+    s.bl_file = -1;
     s.bl_got = 0;
     s.bl_seeked = false;
     s.bl_hdr = [0; SNAP_HDR_LEN];
@@ -1019,7 +1002,7 @@ impl ChunkReader {
     }
 }
 
-/// Read and open the next chunk from `fd` into `seal_buf`, resumably:
+/// Read and open the next chunk from `file` into `seal_buf`, resumably:
 /// `*got` is how much of the chunk has been read, and `Ok(None)` means
 /// the rest moves on a later step (call again with the same `got`).
 /// `Ok(Some(c))` is the plaintext length (at `seal_buf[40..]`).
@@ -1029,14 +1012,14 @@ impl ChunkReader {
 unsafe fn read_chunk(
     s: &mut Snapshot,
     sys: &SyscallTable,
-    fd: i32,
+    file: i32,
     r: &mut ChunkReader,
     got: &mut u32,
 ) -> Result<Option<usize>, ChunkErr> {
     let hl = sealed::SNAP_HDR_LEN;
     let mut n = *got as usize;
     if n < hl {
-        let io = fs_step::read_into(sys.provider_call, fd, s.seal_buf.as_mut_ptr(), hl, &mut n);
+        let io = fs_step::read_into(sys.provider_call, file, s.seal_buf.as_mut_ptr(), hl, &mut n);
         *got = n as u32;
         match io {
             Io::Later => return Ok(None),
@@ -1055,7 +1038,7 @@ unsafe fn read_chunk(
     let total = hl + c + sealed::TAG_LEN;
     let io = fs_step::read_into(
         sys.provider_call,
-        fd,
+        file,
         s.seal_buf.as_mut_ptr(),
         total,
         &mut n,
@@ -1403,7 +1386,7 @@ pub unsafe fn step(s: &mut Snapshot, sys: &SyscallTable) -> bool {
                 // Strict in-order accumulation, streamed straight to
                 // the snapshot file: a captured body is bounded by the
                 // filesystem, not by module state. An install in flight
-                // owns the single write fd, so a capture that collides
+                // owns the single write file, so a capture that collides
                 // with one is abandoned and the next rotation re-fires.
                 let expected = s.app_body_len as usize;
                 let start_ok = if offset == 0 {
@@ -1712,7 +1695,7 @@ unsafe fn ingest_install_chunk(s: &mut Snapshot, sys: &SyscallTable, plen: usize
         }
         if !started && had_fs {
             // FS present but the open failed (provider still
-            // initialising, ENOSPC, …). Leave the install inactive; the
+            // initialising, NO_SPACE, …). Leave the install inactive; the
             // leader re-sends from offset 0.
             s.in_progress_active = false;
             dev_log(sys, 3, b"[snap] open fail".as_ptr(), 16);
@@ -1731,7 +1714,7 @@ unsafe fn ingest_install_chunk(s: &mut Snapshot, sys: &SyscallTable, plen: usize
     // Stream the chunk straight to the file. The bytes are queued and
     // written as the provider takes them (a short write resumes after what
     // moved; the snapshot's inputs are held until it has). A refused write
-    // aborts the install (snap_append closes the fd); the leader re-sends
+    // aborts the install (snap_append closes the file); the leader re-sends
     // from offset 0 and `restart` opens a fresh file.
     if body_len > 0 && s.install_had_fs {
         if s.w_for != OWNER_INSTALL || !snap_append(s, sys, hdr_len, body_len) {
@@ -1898,7 +1881,7 @@ unsafe fn capture_done(s: &mut Snapshot, sys: &SyscallTable, durable: bool, ptr_
         s.body_len = blen;
     }
     if !durable && had_fs {
-        // FS present but the snapshot didn't land (ENOSPC, a refused
+        // FS present but the snapshot didn't land (NO_SPACE, a refused
         // write…). Drop it — the next rotation re-fires. Signalling an
         // install here would let raft compact WAL segments against a
         // snapshot that isn't on disk.
@@ -2106,7 +2089,7 @@ unsafe fn restore_begin(s: &mut Snapshot, term: Term, index: Index, total: u64, 
     s.rs_last_done = false;
     s.rs_held = 0;
     s.rs_ticks = 0;
-    s.rs_fd = -1;
+    s.rs_file = -1;
     s.rs_seeked = false;
     s.rs_got = 0;
     s.rs_reader = ChunkReader::new(term, index, membership_of(s, index));
@@ -2114,16 +2097,16 @@ unsafe fn restore_begin(s: &mut Snapshot, term: Term, index: Index, total: u64, 
 
 /// Close the restore's file and key.
 unsafe fn restore_close(s: &mut Snapshot, sys: &SyscallTable) {
-    if s.rs_fd >= 0 {
+    if s.rs_file >= 0 {
         (sys.provider_call)(
-            s.rs_fd,
+            s.rs_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.rs_fd = -1;
+        s.rs_file = -1;
     }
     s.rs_seeked = false;
     s.rs_got = 0;
@@ -2160,11 +2143,11 @@ unsafe fn restore_step(s: &mut Snapshot, sys: &SyscallTable) {
         }
         s.rs_reset_sent = true;
     }
-    if s.rs_total > 0 && (s.rs_fd < 0 || !s.rs_seeked) {
-        let mut fd = s.rs_fd;
+    if s.rs_total > 0 && (s.rs_file < 0 || !s.rs_seeked) {
+        let mut file = s.rs_file;
         let mut seeked = s.rs_seeked;
-        let io = snap_open_body(s, sys, s.rs_index, &mut fd, &mut seeked);
-        s.rs_fd = fd;
+        let io = snap_open_body(s, sys, s.rs_index, &mut file, &mut seeked);
+        s.rs_file = file;
         s.rs_seeked = seeked;
         match io {
             Io::Later => return, // the open or seek is asked again next step
@@ -2216,7 +2199,7 @@ unsafe fn restore_step(s: &mut Snapshot, sys: &SyscallTable) {
         let c = if sealed_body {
             let mut r = s.rs_reader;
             let mut got = s.rs_got;
-            let res = read_chunk(s, sys, s.rs_fd, &mut r, &mut got);
+            let res = read_chunk(s, sys, s.rs_file, &mut r, &mut got);
             s.rs_reader = r;
             s.rs_got = got;
             match res {
@@ -2234,7 +2217,7 @@ unsafe fn restore_step(s: &mut Snapshot, sys: &SyscallTable) {
             if c > 0 {
                 let dst = s.rs_buf.as_mut_ptr().add(wire::APP_SNAPSHOT_HDR);
                 let mut got = s.rs_got as usize;
-                let io = fs_step::read_into(sys.provider_call, s.rs_fd, dst, c, &mut got);
+                let io = fs_step::read_into(sys.provider_call, s.rs_file, dst, c, &mut got);
                 s.rs_got = got as u32;
                 match io {
                     Io::Later => return,
@@ -2425,16 +2408,16 @@ unsafe fn export_staged(s: &mut Snapshot, sys: &SyscallTable, term: Term, index:
 /// # Safety
 /// `sys` must reach live kernel routines per the module ABI.
 unsafe fn export_end(s: &mut Snapshot, sys: &SyscallTable) {
-    if s.ex_fd >= 0 {
+    if s.ex_file >= 0 {
         (sys.provider_call)(
-            s.ex_fd,
+            s.ex_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.ex_fd = -1;
+        s.ex_file = -1;
     }
     if s.ex_reader.key >= 0 {
         sealed::destroy(sys, s.ex_reader.key);
@@ -2457,10 +2440,10 @@ unsafe fn export_step(s: &mut Snapshot, sys: &SyscallTable) {
         return;
     }
     if s.ex_phase == EX_OPEN {
-        let mut fd = s.ex_fd;
+        let mut file = s.ex_file;
         let mut seeked = s.ex_seeked;
-        let io = snap_open_body(s, sys, s.ex_index, &mut fd, &mut seeked);
-        s.ex_fd = fd;
+        let io = snap_open_body(s, sys, s.ex_index, &mut file, &mut seeked);
+        s.ex_file = file;
         s.ex_seeked = seeked;
         match io {
             Io::Later => return,
@@ -2489,7 +2472,7 @@ unsafe fn export_step(s: &mut Snapshot, sys: &SyscallTable) {
         if s.ex_sealed {
             let mut r = s.ex_reader;
             let mut got = s.ex_got;
-            let res = read_chunk(s, sys, s.ex_fd, &mut r, &mut got);
+            let res = read_chunk(s, sys, s.ex_file, &mut r, &mut got);
             s.ex_reader = r;
             s.ex_got = got;
             let c = match res {
@@ -2542,7 +2525,7 @@ unsafe fn export_step(s: &mut Snapshot, sys: &SyscallTable) {
             let done = sent + chunk == total;
             let dst = s.ex_buf.as_mut_ptr().add(wire::INSTALL_SNAPSHOT_HDR);
             let mut got = s.ex_got as usize;
-            let io = fs_step::read_into(sys.provider_call, s.ex_fd, dst, chunk, &mut got);
+            let io = fs_step::read_into(sys.provider_call, s.ex_file, dst, chunk, &mut got);
             s.ex_got = got as u32;
             match io {
                 Io::Later => return,
@@ -2795,16 +2778,16 @@ unsafe fn build_snap_pointer_path(s: &mut Snapshot) -> usize {
 /// # Safety
 /// `sys` must reach live kernel routines per the module ABI.
 unsafe fn p_close(s: &mut Snapshot, sys: &SyscallTable) {
-    if s.p_fd >= 0 {
+    if s.p_file >= 0 {
         (sys.provider_call)(
-            s.p_fd,
+            s.p_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.p_fd = -1;
+        s.p_file = -1;
     }
 }
 
@@ -2871,7 +2854,7 @@ unsafe fn persist_snap_pointer(s: &mut Snapshot, sys: &SyscallTable) -> Step {
                     continue;
                 }
                 let plen = build_snap_ptr_slot_path(s, s.p_mslot);
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPEN_CREATE,
                     s.path_buf.as_mut_ptr(),
@@ -2879,20 +2862,20 @@ unsafe fn persist_snap_pointer(s: &mut Snapshot, sys: &SyscallTable) -> Step {
                     core::ptr::null_mut(),
                     0,
                 );
-                if later(fd) {
+                if later(file) {
                     return Step::Later;
                 }
-                if fd < 0 {
+                if file < 0 {
                     s.p_phase = P_IDLE;
-                    say_if_fs_refused(s, sys, fd);
+                    say_if_fs_refused(s, sys, file);
                     // A device with no FS at all has no pointer to keep.
-                    return if fd == FS_E_NODEV || fd == FS_E_NOSYS {
+                    return if file == answer::NO_DEVICE || file == answer::UNKNOWN_OP {
                         Step::Done
                     } else {
                         Step::Fail
                     };
                 }
-                s.p_fd = fd;
+                s.p_file = file;
                 s.p_seeked = false;
                 s.p_got = 0;
                 s.p_phase = P_MAT_PROBE;
@@ -2904,7 +2887,7 @@ unsafe fn persist_snap_pointer(s: &mut Snapshot, sys: &SyscallTable) -> Step {
                 if !s.p_seeked {
                     let mut pos = seek::encode(0);
                     let rc = (sys.provider_call)(
-                        s.p_fd,
+                        s.p_file,
                         FS_SEEK,
                         pos.as_mut_ptr(),
                         seek::ARG_LEN,
@@ -2925,7 +2908,7 @@ unsafe fn persist_snap_pointer(s: &mut Snapshot, sys: &SyscallTable) -> Step {
                 let mut got = s.p_got as usize;
                 let io = fs_step::read_into(
                     sys.provider_call,
-                    s.p_fd,
+                    s.p_file,
                     s.p_check.as_mut_ptr(),
                     SNAP_PTR_SIZE,
                     &mut got,
@@ -2948,7 +2931,7 @@ unsafe fn persist_snap_pointer(s: &mut Snapshot, sys: &SyscallTable) -> Step {
                 if !s.p_seeked {
                     let mut pos = seek::encode(0);
                     let rc = (sys.provider_call)(
-                        s.p_fd,
+                        s.p_file,
                         FS_SEEK,
                         pos.as_mut_ptr(),
                         seek::ARG_LEN,
@@ -2968,7 +2951,7 @@ unsafe fn persist_snap_pointer(s: &mut Snapshot, sys: &SyscallTable) -> Step {
                 let io = fs_step::write_from(
                     sys.provider_call,
                     FS_WRITE,
-                    s.p_fd,
+                    s.p_file,
                     neutral.as_ptr(),
                     SNAP_PTR_SIZE,
                     &mut moved,
@@ -2982,7 +2965,7 @@ unsafe fn persist_snap_pointer(s: &mut Snapshot, sys: &SyscallTable) -> Step {
             }
             P_MAT_FSYNC => {
                 let rc = (sys.provider_call)(
-                    s.p_fd,
+                    s.p_file,
                     FS_FSYNC,
                     core::ptr::null_mut(),
                     0,
@@ -3014,7 +2997,7 @@ unsafe fn persist_snap_pointer(s: &mut Snapshot, sys: &SyscallTable) -> Step {
                 // adopted, so no publish below ever mutates the directory.
                 let slot = 1 - (s.snap_ptr_slot & 1);
                 let plen = build_snap_ptr_slot_path(s, slot);
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPEN_CREATE,
                     s.path_buf.as_mut_ptr(),
@@ -3022,19 +3005,19 @@ unsafe fn persist_snap_pointer(s: &mut Snapshot, sys: &SyscallTable) -> Step {
                     core::ptr::null_mut(),
                     0,
                 );
-                if later(fd) {
+                if later(file) {
                     return Step::Later;
                 }
-                if fd < 0 {
+                if file < 0 {
                     s.p_phase = P_IDLE;
-                    say_if_fs_refused(s, sys, fd);
-                    return if fd == FS_E_NODEV || fd == FS_E_NOSYS {
+                    say_if_fs_refused(s, sys, file);
+                    return if file == answer::NO_DEVICE || file == answer::UNKNOWN_OP {
                         Step::Done
                     } else {
                         Step::Fail
                     };
                 }
-                s.p_fd = fd;
+                s.p_file = file;
                 s.p_slot = slot;
                 s.p_gen = s.snap_ptr_generation.wrapping_add(1);
                 let mut buf = [0u8; SNAP_PTR_SIZE];
@@ -3048,7 +3031,7 @@ unsafe fn persist_snap_pointer(s: &mut Snapshot, sys: &SyscallTable) -> Step {
                 let io = fs_step::write_from(
                     sys.provider_call,
                     FS_WRITE,
-                    s.p_fd,
+                    s.p_file,
                     s.p_buf.as_ptr(),
                     SNAP_PTR_SIZE,
                     &mut moved,
@@ -3062,7 +3045,7 @@ unsafe fn persist_snap_pointer(s: &mut Snapshot, sys: &SyscallTable) -> Step {
             }
             P_FSYNC => {
                 let rc = (sys.provider_call)(
-                    s.p_fd,
+                    s.p_file,
                     FS_FSYNC,
                     core::ptr::null_mut(),
                     0,
@@ -3088,7 +3071,7 @@ unsafe fn persist_snap_pointer(s: &mut Snapshot, sys: &SyscallTable) -> Step {
                 if !s.p_seeked {
                     let mut pos = seek::encode(0);
                     let rc = (sys.provider_call)(
-                        s.p_fd,
+                        s.p_file,
                         FS_SEEK,
                         pos.as_mut_ptr(),
                         seek::ARG_LEN,
@@ -3106,7 +3089,7 @@ unsafe fn persist_snap_pointer(s: &mut Snapshot, sys: &SyscallTable) -> Step {
                 let mut got = s.p_got as usize;
                 let io = fs_step::read_into(
                     sys.provider_call,
-                    s.p_fd,
+                    s.p_file,
                     s.p_check.as_mut_ptr(),
                     SNAP_PTR_SIZE,
                     &mut got,
@@ -3159,13 +3142,13 @@ unsafe fn collect_snap_ptr_candidates(s: &mut Snapshot, sys: &SyscallTable) -> b
         } else {
             SNAP_PTR_SIZE
         };
-        if s.bp_fd < 0 {
+        if s.bp_file < 0 {
             let plen = if flat {
                 build_snap_pointer_path(s)
             } else {
                 build_snap_ptr_slot_path(s, s.bp_slot)
             };
-            let fd = (sys.provider_call)(
+            let file = (sys.provider_call)(
                 -1,
                 FS_OPEN,
                 s.path_buf.as_mut_ptr(),
@@ -3173,20 +3156,20 @@ unsafe fn collect_snap_ptr_candidates(s: &mut Snapshot, sys: &SyscallTable) -> b
                 core::ptr::null_mut(),
                 0,
             );
-            if later(fd) {
+            if later(file) {
                 return true;
             }
-            if fd < 0 {
+            if file < 0 {
                 s.bp_slot += 1;
                 continue;
             }
-            s.bp_fd = fd;
+            s.bp_file = file;
             s.bp_got = 0;
         }
         let mut got = s.bp_got as usize;
         let io = fs_step::read_into(
             sys.provider_call,
-            s.bp_fd,
+            s.bp_file,
             s.bp_buf.as_mut_ptr(),
             want,
             &mut got,
@@ -3196,14 +3179,14 @@ unsafe fn collect_snap_ptr_candidates(s: &mut Snapshot, sys: &SyscallTable) -> b
             return true;
         }
         (sys.provider_call)(
-            s.bp_fd,
+            s.bp_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.bp_fd = -1;
+        s.bp_file = -1;
         let slot = s.bp_slot;
         s.bp_slot += 1;
         if io != Io::Done {
@@ -3373,16 +3356,16 @@ pub unsafe fn boot_restore(s: &mut Snapshot, sys: &SyscallTable) -> bool {
 /// # Safety
 /// `sys` must reach live kernel routines per the module ABI.
 unsafe fn bl_close(s: &mut Snapshot, sys: &SyscallTable) {
-    if s.bl_fd >= 0 {
+    if s.bl_file >= 0 {
         (sys.provider_call)(
-            s.bl_fd,
+            s.bl_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.bl_fd = -1;
+        s.bl_file = -1;
     }
     if s.bl_reader.key >= 0 {
         sealed::destroy(sys, s.bl_reader.key);
@@ -3418,7 +3401,7 @@ unsafe fn boot_load_step(s: &mut Snapshot, sys: &SyscallTable) {
         match s.bl_phase {
             BL_OPEN => {
                 let plen = build_snapshot_path(s, s.boot_ptr_index);
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPEN,
                     s.path_buf.as_mut_ptr(),
@@ -3426,10 +3409,10 @@ unsafe fn boot_load_step(s: &mut Snapshot, sys: &SyscallTable) {
                     core::ptr::null_mut(),
                     0,
                 );
-                if later(fd) {
+                if later(file) {
                     return;
                 }
-                if fd < 0 {
+                if file < 0 {
                     // Pointer names a file that is gone. Fall through to the
                     // next candidate: an older pointer whose snapshot IS
                     // present is a valid recovery root, and only when every
@@ -3441,7 +3424,7 @@ unsafe fn boot_load_step(s: &mut Snapshot, sys: &SyscallTable) {
                     next_boot_candidate(s);
                     return;
                 }
-                s.bl_fd = fd;
+                s.bl_file = file;
                 s.bl_got = 0;
                 s.bl_phase = BL_HDR;
             }
@@ -3449,7 +3432,7 @@ unsafe fn boot_load_step(s: &mut Snapshot, sys: &SyscallTable) {
                 let mut got = s.bl_got as usize;
                 let io = fs_step::read_into(
                     sys.provider_call,
-                    s.bl_fd,
+                    s.bl_file,
                     s.bl_hdr.as_mut_ptr(),
                     SNAP_HDR_LEN,
                     &mut got,
@@ -3486,7 +3469,7 @@ unsafe fn boot_load_step(s: &mut Snapshot, sys: &SyscallTable) {
                     let mut got = s.bl_got as usize;
                     let io = fs_step::read_into(
                         sys.provider_call,
-                        s.bl_fd,
+                        s.bl_file,
                         s.w_vbuf.as_mut_ptr(),
                         want,
                         &mut got,
@@ -3514,7 +3497,7 @@ unsafe fn boot_load_step(s: &mut Snapshot, sys: &SyscallTable) {
                 let mut got = s.bl_got as usize;
                 let io = fs_step::read_into(
                     sys.provider_call,
-                    s.bl_fd,
+                    s.bl_file,
                     s.bl_trailer.as_mut_ptr(),
                     SNAP_TRAILER_LEN,
                     &mut got,
@@ -3565,7 +3548,7 @@ unsafe fn boot_load_step(s: &mut Snapshot, sys: &SyscallTable) {
                 if !s.bl_seeked {
                     let mut start = seek::encode(SNAP_HDR_LEN as u64);
                     let rc = (sys.provider_call)(
-                        s.bl_fd,
+                        s.bl_file,
                         FS_SEEK,
                         start.as_mut_ptr(),
                         seek::ARG_LEN,
@@ -3601,7 +3584,7 @@ unsafe fn boot_load_step(s: &mut Snapshot, sys: &SyscallTable) {
                 }
                 let mut r = s.bl_reader;
                 let mut got = s.bl_got;
-                let res = read_chunk(s, sys, s.bl_fd, &mut r, &mut got);
+                let res = read_chunk(s, sys, s.bl_file, &mut r, &mut got);
                 s.bl_reader = r;
                 s.bl_got = got;
                 match res {
@@ -3771,7 +3754,7 @@ unsafe fn fs_unlink_supported(s: &mut Snapshot, sys: &SyscallTable) -> bool {
 }
 
 /// One-shot FS capability probe, caching the `UNLINK` and `FSYNC_NAME`
-/// dispositions together. Returns whether the bitmap is known. `EAGAIN`
+/// dispositions together. Returns whether the bitmap is known. `RETRY`
 /// (the provider is still attaching its volume) leaves both unprobed and
 /// is asked again later, never latched as "absent"; any other failure is
 /// latched as offering nothing optional.
@@ -3903,15 +3886,15 @@ unsafe fn unlink_step(s: &mut Snapshot, sys: &SyscallTable) {
                     core::ptr::null_mut(),
                     0,
                 );
-                if rc == FS_E_INPROGRESS {
+                if rc == answer::IN_PROGRESS {
                     s.ul_taken = true;
                 }
                 if later(rc) {
                     return;
                 }
                 // A taken unlink whose decision the provider dropped answers
-                // ENOENT when re-asked: the removal it started happened.
-                s.ul_phase = if rc == 0 || (rc == FS_E_NOENT && s.ul_taken) {
+                // NOT_FOUND when re-asked: the removal it started happened.
+                s.ul_phase = if rc == 0 || (rc == answer::NOT_FOUND && s.ul_taken) {
                     UL_NAME
                 } else {
                     UL_IDLE
@@ -3941,7 +3924,7 @@ unsafe fn unlink_step(s: &mut Snapshot, sys: &SyscallTable) {
 }
 
 /// Open the snapshot file for `index` positioned at the start of its
-/// body, resumably: `*fd` holds the descriptor once opened, `*seeked`
+/// body, resumably: `*file` holds the descriptor once opened, `*seeked`
 /// once positioned. `Io::Done` when ready to read the body; `Io::Later`
 /// while the open or the seek is unanswered; `Io::Fail` when the file
 /// cannot be had (the descriptor is closed).
@@ -3958,10 +3941,10 @@ unsafe fn snap_open_body(
     s: &mut Snapshot,
     sys: &SyscallTable,
     index: Index,
-    fd: &mut i32,
+    file: &mut i32,
     seeked: &mut bool,
 ) -> Io {
-    if *fd < 0 {
+    if *file < 0 {
         let plen = build_snapshot_path(s, index);
         if plen == 0 {
             return Io::Fail(-1);
@@ -3980,13 +3963,13 @@ unsafe fn snap_open_body(
         if opened < 0 {
             return Io::Fail(opened);
         }
-        *fd = opened;
+        *file = opened;
         *seeked = false;
     }
     if !*seeked {
         let mut off = seek::encode(SNAP_HDR_LEN as u64);
         let rc = (sys.provider_call)(
-            *fd,
+            *file,
             FS_SEEK,
             off.as_mut_ptr(),
             seek::ARG_LEN,
@@ -3998,14 +3981,14 @@ unsafe fn snap_open_body(
         }
         if rc < 0 {
             (sys.provider_call)(
-                *fd,
+                *file,
                 FS_CLOSE,
                 core::ptr::null_mut(),
                 0,
                 core::ptr::null_mut(),
                 0,
             );
-            *fd = -1;
+            *file = -1;
             return Io::Fail(rc);
         }
         *seeked = true;
@@ -4072,7 +4055,7 @@ fn snap_header(
 ///
 /// A refused open is not a transient failure: the build's grant set does not
 /// carry `fs`, so every retry is refused the same way. It reaches a caller
-/// as a negative fd like any other error, which is how a mis-scoped claim
+/// as a negative file like any other error, which is how a mis-scoped claim
 /// once cost a whole afternoon — the snapshot writer demanded an install a
 /// hundred times, logged `[snap] open fail` at trace level each time, and
 /// never said that it was being refused rather than failing.
@@ -4081,12 +4064,12 @@ fn snap_header(
 ///
 /// Caller must hold an exclusive `&mut Snapshot` and supply a valid
 /// `&SyscallTable` per the module ABI in `fluxor_abi`.
-unsafe fn say_if_fs_refused(s: &mut Snapshot, sys: &SyscallTable, fd: i32) {
-    if fd != FS_E_ACCES || s.fs_refused_logged {
+unsafe fn say_if_fs_refused(s: &mut Snapshot, sys: &SyscallTable, file: i32) {
+    if file != answer::DENIED || s.fs_refused_logged {
         return;
     }
     s.fs_refused_logged = true;
-    let m = b"[snap] ERROR fs refused this module (EACCES): it holds no fs grant, so no retry can open a snapshot; check the build's grant set and its [[resources]] variants";
+    let m = b"[snap] ERROR fs refused this module (DENIED): it holds no fs grant, so no retry can open a snapshot; check the build's grant set and its [[resources]] variants";
     dev_log(sys, 1, m.as_ptr(), m.len());
 }
 
@@ -4097,7 +4080,7 @@ unsafe fn say_if_fs_refused(s: &mut Snapshot, sys: &SyscallTable, fd: i32) {
 ///
 /// The open and the header write are non-blocking: an open the provider
 /// has not answered yet leaves the stream started (an FS that answers
-/// `EAGAIN` exists), and the writer resumes it (`drive_writer`) while the
+/// `RETRY` exists), and the writer resumes it (`drive_writer`) while the
 /// snapshot's inputs are held. A later refusal fails the stream, which
 /// the next append or the finish reports.
 ///
@@ -4119,7 +4102,7 @@ unsafe fn snap_begin(
     if plen == 0 {
         return (false, false);
     }
-    let fd = (sys.provider_call)(
+    let file = (sys.provider_call)(
         -1,
         FS_OPEN_CREATE,
         s.path_buf.as_mut_ptr(),
@@ -4127,14 +4110,17 @@ unsafe fn snap_begin(
         core::ptr::null_mut(),
         0,
     );
-    if !later(fd) && fd < 0 {
+    if !later(file) && file < 0 {
         // Genuinely no FS provider (in-memory graph): nothing to durably
-        // install. ANY other error (EIO, ENOSPC, missing parent dir)
+        // install. ANY other error (IO_FAILED, NO_SPACE, missing parent dir)
         // reports had_fs=true so the caller withholds its install signal
         // and the source retries. A refusal lands here too — it is not a
         // transient failure, so it is named rather than retried quietly.
-        say_if_fs_refused(s, sys, fd);
-        return (false, fd != FS_E_NODEV && fd != FS_E_NOSYS);
+        say_if_fs_refused(s, sys, file);
+        return (
+            false,
+            file != answer::NO_DEVICE && file != answer::UNKNOWN_OP,
+        );
     }
     if sealing(s) {
         // A fresh generation, the epoch in force, and the chunk key under
@@ -4150,9 +4136,9 @@ unsafe fn snap_begin(
             -1
         };
         if s.wkey < 0 {
-            if fd >= 0 {
+            if file >= 0 {
                 (sys.provider_call)(
-                    fd,
+                    file,
                     FS_CLOSE,
                     core::ptr::null_mut(),
                     0,
@@ -4184,8 +4170,8 @@ unsafe fn snap_begin(
     s.ap_to = 0;
     s.wq_len = 0;
     s.wq_moved = 0;
-    if fd >= 0 {
-        s.wfd = fd;
+    if file >= 0 {
+        s.wfile = file;
         s.w_phase = W_HDR;
     } else {
         // Not answered yet: the same open is asked again by the writer.
@@ -4258,7 +4244,7 @@ unsafe fn drain_append(s: &mut Snapshot, sys: &SyscallTable) -> Step {
             let io = fs_step::write_from(
                 sys.provider_call,
                 FS_WRITE,
-                s.wfd,
+                s.wfile,
                 s.seal_buf.as_ptr(),
                 s.wq_len as usize,
                 &mut moved,
@@ -4298,7 +4284,7 @@ unsafe fn drain_append(s: &mut Snapshot, sys: &SyscallTable) -> Step {
             let io = fs_step::write_from(
                 sys.provider_call,
                 FS_WRITE,
-                s.wfd,
+                s.wfile,
                 s.msg_buf.as_ptr(),
                 s.ap_to as usize,
                 &mut moved,
@@ -4320,16 +4306,16 @@ unsafe fn drain_append(s: &mut Snapshot, sys: &SyscallTable) -> Step {
 /// Caller must hold an exclusive `&mut Snapshot` and supply a valid
 /// `&SyscallTable` per the module ABI.
 unsafe fn snap_abort(s: &mut Snapshot, sys: &SyscallTable) {
-    if s.wfd >= 0 {
+    if s.wfile >= 0 {
         (sys.provider_call)(
-            s.wfd,
+            s.wfile,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.wfd = -1;
+        s.wfile = -1;
     }
     s.wbody = 0;
     if s.wkey >= 0 {
@@ -4346,16 +4332,16 @@ unsafe fn snap_abort(s: &mut Snapshot, sys: &SyscallTable) {
     s.wq_len = 0;
     s.wq_moved = 0;
     s.p_phase = P_IDLE;
-    if s.p_fd >= 0 {
+    if s.p_file >= 0 {
         (sys.provider_call)(
-            s.p_fd,
+            s.p_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.p_fd = -1;
+        s.p_file = -1;
     }
 }
 
@@ -4417,7 +4403,7 @@ unsafe fn w_seek(s: &mut Snapshot, sys: &SyscallTable, at: u32) -> Step {
     }
     let mut arg = seek::encode(u64::from(at));
     let rc = (sys.provider_call)(
-        s.wfd,
+        s.wfile,
         FS_SEEK,
         arg.as_mut_ptr(),
         seek::ARG_LEN,
@@ -4446,7 +4432,7 @@ unsafe fn drive_writer(s: &mut Snapshot, sys: &SyscallTable) {
         match s.w_phase {
             W_OPEN => {
                 let plen = build_snapshot_path(s, s.windex);
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPEN_CREATE,
                     s.path_buf.as_mut_ptr(),
@@ -4454,14 +4440,14 @@ unsafe fn drive_writer(s: &mut Snapshot, sys: &SyscallTable) {
                     core::ptr::null_mut(),
                     0,
                 );
-                if later(fd) {
+                if later(file) {
                     return;
                 }
-                if fd < 0 {
+                if file < 0 {
                     fail_writer(s, sys);
                     return;
                 }
-                s.wfd = fd;
+                s.wfile = file;
                 s.w_moved = 0;
                 s.w_phase = W_HDR;
             }
@@ -4470,7 +4456,7 @@ unsafe fn drive_writer(s: &mut Snapshot, sys: &SyscallTable) {
                 let io = fs_step::write_from(
                     sys.provider_call,
                     FS_WRITE,
-                    s.wfd,
+                    s.wfile,
                     s.w_hdr.as_ptr(),
                     SNAP_HDR_LEN,
                     &mut moved,
@@ -4543,7 +4529,7 @@ unsafe fn drive_writer(s: &mut Snapshot, sys: &SyscallTable) {
                 let io = fs_step::write_from(
                     sys.provider_call,
                     FS_WRITE,
-                    s.wfd,
+                    s.wfile,
                     s.w_hdr.as_ptr(),
                     SNAP_HDR_LEN,
                     &mut moved,
@@ -4582,7 +4568,7 @@ unsafe fn drive_writer(s: &mut Snapshot, sys: &SyscallTable) {
                     let mut got = s.w_vgot as usize;
                     let io = fs_step::read_into(
                         sys.provider_call,
-                        s.wfd,
+                        s.wfile,
                         s.w_vbuf.as_mut_ptr(),
                         want,
                         &mut got,
@@ -4624,7 +4610,7 @@ unsafe fn drive_writer(s: &mut Snapshot, sys: &SyscallTable) {
                 let io = fs_step::write_from(
                     sys.provider_call,
                     FS_WRITE,
-                    s.wfd,
+                    s.wfile,
                     s.w_trailer.as_ptr(),
                     SNAP_TRAILER_LEN,
                     &mut moved,
@@ -4643,7 +4629,7 @@ unsafe fn drive_writer(s: &mut Snapshot, sys: &SyscallTable) {
                 // Durability is fenced BEFORE the close: CLOSE never waits
                 // and reports no write-back failure.
                 let rc = (sys.provider_call)(
-                    s.wfd,
+                    s.wfile,
                     FS_FSYNC,
                     core::ptr::null_mut(),
                     0,
@@ -4658,14 +4644,14 @@ unsafe fn drive_writer(s: &mut Snapshot, sys: &SyscallTable) {
                     return;
                 }
                 (sys.provider_call)(
-                    s.wfd,
+                    s.wfile,
                     FS_CLOSE,
                     core::ptr::null_mut(),
                     0,
                     core::ptr::null_mut(),
                     0,
                 );
-                s.wfd = -1;
+                s.wfile = -1;
                 s.w_phase = W_FIN_NAME;
             }
             W_FIN_NAME => {

@@ -60,12 +60,6 @@
 //! (`step_accounting`, §8 rule 8).
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other clustor modules and the \
-              host tests"
-)]
 
 use core::ffi::c_void;
 
@@ -75,24 +69,24 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/collections.rs"]
-mod collections;
+pub mod collections;
 #[path = "../../common/log_fmt.rs"]
-mod log_fmt;
+pub mod log_fmt;
 #[path = "../../common/step_accounting.rs"]
-mod step_accounting;
+pub mod step_accounting;
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 #[path = "../../common/wal_frame.rs"]
-mod wal_frame;
+pub mod wal_frame;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 #[path = "../../common/wire_channels.rs"]
-mod wire_channels;
+pub mod wire_channels;
 
 mod apply;
 mod commit;
 #[path = "../../common/frame_inbox.rs"]
-mod inbox;
+pub mod inbox;
 mod raft;
 mod replicator;
 mod seam;
@@ -432,10 +426,6 @@ fluxor_rt::module_facts! {
     ],
 }
 
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`
@@ -658,7 +648,7 @@ const CARRY_MAX: usize = wal_frame::MAX_ENTRY_BODY + 64;
 ///
 /// A shared FIFO cannot deliver a later frame without consuming the
 /// earlier one, and `channel_peek` cannot help: the kernel restricts it
-/// to PIPE channels and returns `EINVAL` on ordinary FIFOs
+/// to PIPE channels and returns `INVALID` on ordinary FIFOs
 /// (`fluxor/src/kernel/ipc/channel.rs`). So the demux reads first and
 /// HOLDS the frame when its owner has no room, rather than dropping it.
 /// The channel stops being read until the carry places, which

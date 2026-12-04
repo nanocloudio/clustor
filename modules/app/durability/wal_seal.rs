@@ -102,6 +102,8 @@ use crate::abi::SyscallTable;
 use crate::store_dir::{StoreDir, STORE_DIR_MAX};
 use fluxor_rt::StepReturn;
 
+use fluxor_abi::answer;
+
 /// Incarnations reserved per allocator write.
 pub const INCARNATION_STRIDE: u64 = 64;
 /// Epoch marks the allocator state carries: the live epochs of one
@@ -237,14 +239,14 @@ pub struct WalSeal {
     ld_a: SlotRead,
     ld_b: SlotRead,
     /// The slot read in flight: descriptor, bytes, buffer.
-    rd_fd: i32,
+    rd_file: i32,
     rd_got: u16,
     rd_buf: [u8; STATE_LEN],
     /// The state write in flight (`SW_*`): descriptor, bytes written, the
     /// slot, whether the parent self-heal was tried, the record and
     /// effects it adopts, and its encoded bytes.
     sw_phase: u8,
-    sw_fd: i32,
+    sw_file: i32,
     sw_moved: u16,
     sw_slot: u8,
     sw_mkdir: bool,
@@ -303,11 +305,11 @@ pub fn init(z: &mut WalSeal) {
     z.ld_phase = LD_SLOT0;
     z.ld_a = SlotRead::Absent;
     z.ld_b = SlotRead::Absent;
-    z.rd_fd = -1;
+    z.rd_file = -1;
     z.rd_got = 0;
     z.rd_buf = [0; STATE_LEN];
     z.sw_phase = SW_IDLE;
-    z.sw_fd = -1;
+    z.sw_file = -1;
     z.sw_moved = 0;
     z.sw_slot = 0;
     z.sw_mkdir = false;
@@ -400,12 +402,6 @@ unsafe fn fail(s: &mut Wal, sys: &SyscallTable, why: u8, msg: &[u8]) {
     // Nothing more is written or acknowledged: the log has a record that
     // cannot be trusted, or no safe nonce domain to write in.
     s.fence_failed = true;
-}
-
-/// The replica failed closed for a sealing reason.
-#[inline]
-pub fn faulted(s: &Wal) -> bool {
-    s.seal.phase == PHASE_FAULT
 }
 
 // ── Masters and keys ────────────────────────────────────────────────────
@@ -719,10 +715,10 @@ const NO_EFFECTS: Effects = Effects {
 /// file"; `Err` when the file exists and does not hold an authentic
 /// record for this group.
 unsafe fn read_slot(s: &mut Wal, sys: &SyscallTable, slot: u8) -> Option<SlotRead> {
-    if s.seal.rd_fd < 0 {
+    if s.seal.rd_file < 0 {
         let mut path = [0u8; WAL_PATH_MAX];
         let plen = state_path(s.partition_id, s.root_path != 0, &s.dir, slot, &mut path);
-        let fd = (sys.provider_call)(
+        let file = (sys.provider_call)(
             -1,
             FS_OPEN,
             path.as_mut_ptr(),
@@ -730,19 +726,19 @@ unsafe fn read_slot(s: &mut Wal, sys: &SyscallTable, slot: u8) -> Option<SlotRea
             core::ptr::null_mut(),
             0,
         );
-        if later(fd) {
+        if later(file) {
             return None;
         }
-        if fd < 0 {
+        if file < 0 {
             return Some(SlotRead::Absent);
         }
-        s.seal.rd_fd = fd;
+        s.seal.rd_file = file;
         s.seal.rd_got = 0;
     }
     let mut got = s.seal.rd_got as usize;
     let io = fs_step::read_into(
         sys.provider_call,
-        s.seal.rd_fd,
+        s.seal.rd_file,
         s.seal.rd_buf.as_mut_ptr(),
         STATE_LEN,
         &mut got,
@@ -752,14 +748,14 @@ unsafe fn read_slot(s: &mut Wal, sys: &SyscallTable, slot: u8) -> Option<SlotRea
         return None;
     }
     (sys.provider_call)(
-        s.seal.rd_fd,
+        s.seal.rd_file,
         FS_CLOSE,
         core::ptr::null_mut(),
         0,
         core::ptr::null_mut(),
         0,
     );
-    s.seal.rd_fd = -1;
+    s.seal.rd_file = -1;
     if io != Io::Done {
         return Some(SlotRead::Err(SlotErr::Bad));
     }
@@ -769,7 +765,7 @@ unsafe fn read_slot(s: &mut Wal, sys: &SyscallTable, slot: u8) -> Option<SlotRea
     };
     let w = who(s);
     let master = master_for(&mut s.seal, w, sys, r.epoch);
-    if master == sr::E_AGAIN {
+    if master == answer::RETRY {
         // The vault is still loading its image: the slot is read again
         // on a later step.
         return None;
@@ -868,16 +864,16 @@ pub unsafe fn drive(s: &mut Wal, sys: &SyscallTable) {
 
 /// Close the state write's descriptor and idle the machine.
 unsafe fn sw_reset(s: &mut Wal, sys: &SyscallTable) {
-    if s.seal.sw_fd >= 0 {
+    if s.seal.sw_file >= 0 {
         (sys.provider_call)(
-            s.seal.sw_fd,
+            s.seal.sw_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.seal.sw_fd = -1;
+        s.seal.sw_file = -1;
     }
     s.seal.sw_phase = SW_IDLE;
 }
@@ -909,7 +905,7 @@ unsafe fn drive_state_write(s: &mut Wal, sys: &SyscallTable) -> Step {
     loop {
         match s.seal.sw_phase {
             SW_OPEN => {
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPEN_CREATE,
                     path.as_mut_ptr(),
@@ -917,10 +913,10 @@ unsafe fn drive_state_write(s: &mut Wal, sys: &SyscallTable) -> Step {
                     core::ptr::null_mut(),
                     0,
                 );
-                if later(fd) {
+                if later(file) {
                     return Step::Later;
                 }
-                if fd < 0 {
+                if file < 0 {
                     if s.root_path == 0 && !s.seal.sw_mkdir {
                         // The first state write precedes the first segment,
                         // so it is the one that meets a missing `wal/`
@@ -932,7 +928,7 @@ unsafe fn drive_state_write(s: &mut Wal, sys: &SyscallTable) -> Step {
                     }
                     return sw_refused(s, sys);
                 }
-                s.seal.sw_fd = fd;
+                s.seal.sw_file = file;
                 s.seal.sw_phase = SW_WRITE;
             }
             SW_MKDIR => {
@@ -961,7 +957,7 @@ unsafe fn drive_state_write(s: &mut Wal, sys: &SyscallTable) -> Step {
                 let io = fs_step::write_from(
                     sys.provider_call,
                     FS_WRITE,
-                    s.seal.sw_fd,
+                    s.seal.sw_file,
                     s.seal.sw_buf.as_ptr(),
                     STATE_LEN,
                     &mut moved,
@@ -976,7 +972,7 @@ unsafe fn drive_state_write(s: &mut Wal, sys: &SyscallTable) -> Step {
             SW_FSYNC => {
                 // Fenced before the close: CLOSE reports no write-back.
                 let rc = (sys.provider_call)(
-                    s.seal.sw_fd,
+                    s.seal.sw_file,
                     FS_FSYNC,
                     core::ptr::null_mut(),
                     0,
@@ -990,14 +986,14 @@ unsafe fn drive_state_write(s: &mut Wal, sys: &SyscallTable) -> Step {
                     return sw_refused(s, sys);
                 }
                 (sys.provider_call)(
-                    s.seal.sw_fd,
+                    s.seal.sw_file,
                     FS_CLOSE,
                     core::ptr::null_mut(),
                     0,
                     core::ptr::null_mut(),
                     0,
                 );
-                s.seal.sw_fd = -1;
+                s.seal.sw_file = -1;
                 s.seal.sw_phase = SW_NAME;
             }
             SW_NAME => match fence_wal_dir(s, sys) {
@@ -1223,7 +1219,7 @@ unsafe fn load(s: &mut Wal, sys: &SyscallTable) {
                     return;
                 }
                 let h = open_master(who(s), sys, r.epoch, false);
-                if h == sr::E_AGAIN {
+                if h == answer::RETRY {
                     return;
                 }
                 if h < 0 {
@@ -1250,7 +1246,7 @@ unsafe fn load(s: &mut Wal, sys: &SyscallTable) {
             None => {
                 // Asked again until the new master is durable in the vault.
                 let h = open_master(who(s), sys, 1, true);
-                if h == sr::E_AGAIN {
+                if h == answer::RETRY {
                     return;
                 }
                 if h < 0 {
@@ -1349,7 +1345,7 @@ unsafe fn rotate_epoch(s: &mut Wal, sys: &SyscallTable) -> Step {
     if s.seal.rot_h < 0 {
         // Asked again until the new master is durable in the vault.
         let h = open_master(who(s), sys, next, true);
-        if h == sr::E_AGAIN {
+        if h == answer::RETRY {
             return Step::Later;
         }
         if h < 0 {
@@ -1728,7 +1724,7 @@ pub unsafe fn replay_frames(s: &mut Wal, sys: &SyscallTable, max_frames: usize) 
             let mut got = s.replay_got as usize;
             let io = fs_step::read_into(
                 sys.provider_call,
-                s.replay_fd,
+                s.replay_file,
                 s.msg_buf.as_mut_ptr(),
                 sr::WAL_PREFIX_LEN,
                 &mut got,
@@ -1755,7 +1751,7 @@ pub unsafe fn replay_frames(s: &mut Wal, sys: &SyscallTable, max_frames: usize) 
         let mut got = (s.replay_got as usize).saturating_sub(sr::WAL_PREFIX_LEN);
         let io = fs_step::read_into(
             sys.provider_call,
-            s.replay_fd,
+            s.replay_file,
             s.msg_buf.as_mut_ptr().add(sr::WAL_PREFIX_LEN),
             frame_len,
             &mut got,

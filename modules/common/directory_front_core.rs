@@ -25,11 +25,6 @@
 //!
 //! Pure, `no_std`, allocation-free.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-mounted core; each consumer uses a subset"
-)]
-
 /// Which namespace a front serves.
 pub const NS_RS: u8 = 1;
 pub const NS_AT: u8 = 2;

@@ -14,15 +14,15 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/http_admin.rs"]
-mod http_admin;
+pub mod http_admin;
 #[path = "../../common/peer_policy.rs"]
-mod peer_policy;
+pub mod peer_policy;
 #[path = "../../common/step_accounting.rs"]
-mod step_accounting;
+pub mod step_accounting;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 #[path = "../../common/wire_channels.rs"]
-mod wire_channels;
+pub mod wire_channels;
 
 #[path = "../operations/admin.rs"]
 mod admin;
@@ -114,10 +114,6 @@ struct ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block

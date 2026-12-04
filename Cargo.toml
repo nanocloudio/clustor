@@ -136,14 +136,28 @@ too_many_lines          = "allow"
 # default libtest harness (which rejects criterion's `--quick`).
 bench = false
 
+[features]
+# The host tests mount module sources as their `http` variant, so the
+# HTTP-only surface those sources gate (`operations`' HTTP origin and its
+# cache refresh) compiles in and the tests that judge it run. Nothing else
+# in this package reads it.
+default = ["http"]
+http = []
+
 [dependencies]
 
 [dev-dependencies]
 # Fluxor's module SDK as `fluxor sync` stages it under target/fluxor/: the
-# host tests mount module sources, which import these crates.
+# host tests mount module sources, which import these crates. `fluxor-rt`
+# itself depends on the staged `fluxor-contracts` beside it (its params walk),
+# which cargo reaches through rt's own path dependency.
 fluxor-abi = { path = "target/fluxor/fluxor-abi" }
 fluxor-sdk = { path = "target/fluxor/fluxor-sdk" }
 fluxor-rt = { path = "target/fluxor/fluxor-rt" }
+# The pure shared files (`modules/common/{types,collections,wire,
+# replica_facade,http_admin}.rs`) as one library, so a test or bench that
+# drives a slice of them reaches them as a crate's public surface.
+clustor-common = { path = "crates/clustor-common" }
 tempfile = "3.23.0"
 criterion = { version = "0.5", default-features = false, features = ["plotters", "cargo_bench_support"] }
 # Used by the cluster harness (`tests/support/cluster.rs`) to put
@@ -407,7 +421,7 @@ name = "wal_scan"
 path = "tests/wal_scan.rs"
 
 # Host-side coverage for the WAL against the non-blocking fs contract:
-# short counts, EAGAIN and EINPROGRESS on every call, a device that only
+# short counts, RETRY and IN_PROGRESS on every call, a device that only
 # progresses between steps, and checks that no index is acknowledged
 # before it is durable and no write lands between an fsync's ask and its
 # decision. Mounts `modules/app/durability/wal.rs` via `#[path]` against

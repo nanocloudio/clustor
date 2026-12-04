@@ -39,12 +39,6 @@
 //! budget. It runs once on startup, then idles in DONE.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other clustor modules and the \
-              host tests"
-)]
 
 use core::ffi::c_void;
 
@@ -54,14 +48,14 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/fs_step.rs"]
-mod fs_step;
+pub mod fs_step;
 #[path = "../../common/log_fmt.rs"]
-mod log_fmt;
+pub mod log_fmt;
 use fs_step::{later, Io};
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 #[path = "../../common/wire_channels.rs"]
-mod wire_channels;
+pub mod wire_channels;
 use log_fmt::{log_field, log_field_i32};
 
 use abi::contracts::storage::fs::seek;
@@ -78,7 +72,7 @@ const FS_OPEN_CREATE: u32 = abi::registry::fs::OPEN_CREATE;
 /// returns bytes accepted; a short count is backpressure, not an error.
 /// `FS_FSYNC_SUBMIT` fills an 8-byte out buffer with a u64 LE ticket and
 /// returns 0; `FS_FSYNC_POLL` takes that ticket and returns 0 = durable,
-/// 1 = in flight, negative errno = a fenced write failed.
+/// 1 = in flight, negative answer = a fenced write failed.
 const FS_WRITE_ASYNC: u32 = abi::registry::fs::WRITE_ASYNC;
 const FS_FSYNC_SUBMIT: u32 = abi::registry::fs::FSYNC_SUBMIT;
 const FS_FSYNC_POLL: u32 = abi::registry::fs::FSYNC_POLL;
@@ -142,12 +136,12 @@ const PH_NOFS: u8 = 5;
 // per-phase boundary log has already fired, so the decisive "last line
 // before silence" diagnostic isn't drowned by per-step repeats.
 const DBG_OPEN_TRY: u8 = 1 << 0; // about to issue the first FS_OPEN_CREATE
-const DBG_OPEN_OK: u8 = 1 << 1; // FS_OPEN_CREATE returned a valid fd
+const DBG_OPEN_OK: u8 = 1 << 1; // FS_OPEN_CREATE returned a valid file
 const DBG_W_BEGIN: u8 = 1 << 2; // about to issue the first FS_WRITE
 const DBG_W_DONE: u8 = 1 << 3; // first FS_WRITE returned
 const DBG_FS_PRE: u8 = 1 << 4; // about to issue the first FS_FSYNC
 const DBG_FS_POST: u8 = 1 << 5; // first FS_FSYNC returned
-const DBG_VERIFY_OPEN: u8 = 1 << 6; // verify read-fd opened, cursor armed
+const DBG_VERIFY_OPEN: u8 = 1 << 6; // verify read-file opened, cursor armed
 
 /// Sectors read per PH_VERIFY step. Bounds the read-back work per
 /// module_step (× 512 B) so a large file's verify never overruns the
@@ -161,26 +155,26 @@ const VERIFY_SECTORS_PER_STEP: u32 = 16;
 const PATH_ROOT: &[u8] = b"nvbench.bin";
 const PATH_WAL: &[u8] = b"wal/nvbench.bin";
 
-/// Default steps to wait for FS_OPEN_CREATE to stop returning E_AGAIN.
+/// Default steps to wait for FS_OPEN_CREATE to stop returning answer::RETRY.
 /// On a pi5 cold boot the FS provider (fat32) is not ready until nvme
 /// enumerates the namespace and fat32 reads block0/GPT/boot/root/FAT —
-/// all async, and it can take tens of seconds. E_AGAIN means "present
+/// all async, and it can take tens of seconds. answer::RETRY means "present
 /// but not ready, retry"; the bench waits this many steps (~1 step/ms,
 /// so ~60 s) before giving up on a stuck provider. The linux platform
 /// provider is ready on step 1, so this only matters on pi5.
 /// Overridable via the `open_retry_max` param.
 const OPEN_RETRY_MAX_DEFAULT: u32 = 60_000;
 
-// `EAGAIN` / `EINPROGRESS` (`fs_step::later`): not an answer yet. Every
+// `RETRY` / `IN_PROGRESS` (`fs_step::later`): not an answer yet. Every
 // fs call here is non-blocking, so an open, a write, a seek or an fsync
 // that has not answered is asked again — the same request, resumed where
 // it stopped — on a later step, and retried patiently (up to
 // `open_retry_max` for the open), unlike a hard error.
 
 /// Steps to retry a HARD FS_OPEN_CREATE error (anything other than
-/// E_AGAIN — e.g. ENOSYS/ENODEV when no FS provider is wired) before
+/// answer::RETRY — e.g. UNKNOWN_OP/NO_DEVICE when no FS provider is wired) before
 /// declaring no-fs. Small, so a genuinely absent provider surfaces fast
-/// instead of after the full E_AGAIN patience window.
+/// instead of after the full answer::RETRY patience window.
 const OPEN_HARD_FAIL_RETRIES: u32 = 200;
 
 fluxor_rt::define_params! {
@@ -282,7 +276,7 @@ struct ModuleState {
     io_mode: u16,
     fence_depth: u16,
 
-    // FS capability probe (one-shot, once the provider has returned an fd).
+    // FS capability probe (one-shot, once the provider has returned an file).
     fs_caps: u32,
     /// 1 when the provider advertises `FS_CAP_FSYNC_ASYNC`.
     fs_async: u16,
@@ -294,7 +288,7 @@ struct ModuleState {
     fence_count: u8,
     fences_submitted: u32,
     fences_done: u32,
-    /// FS_WRITE_ASYNC backpressure events (E_AGAIN or a short count).
+    /// FS_WRITE_ASYNC backpressure events (answer::RETRY or a short count).
     write_again: u32,
     /// FS_FSYNC_SUBMIT backpressure events (fence ring full at the provider).
     fence_again: u32,
@@ -319,7 +313,7 @@ struct ModuleState {
 
     // Run state
     phase: u8,
-    fd: i32,
+    file: i32,
     open_retries: u32,
     last_open_rc: i32, // FS_OPEN_CREATE return of the last attempt
     steps: u64,        // module_step invocations (deferred_ready liveness)
@@ -348,10 +342,6 @@ struct ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
@@ -386,7 +376,7 @@ pub unsafe extern "C" fn module_new(
         s.out_metrics = out_chan;
 
         s.phase = PH_OPEN;
-        s.fd = -1;
+        s.file = -1;
         s.open_retries = 0;
         s.last_open_rc = 0;
         s.steps = 0;
@@ -498,14 +488,14 @@ unsafe fn step_budget_spent(sys: &SyscallTable, step_t0: u64, budget_us: u32) ->
 /// so a failed fsync can never masquerade as a fast successful one.
 ///
 /// # Safety
-/// `s.fd` must be a valid open descriptor and `sys` live.
+/// `s.file` must be a valid open descriptor and `sys` live.
 unsafe fn fsync_timed(s: &mut ModuleState, sys: &SyscallTable) -> Option<i32> {
     if !s.fs_pending {
         s.fs_pending = true;
         s.fs_t0 = dev_micros(sys);
     }
     let rc = (sys.provider_call)(
-        s.fd,
+        s.file,
         FS_FSYNC,
         core::ptr::null_mut(),
         0,
@@ -542,7 +532,7 @@ enum BlockStep {
 /// until decided (`fs_pending`). A block counts only once both are done.
 ///
 /// # Safety
-/// `s.fd` must be a valid open descriptor and `sys` live.
+/// `s.file` must be a valid open descriptor and `sys` live.
 unsafe fn sync_block(s: &mut ModuleState, sys: &SyscallTable) -> BlockStep {
     let bs = s.block_size as usize;
     if !s.fs_pending {
@@ -550,7 +540,7 @@ unsafe fn sync_block(s: &mut ModuleState, sys: &SyscallTable) -> BlockStep {
         let io = fs_step::write_from(
             sys.provider_call,
             FS_WRITE,
-            s.fd,
+            s.file,
             s.data_buf.as_ptr(),
             bs,
             &mut moved,
@@ -562,7 +552,7 @@ unsafe fn sync_block(s: &mut ModuleState, sys: &SyscallTable) -> BlockStep {
                 return BlockStep::Later;
             }
             Io::Fail(rc) => {
-                // A negative errno (e.g. disk full) must not advance the
+                // A negative answer (e.g. disk full) must not advance the
                 // byte/block counters — that would fabricate throughput.
                 s.io_errors = s.io_errors.saturating_add(1);
                 bench_abort(s, sys, b"[nvbench] FAIL write rc=", rc);
@@ -599,7 +589,7 @@ unsafe fn sync_block(s: &mut ModuleState, sys: &SyscallTable) -> BlockStep {
 /// run aborted); false while the fsync is undecided.
 ///
 /// # Safety
-/// `s.fd` must be a valid open descriptor and `sys` live.
+/// `s.file` must be a valid open descriptor and `sys` live.
 unsafe fn sync_tail(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     if s.since_fsync == 0 && !s.fs_pending {
         return true;
@@ -630,8 +620,8 @@ unsafe fn bench_abort(s: &mut ModuleState, sys: &SyscallTable, what: &[u8], rc: 
 }
 
 /// One-shot FS capability probe, issued once the provider has proved
-/// itself ready by returning an fd (a `FS_CAPS` call against an
-/// initialising provider answers nothing useful, and an `EAGAIN` answer is
+/// itself ready by returning an file (a `FS_CAPS` call against an
+/// initialising provider answers nothing useful, and an `RETRY` answer is
 /// asked again — false). A provider that does not implement the opcode at
 /// all leaves `fs_caps` zero, which reads as "no async tier" — the
 /// conservative disposition.
@@ -654,7 +644,7 @@ unsafe fn probe_fs_caps(s: &mut ModuleState, sys: &SyscallTable) -> bool {
 /// the tail of the ring with its submit timestamp. Returns true when a fence
 /// was opened.
 ///
-/// `FS_E_AGAIN` is the provider's own fence ring signalling full: counted as
+/// `RETRY` is the provider's own fence ring signalling full: counted as
 /// backpressure and retried next step, with `since_fsync` left standing so
 /// the blocks it covers stay unfenced until one lands. Any other non-zero rc
 /// is a hard failure and aborts the run.
@@ -663,12 +653,12 @@ unsafe fn probe_fs_caps(s: &mut ModuleState, sys: &SyscallTable) -> bool {
 /// effective depth`).
 ///
 /// # Safety
-/// `s.fd` must be a valid open descriptor and `sys` live.
+/// `s.file` must be a valid open descriptor and `sys` live.
 unsafe fn fence_submit(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     let mut tb = [0u8; 8];
     let t0 = dev_micros(sys);
     let rc = (sys.provider_call)(
-        s.fd,
+        s.file,
         FS_FSYNC_SUBMIT,
         tb.as_mut_ptr(),
         8,
@@ -702,17 +692,17 @@ unsafe fn fence_submit(s: &mut ModuleState, sys: &SyscallTable) -> bool {
 /// blocks, which is the whole point of the tier: throughput is bounded by
 /// device bandwidth and `fence_depth`, not by one durability round-trip.
 ///
-/// Backpressure (`FS_E_AGAIN` or a short count from `FS_WRITE_ASYNC`,
-/// `FS_E_AGAIN` from `FS_FSYNC_SUBMIT`, or a full fence ring) ends the
+/// Backpressure (`RETRY` or a short count from `FS_WRITE_ASYNC`,
+/// `RETRY` from `FS_FSYNC_SUBMIT`, or a full fence ring) ends the
 /// step's submissions and is counted, not treated as an error: the accepted
 /// prefix of the in-flight block (`part`) and the unfenced block count
 /// (`since_fsync`) both persist, so the next step resumes exactly where this
-/// one stopped. A negative rc that is not E_AGAIN, and a poll reporting that
+/// one stopped. A negative rc that is not answer::RETRY, and a poll reporting that
 /// a fenced write failed, are hard errors that abort the run — a durability
 /// gap must never be reported as throughput.
 ///
 /// # Safety
-/// `s.fd` must be a valid open descriptor and `sys` live.
+/// `s.file` must be a valid open descriptor and `sys` live.
 unsafe fn step_seq_async(s: &mut ModuleState, sys: &SyscallTable, step_t0: u64) {
     let bs = s.block_size as usize;
     let depth = (s.fence_depth as usize).min(FENCE_RING_MAX);
@@ -722,7 +712,7 @@ unsafe fn step_seq_async(s: &mut ModuleState, sys: &SyscallTable, step_t0: u64) 
         let head = s.fence_head as usize % FENCE_RING_MAX;
         let mut tb = s.fence_tickets[head].to_le_bytes();
         let rc = (sys.provider_call)(
-            s.fd,
+            s.file,
             FS_FSYNC_POLL,
             tb.as_mut_ptr(),
             8,
@@ -765,7 +755,7 @@ unsafe fn step_seq_async(s: &mut ModuleState, sys: &SyscallTable, step_t0: u64) 
         let off = s.part as usize;
         let rem = bs - off;
         let w = (sys.provider_call)(
-            s.fd,
+            s.file,
             FS_WRITE_ASYNC,
             core::ptr::null_mut(),
             0,
@@ -926,8 +916,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 } else {
                     PATH_WAL
                 };
-                if s.fd < 0 {
-                    s.fd = (sys.provider_call)(
+                if s.file < 0 {
+                    s.file = (sys.provider_call)(
                         -1,
                         FS_OPEN_CREATE,
                         path.as_ptr() as *mut u8,
@@ -935,33 +925,34 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         core::ptr::null_mut(),
                         0,
                     );
-                    s.last_open_rc = s.fd;
+                    s.last_open_rc = s.file;
                 }
-                if s.fd < 0 {
-                    // E_AGAIN means the FS provider (fat32 on bare metal) is
+                if s.file < 0 {
+                    // answer::RETRY means the FS provider (fat32 on bare metal) is
                     // present but still coming up (nvme enumeration, BPB/GPT/
                     // root/FAT reads) — retry patiently up to `open_retry_max`.
-                    // A HARD error (ENOSYS/ENODEV: no FS provider wired) gives
+                    // A HARD error (UNKNOWN_OP/NO_DEVICE: no FS provider wired) gives
                     // up fast. The rc + retry count are emitted every heartbeat
                     // (see emit_metrics) so the wait is visible, not silent.
                     s.open_retries += 1;
-                    let hard = !later(s.fd);
+                    let hard = !later(s.file);
                     let give_up = s.open_retries >= s.open_retry_max
                         || (hard && s.open_retries >= OPEN_HARD_FAIL_RETRIES);
                     if give_up {
-                        let rc = (-s.fd) as u32;
+                        let rc = (-s.file) as u32;
                         let p = log_field(&mut s.log_buf, 0, b"[nvbench] no fs rc=", rc);
                         dev_log(sys, 3, s.log_buf.as_ptr(), p);
                         s.phase = PH_NOFS;
                     }
-                    s.fd = -1;
+                    s.file = -1;
                 } else {
                     if s.dbg & DBG_OPEN_OK == 0 {
                         s.dbg |= DBG_OPEN_OK;
-                        let p = log_field_i32(&mut s.log_buf, 0, b"[nvbench] open ok fd=", s.fd);
+                        let p =
+                            log_field_i32(&mut s.log_buf, 0, b"[nvbench] open ok file=", s.file);
                         dev_log(sys, 3, s.log_buf.as_ptr(), p);
                     }
-                    // The fd proves the provider is up, so its capability
+                    // The file proves the provider is up, so its capability
                     // bitmap is now meaningful. `io_mode = 1` on a provider
                     // without FS_CAP_FSYNC_ASYNC aborts with a named reason:
                     // falling back to the synchronous path would publish a
@@ -1076,7 +1067,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     if !s.rand_seeked {
                         let mut arg = seek::encode(u64::from(s.rand_off));
                         let src = (sys.provider_call)(
-                            s.fd,
+                            s.file,
                             FS_SEEK,
                             arg.as_mut_ptr(),
                             seek::ARG_LEN,
@@ -1135,30 +1126,30 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 let bs_nz = if bs == 0 { 4096u64 } else { bs as u64 };
                 let total = (s.seq_blocks as u64).wrapping_mul(bs_nz);
 
-                // First entry: close any write fd, open read-only, arm cursor.
-                // The open retries on E_AGAIN (fat32 still initialising — at a
+                // First entry: close any write file, open read-only, arm cursor.
+                // The open retries on answer::RETRY (fat32 still initialising — at a
                 // larger tick its async init is slow, so even past start_delay
                 // the provider may not be ready), exactly like PH_OPEN. Only a
-                // HARD error (e.g. ENOENT: file absent after a cold boot) is a
+                // HARD error (e.g. NOT_FOUND: file absent after a cold boot) is a
                 // real verify failure — that IS the durability signal.
                 if s.dbg & DBG_VERIFY_OPEN == 0 {
-                    if s.fd >= 0 {
+                    if s.file >= 0 {
                         (sys.provider_call)(
-                            s.fd,
+                            s.file,
                             FS_CLOSE,
                             core::ptr::null_mut(),
                             0,
                             core::ptr::null_mut(),
                             0,
                         );
-                        s.fd = -1;
+                        s.file = -1;
                     }
                     let path: &[u8] = if s.root_path != 0 {
                         PATH_ROOT
                     } else {
                         PATH_WAL
                     };
-                    let rfd = (sys.provider_call)(
+                    let rfile = (sys.provider_call)(
                         -1,
                         FS_OPEN,
                         path.as_ptr() as *mut u8,
@@ -1166,28 +1157,28 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         core::ptr::null_mut(),
                         0,
                     );
-                    s.last_open_rc = rfd;
-                    if later(rfd) {
+                    s.last_open_rc = rfile;
+                    if later(rfile) {
                         // Provider not ready — retry next step (don't arm).
                         s.open_retries += 1;
                         if s.open_retries < s.open_retry_max {
                             emit_metrics(s, sys);
                             return StepReturn::Continue;
                         }
-                        // Fall through to fail on persistent E_AGAIN.
+                        // Fall through to fail on persistent answer::RETRY.
                     }
-                    s.fd = rfd;
+                    s.file = rfile;
                     s.verify_off = 0;
                     s.dbg |= DBG_VERIFY_OPEN;
-                    if s.fd < 0 {
+                    if s.file < 0 {
                         // Hard open failure (file absent / provider gone) — a
                         // durability failure in verify_only mode.
                         s.verify_fail = 1;
                         let p = log_field_i32(
                             &mut s.log_buf,
                             0,
-                            b"[nvbench] verify FAIL open rfd=",
-                            s.fd,
+                            b"[nvbench] verify FAIL open rfile=",
+                            s.file,
                         );
                         dev_log(sys, 3, s.log_buf.as_ptr(), p);
                         s.phase = PH_REPORT;
@@ -1200,12 +1191,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     }
                 }
 
-                if s.phase == PH_VERIFY && s.fd >= 0 {
+                if s.phase == PH_VERIFY && s.file >= 0 {
                     let mut read_sectors = 0u32;
                     let mut bad = false;
                     while s.verify_off < total && read_sectors < VERIFY_SECTORS_PER_STEP {
                         let n = (sys.provider_call)(
-                            s.fd,
+                            s.file,
                             FS_READ,
                             core::ptr::null_mut(),
                             0,
@@ -1245,14 +1236,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     }
                     if bad || s.verify_off >= total {
                         (sys.provider_call)(
-                            s.fd,
+                            s.file,
                             FS_CLOSE,
                             core::ptr::null_mut(),
                             0,
                             core::ptr::null_mut(),
                             0,
                         );
-                        s.fd = -1;
+                        s.file = -1;
                         let mut p = 0usize;
                         if !bad {
                             p = log_field(
@@ -1274,16 +1265,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
             }
             PH_REPORT => {
-                if s.fd >= 0 {
+                if s.file >= 0 {
                     (sys.provider_call)(
-                        s.fd,
+                        s.file,
                         FS_CLOSE,
                         core::ptr::null_mut(),
                         0,
                         core::ptr::null_mut(),
                         0,
                     );
-                    s.fd = -1;
+                    s.file = -1;
                 }
                 let mut p = 0usize;
                 p = log_field(&mut s.log_buf, p, b"[nvbench] done fsyncs=", s.fsyncs);
@@ -1326,7 +1317,7 @@ unsafe fn emit_metrics(s: &mut ModuleState, sys: &SyscallTable) {
         p = log_field(&mut s.log_buf, p, b" steps=", s.steps as u32);
         p = log_field_i32(&mut s.log_buf, p, b" rc=", s.last_open_rc);
         p = log_field(&mut s.log_buf, p, b" retries=", s.open_retries);
-        p = log_field_i32(&mut s.log_buf, p, b" fd=", s.fd);
+        p = log_field_i32(&mut s.log_buf, p, b" file=", s.file);
         p = log_field(&mut s.log_buf, p, b" fsyncs=", s.fsyncs);
         p = log_field(&mut s.log_buf, p, b" vfail=", s.verify_fail);
         dev_log(sys, 3, s.log_buf.as_ptr(), p);

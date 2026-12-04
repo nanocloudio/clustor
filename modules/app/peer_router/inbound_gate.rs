@@ -106,11 +106,6 @@ impl Gate {
         self.shed[dest] = self.shed[dest].wrapping_add(1);
         Verdict::Shed
     }
-
-    /// Whether records for `dest` are being shed.
-    pub fn shedding(&self, dest: usize) -> bool {
-        self.shedding[dest]
-    }
 }
 
 /// Where the walk's records go.

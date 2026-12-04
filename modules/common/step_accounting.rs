@@ -34,6 +34,12 @@ pub struct CompStepHist {
     buckets: [u32; COMP_STEP_BUCKETS],
 }
 
+impl Default for CompStepHist {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CompStepHist {
     pub const fn new() -> Self {
         Self {

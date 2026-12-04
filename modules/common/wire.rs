@@ -9,11 +9,6 @@
 //! through `modules/common/replica_facade.rs` instead of importing
 //! these constants directly.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface so single-module rustc invocations see unused items"
-)]
-
 // ── Fixed-layout codec primitives ───────────────────────────────────────────
 //
 // Every payload in this file is a fixed sequence of little-endian
@@ -1510,6 +1505,12 @@ pub const PEER_CHECK_CHAIN: u32 = 0x0000_0001;
 pub const PEER_CHECK_SAN: u32 = 0x0000_0008;
 /// The peer proved possession of the key its credential names.
 pub const PEER_CHECK_KEY_POSSESSION: u32 = 0x0000_0010;
+/// The peer's key matched one of the profile's configured pins.
+pub const PEER_CHECK_PINNED: u32 = 0x0000_0020;
+/// The checks that authenticate a key: a CA profile validates its chain,
+/// the pinned profile matches it against a pin. Either, with key
+/// possession, makes the fingerprint an identity.
+pub const PEER_CHECK_AUTHENTICATED: u32 = PEER_CHECK_CHAIN | PEER_CHECK_PINNED;
 
 /// A decoded `MSG_PEER_IDENTITY`, with offsets rather than slices so
 /// a caller can copy out of its own scratch buffer without holding a
@@ -1532,23 +1533,29 @@ pub struct PeerIdentity {
 
 impl PeerIdentity {
     /// Whether this record establishes an identity worth binding: the
-    /// profile's checks passed, the chain reached an anchor, and the
-    /// peer proved it holds the key. A fingerprint without those is a
-    /// value copied off a certificate anyone could present.
+    /// profile's checks passed, the peer proved it holds the key, and the
+    /// key was authenticated — its chain reached an anchor, or it matched
+    /// a configured pin. A fingerprint without those is a value copied
+    /// off a certificate anyone could present.
     #[inline]
     #[must_use]
     pub fn is_established(&self) -> bool {
         self.result == PEER_RESULT_OK
-            && (self.flags & PEER_CHECK_CHAIN) != 0
             && (self.flags & PEER_CHECK_KEY_POSSESSION) != 0
+            && (self.flags & PEER_CHECK_AUTHENTICATED) != 0
     }
 
-    /// Whether the principal name may be used to authorize. Requires
-    /// everything `is_established` does plus a verified SAN.
+    /// Whether the principal name may be used to authorize. A name is
+    /// an authority's statement: it requires everything `is_established`
+    /// does, a validated chain, and a verified SAN. A pin authenticates
+    /// a key, not a name.
     #[inline]
     #[must_use]
     pub fn has_principal(&self) -> bool {
-        self.is_established() && (self.flags & PEER_CHECK_SAN) != 0 && self.principal_len > 0
+        self.is_established()
+            && (self.flags & PEER_CHECK_CHAIN) != 0
+            && (self.flags & PEER_CHECK_SAN) != 0
+            && self.principal_len > 0
     }
 
     /// The app-facing connection id this session's frames carry: the
@@ -1607,15 +1614,18 @@ pub const PEER_IDENTITY_FP_MAX: usize = 32;
 pub const PEER_RESULT_NO_CREDENTIAL: u8 = 1;
 
 /// Encode a `MSG_PEER_IDENTITY` payload re-keyed to `session_id`: an
-/// established key `fp` (an mTLS certificate whose chain and key
-/// possession were checked; SHA-256 fingerprint), or — with
-/// `fp` `None` — no identity, which clears any binding the id held. No
-/// principal is carried. `out` holds at least `PEER_IDENTITY_HDR +
-/// PEER_IDENTITY_FP_MAX`; returns the payload length.
+/// established key `fp` (SHA-256 fingerprint of an mTLS certificate's
+/// key) with `checks`, the `PEER_CHECK_*` bits the transport reported
+/// ran for it, or — with `fp` `None` — no identity, which clears any
+/// binding the id held. The checks are carried, not asserted: the
+/// record says what the handshake established, and a consumer judges it
+/// by `is_established`. No principal is carried. `out` holds at least
+/// `PEER_IDENTITY_HDR + PEER_IDENTITY_FP_MAX`; returns the payload length.
 pub fn encode_peer_identity(
     out: &mut [u8],
     session_id: u32,
     fp: Option<&[u8]>,
+    checks: u32,
     not_after: u64,
 ) -> usize {
     let fp = fp.map_or(&[][..], |f| &f[..f.len().min(PEER_IDENTITY_FP_MAX)]);
@@ -1623,12 +1633,7 @@ pub fn encode_peer_identity(
     let (result, kind, flags, alg) = if fp.is_empty() {
         (PEER_RESULT_NO_CREDENTIAL, 0, 0, 0)
     } else {
-        (
-            PEER_RESULT_OK,
-            1,
-            PEER_CHECK_CHAIN | PEER_CHECK_KEY_POSSESSION,
-            1,
-        )
+        (PEER_RESULT_OK, 1, checks, 1)
     };
     Writer::new(out)
         .u32(session_id)
@@ -2093,7 +2098,7 @@ pub mod metric_ids {
     pub const WAL_SEGMENT_SEQ: u16 = 0x0003;
     /// UpDownCounter: entries written but not yet group-fsynced.
     pub const WAL_PENDING_DEPTH: u16 = 0x0004;
-    /// Gauge: last FS_OPEN_CREATE return (>=0 = disk fd, <0 = errno;
+    /// Gauge: last FS_OPEN_CREATE return (>=0 = disk file, <0 = answer;
     /// in-memory fallback diagnostic).
     pub const WAL_OPEN_RC: u16 = 0x0005;
     /// Counter: module_step invocations (frozen = not being stepped).
@@ -2163,7 +2168,7 @@ pub mod metric_ids {
     /// different segment mode; the segment stays unopened and entries
     /// go un-acked.
     pub const WAL_PREALLOCATE_FAILURES: u16 = 0x0018;
-    /// Gauge: the errno of the most recent `PREALLOCATE` refusal
+    /// Gauge: the answer of the most recent `PREALLOCATE` refusal
     /// (negative), or `0` when preallocation has never been refused.
     /// Pairs with `WAL_SEGMENT_MODE` to say WHY a node is not in
     /// protected fixed-segment operation.
@@ -2283,6 +2288,13 @@ pub mod metric_ids {
     pub const THROTTLE_ADMITTED: u16 = 0x0001;
     pub const THROTTLE_REJECTED: u16 = 0x0002;
 
+    // the gateway's surface (module_id = 0x0D)
+    /// Counter: responses dropped because the retry slot still held one.
+    pub const SURFACE_RESPONSES_DROPPED: u16 = 0x0001;
+    /// Counter: replies to `client_requests` producers that read none,
+    /// discarded.
+    pub const SURFACE_CLIENT_REPLIES_DISCARDED: u16 = 0x0002;
+
     // admission (module_id = 0x0B)
     /// UpDownCounter: remaining entry-credit pool.
     pub const FLOW_ENTRY_CREDITS: u16 = 0x0001;
@@ -2335,7 +2347,7 @@ pub mod metric_ids {
     pub const NVBENCH_OPEN_RC: u16 = 0x0007;
     pub const NVBENCH_OPEN_RETRIES: u16 = 0x0008;
     pub const NVBENCH_VERIFY_FAIL: u16 = 0x0009;
-    /// Counter: failed FS_WRITE/FS_SEEK/FS_FSYNC ops (short write, errno).
+    /// Counter: failed FS_WRITE/FS_SEEK/FS_FSYNC ops (short write, answer).
     /// Non-zero invalidates the throughput figures for the run.
     pub const NVBENCH_IO_ERRORS: u16 = 0x000A;
     /// Gauge: 0 = synchronous QD1 tier, 1 = pipelined async-fence tier.
@@ -2348,9 +2360,9 @@ pub mod metric_ids {
     /// depth with no backpressure means the bench, not the device, is
     /// the limiter.
     pub const NVBENCH_FENCES_OUTSTANDING: u16 = 0x000E;
-    /// Counter: `FS_WRITE_ASYNC` backpressure events (E_AGAIN or short).
+    /// Counter: `FS_WRITE_ASYNC` backpressure events (answer::RETRY or short).
     pub const NVBENCH_WRITE_AGAIN: u16 = 0x000F;
-    /// Counter: `FS_FSYNC_SUBMIT` backpressure events (E_AGAIN).
+    /// Counter: `FS_FSYNC_SUBMIT` backpressure events (answer::RETRY).
     pub const NVBENCH_FENCE_AGAIN: u16 = 0x0010;
 
     // consensus_bench (module_id = 0x17) — L2 consensus load injector.

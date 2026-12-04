@@ -18,12 +18,6 @@
 //! off-DUT.)
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other clustor modules and the \
-              host tests"
-)]
 
 use core::ffi::c_void;
 
@@ -33,11 +27,11 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/log_fmt.rs"]
-mod log_fmt;
+pub mod log_fmt;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 #[path = "../../common/wire_channels.rs"]
-mod wire_channels;
+pub mod wire_channels;
 use log_fmt::log_field;
 
 const METRICS_INTERVAL_MS: u64 = 1000;
@@ -103,10 +97,6 @@ struct ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
@@ -233,10 +223,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                             wire::MSG_CLIENT_PROPOSAL,
                             payload,
                         );
-                        // SIGNED compare: a full channel returns CHAN_EAGAIN (-11),
+                        // SIGNED compare: a full channel returns `answer::RETRY` (-11),
                         // not 0 — `(wrote as usize)` would wrap it to a huge value
                         // and mis-read it as success. Anything < the frame length
-                        // (negative errno or short) means nothing landed: real
+                        // (negative answer or short) means nothing landed: real
                         // backpressure -> count blocked and retry the SAME proposal.
                         if wrote < frame_len {
                             s.blocked = s.blocked.saturating_add(1);

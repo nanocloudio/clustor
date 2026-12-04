@@ -9,11 +9,6 @@
 //! `#[path]`-mounted alongside `wire.rs`; the parent must `include!`
 //! the SDK runtime, which supplies `fmt_u32_raw`.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-mounted helper surface; each consumer uses a subset"
-)]
-
 /// Append `tag` + decimal `val` into `buf` at `pos`; returns the new
 /// position. A field that would overrun `buf` (worst case
 /// `tag.len() + 10` bytes) is dropped and `pos` returned unchanged.
@@ -25,9 +20,9 @@ pub fn log_field(buf: &mut [u8], pos: usize, tag: &[u8], val: u32) -> usize {
 }
 
 /// Like `log_field` but for a possibly-negative `i32` (e.g. an
-/// errno-style FS return code): writes `tag`, a leading `-` when
+/// answer-style FS return code): writes `tag`, a leading `-` when
 /// negative, then the magnitude (worst case `tag.len() + 11` bytes).
-/// `FS_OPEN_CREATE` returns a tagged fd (positive) or `-errno`.
+/// `FS_OPEN_CREATE` returns a tagged file (positive) or `-answer`.
 pub fn log_field_i32(buf: &mut [u8], pos: usize, tag: &[u8], val: i32) -> usize {
     let mut digits = [0u8; 11];
     let mut n = 0usize;

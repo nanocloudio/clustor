@@ -109,12 +109,6 @@
 //! | 9   | profile                | u8  | 0    | Capacity profile admitted and reported: 0 = rp2350 (64 sessions / 64 flows / 16 VIP bindings), 1 = pi5 (4096 / 4096 / 1024), 2 = server (65536 / 65536 / 16384). Must fit the variant's arena or init fails (-3). |
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other clustor modules and the \
-              host tests"
-)]
 
 use core::ffi::c_void;
 
@@ -125,48 +119,48 @@ use fluxor_rt::*;
 
 use abi::contracts::net::session_ctrl;
 #[path = "../../common/attachment_registry.rs"]
-mod attachment_registry;
+pub mod attachment_registry;
 #[path = "../../common/check_barrier.rs"]
-mod check_barrier;
+pub mod check_barrier;
 use check_barrier::{Assigned, CheckBarrier, MAX_CHECKS};
 #[path = "../../common/directory_scope.rs"]
-mod directory_scope;
+pub mod directory_scope;
 #[path = "../../common/session_directory_face.rs"]
-mod face;
+pub mod face;
 #[path = "../../common/failover_registry.rs"]
-mod failover_registry;
+pub mod failover_registry;
 #[path = "../../common/operation_registry.rs"]
-mod operation_registry;
+pub mod operation_registry;
 #[path = "../../common/region_registry.rs"]
-mod region_registry;
+pub mod region_registry;
 #[path = "../../common/replica_facade.rs"]
-mod replica_facade;
+pub mod replica_facade;
 #[path = "../../common/reservation_registry.rs"]
-mod reservation_registry;
+pub mod reservation_registry;
 #[path = "../../common/session_registry.rs"]
-mod session_registry;
+pub mod session_registry;
 /// The SDK's SHA-256: the digest the VIP registry derives emission-token
 /// capabilities with (and the custody-context digest for bound keys).
 use fluxor_sdk::crypto::sha256;
 #[path = "../../common/slot_index.rs"]
-mod slot_index;
+pub mod slot_index;
 #[path = "../../common/transport_registry.rs"]
-mod transport_registry;
+pub mod transport_registry;
 #[path = "../../common/vip_registry.rs"]
-mod vip_registry;
+pub mod vip_registry;
 use face::{
     grant_command, hello_ack, reply_to_frame, request_to_command, FACE_ATTACH, FACE_DETACH,
     FACE_EPOCH_BUMP, FACE_GRANT, FACE_NONE,
 };
 use session_ctrl as sc;
 #[path = "../../common/timing.rs"]
-mod timing;
+pub mod timing;
 #[path = "../../common/wal_frame.rs"]
-mod wal_frame;
+pub mod wal_frame;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 #[path = "../../common/wire_channels.rs"]
-mod wire_channels;
+pub mod wire_channels;
 
 use attachment_registry::{
     AtExportCursor, AtInstaller, AttachmentRegistry, AttachmentReply, AT_MAX_CMD, AT_PROFILE_PI5,
@@ -376,7 +370,7 @@ unsafe fn refuse_oversized_arm_check(s: &mut ModuleState, plen: usize) {
     if plen < 38 {
         return;
     }
-    let mut out = [0u8; 16 + 4 + 32 + 1];
+    let mut out = [0u8; ARM_VERDICT_LEN];
     out[..20].copy_from_slice(&s.msg_buf[..20]);
     out[20..52].copy_from_slice(&digest(&s.msg_buf[38..plen]));
     out[52] = 0x80 | VB_ST_UNAUTHORIZED;
@@ -403,7 +397,7 @@ unsafe fn answer_token_check(s: &mut ModuleState, msg_type: u8, req: &[u8]) {
         }
         let _ = wire_channels::channel_write_msg(sys, s.out_replies, MSG_FLOW_TOKEN_VERDICT, &out);
     } else {
-        let mut out = [0u8; 16 + 4 + 32 + 1];
+        let mut out = [0u8; ARM_VERDICT_LEN];
         let Some(v) = s.vip.answer_arm_check(req, digest, &mut out) else {
             return;
         };
@@ -490,6 +484,9 @@ const REPLY_MAX: usize = max_usize(
         max_usize(AT_REPLY_LEN, RS_REPLY_LEN),
     ),
 );
+/// An arm-auth verdict: the first 20 bytes of the check it answers, the
+/// 32-byte digest of the arm it judged, and the verdict byte.
+const ARM_VERDICT_LEN: usize = 16 + 4 + 32 + 1;
 const _: () = assert!(
     CMD_MAX + 2 <= MSG_BUF && TR_WIRE_REPLY_LEN > TR_REPLY_LEN,
     "every namespace's command fits the entry body"
@@ -1141,6 +1138,7 @@ unsafe fn mon_reply(s: &mut ModuleState, reply: &SessionReply) {
             SR_ST_GRANT_INVALID => b"grant_invalid",
             SR_ST_RESERVATION_BEHIND => b"reservation_behind",
             SR_ST_MIRROR_REGRESSION => b"mirror_regression",
+            SR_ST_LEASE_LAPSED => b"lease_lapsed",
             _ => b"malformed",
         };
         (MON_EV_REJECTED, reason)
@@ -1168,28 +1166,33 @@ unsafe fn mon_reply(s: &mut ModuleState, reply: &SessionReply) {
     };
     let status: &[u8] = if reply.status == SR_ST_OK { b"ok" } else { b"" };
     let mon_ptr = s.mon_buf.as_mut_ptr();
-    let _ = dev_mon_session(
-        sys,
-        s.self_idx,
+    let session = MonSession {
+        self_idx: s.self_idx,
+        session_id: reply.session_id.as_ptr(),
+        epoch: reply.epoch,
+    };
+    let ev = MonSessionEvent {
         event,
-        reply.session_id.as_ptr(),
-        reply.epoch,
-        core::ptr::null(),
-        core::ptr::null(),
+        anchor_id: core::ptr::null(),
+        worker_id: core::ptr::null(),
         reason,
         status,
-        mon_ptr,
-        192,
-    );
+    };
+    let _ = dev_mon_session(sys, &session, &ev, mon_ptr, 192);
 }
 
 // ── Module interface ────────────────────────────────────────────────
 
-fluxor_rt::module_facts! { state: ModuleState }
-
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
+// Every record `replies` carries is one envelope around a namespace reply
+// (its 8-byte request-id prefix ahead of the reply), a flow-token verdict or
+// an arm-auth verdict.
+fluxor_rt::module_facts! {
+    state: ModuleState,
+    records: [
+        out 1 REPLIES_MAX_RECORD = wire::ENVELOPE_HDR
+            + max_usize(max_usize(8 + REPLY_MAX, TR_TOKEN_LEN + 1), ARM_VERDICT_LEN),
+    ],
+}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
@@ -1888,19 +1891,19 @@ unsafe fn mon_vip_moved(s: &mut ModuleState, reply: &VipReply) {
     let mut service_id = [0u8; 16];
     service_id.copy_from_slice(&reply.key[..16]);
     let mon_ptr = s.mon_buf.as_mut_ptr();
-    let _ = dev_mon_session(
-        sys,
-        s.self_idx,
-        MON_EV_VIP_MOVED,
-        service_id.as_ptr(),
-        reply.vip_epoch as u32,
-        core::ptr::null(),
-        core::ptr::null(),
-        b"vip_activate",
-        b"ok",
-        mon_ptr,
-        192,
-    );
+    let session = MonSession {
+        self_idx: s.self_idx,
+        session_id: service_id.as_ptr(),
+        epoch: reply.vip_epoch as u32,
+    };
+    let ev = MonSessionEvent {
+        event: MON_EV_VIP_MOVED,
+        anchor_id: core::ptr::null(),
+        worker_id: core::ptr::null(),
+        reason: b"vip_activate",
+        status: b"ok",
+    };
+    let _ = dev_mon_session(sys, &session, &ev, mon_ptr, 192);
 }
 
 /// Smoke sequence: BIND → RESERVE(4096) → RESERVE(4096). The second

@@ -62,9 +62,10 @@ feed.
 
 ## RBAC
 
-RBAC is implemented in `modules/app/operations/rbac.rs`. Four role
-bits exist: `ROLE_OPERATOR`, `ROLE_TENANT_ADMIN`, `ROLE_OBSERVER`,
-and `ROLE_BREAKGLASS`.
+RBAC is implemented in `modules/app/operations/rbac.rs`. Three role
+bits exist: `ROLE_OPERATOR` (0x01), `ROLE_OBSERVER` (0x04) and
+`ROLE_BREAKGLASS` (0x08). Bit 0x02 is unassigned: no identity
+resolves to a tenant-admin role.
 
 Identity resolution depends on the request origin:
 

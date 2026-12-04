@@ -65,13 +65,13 @@ when = { aead = ["1", "2"] }
 # Not scoped, therefore. Scoped to `disk` it read as true of the ledger and
 # was harmless only while nothing honoured it: once a build's grant set
 # followed its variants, the volatile build lost `fs`, its snapshot open was
-# refused EACCES, and `snap_begin` read that as "FS present, open failed"
-# (EACCES is neither ENODEV nor ENOSYS) and retried for ever. The leader
+# refused DENIED, and `snap_begin` read that as "FS present, open failed"
+# (DENIED is neither NO_DEVICE nor UNKNOWN_OP) and retried for ever. The leader
 # demanded a snapshot 112 times and logged 112 `[snap] open fail`, so a
 # restarted follower was never rebuilt.
 # Optional, not required: where no provider answers `fs` — a bcm2712 node
-# has none, and the memory configs run there — `snap_begin` reads ENODEV or
-# ENOSYS as "no FS at all, nothing to durably install" and carries on. That
+# has none, and the memory configs run there — `snap_begin` reads NO_DEVICE or
+# UNKNOWN_OP as "no FS at all, nothing to durably install" and carries on. That
 # is a fallback the module really implements, which is what `optional` means;
 # a required claim would refuse those graphs outright.
 #

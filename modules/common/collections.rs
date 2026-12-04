@@ -1,10 +1,5 @@
 //! Fixed-size collections for no_std modules.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface so single-module rustc invocations see unused items"
-)]
-
 /// Fixed-capacity ring buffer. `N` must be a power of 2 for efficient wrapping.
 ///
 /// Stores items inline — no heap allocation. Suitable for entry queues,

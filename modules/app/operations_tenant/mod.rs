@@ -14,12 +14,6 @@
 //! run this type, so a graph including them may run as a workload.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other clustor modules and the \
-              host tests"
-)]
 
 /// The kernel step-time scrape: off, as this type holds no `monitor`.
 const KERNEL_STEPS: bool = false;

@@ -64,14 +64,11 @@
 //! its plaintext, so the plaintext length and `C` are always equal;
 //! both are bound because the v1 AAD names both.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into several modules and host tests; each consumer uses a subset of the surface"
-)]
-
 use crate::abi::contracts::key_vault as kv;
 use crate::abi::SyscallTable;
 use crate::collections::Crc32c;
+
+use fluxor_abi::answer;
 
 // ── Suites ──────────────────────────────────────────────────────────────
 
@@ -482,23 +479,15 @@ pub fn master_label(
 
 // ── KEY_VAULT client ────────────────────────────────────────────────────
 
-/// `EINVAL`: a request this client will not put on the wire.
-const E_INVAL: i32 = -22;
-
-/// `EAGAIN`: the vault cannot answer a labelled open yet — its image is
-/// still loading, or a newly generated persisted key is not yet durable.
-/// The caller asks again on a later step.
-pub const E_AGAIN: i32 = -11;
-
 /// Open epoch `epoch`'s persisted master (`KDF_KEY`), generating it when
-/// `create`. Returns the handle or a negative errno (`-ENOENT` when
-/// absent and not created, [`E_AGAIN`] when the vault cannot answer yet).
+/// `create`. Returns the handle or a negative answer (`-NOT_FOUND` when
+/// absent and not created, [`answer::RETRY`] when the vault cannot answer yet).
 ///
 /// # Safety
 /// `sys` must reach live kernel routines per the module ABI.
 pub unsafe fn open_master(sys: &SyscallTable, label: &[u8], create: bool) -> i32 {
     if label.len() > MASTER_LABEL_CAP {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let mut arg = [0u8; kv::open::HEADER + MASTER_LABEL_CAP];
     let Some(n) = kv::open::encode(
@@ -510,7 +499,7 @@ pub unsafe fn open_master(sys: &SyscallTable, label: &[u8], create: bool) -> i32
             label,
         },
     ) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let op = if create {
         kv::OPEN_OR_GENERATE
@@ -547,11 +536,11 @@ pub unsafe fn persisted(sys: &SyscallTable, handle: i32) -> bool {
 /// `sys` must reach live kernel routines per the module ABI.
 pub unsafe fn destroy_label(sys: &SyscallTable, label: &[u8]) -> i32 {
     if label.len() > MASTER_LABEL_CAP {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let mut arg = [0u8; 1 + MASTER_LABEL_CAP];
     let Some(n) = kv::destroy_by_label::encode(&mut arg, label) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     (sys.provider_call)(
         -1,
@@ -579,7 +568,7 @@ pub unsafe fn derive(
     const LABEL_CAP: usize = 32;
     const CONTEXT_CAP: usize = 64;
     if label.len() > LABEL_CAP || context.len() > CONTEXT_CAP {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let mut arg = [0u8; kv::derive::LABEL + LABEL_CAP + CONTEXT_CAP];
     let Some(n) = kv::derive::encode(
@@ -591,7 +580,7 @@ pub unsafe fn derive(
             context,
         },
     ) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     (sys.provider_call)(
         master,
@@ -659,7 +648,7 @@ pub unsafe fn aead(
     use kv::units as u;
     let AeadBuf { data, len, tag } = buf;
     if len > u::MAX_UNIT {
-        return Aead::Refused(E_INVAL);
+        return Aead::Refused(answer::INVALID);
     }
     let mut t = [0u8; u::TAG_LEN];
     if !seal {
@@ -667,7 +656,7 @@ pub unsafe fn aead(
     }
     let mut arg = [0u8; u::MAX_ARG];
     let Some(n) = u::encode(&mut arg, nonce, &t, aad) else {
-        return Aead::Refused(E_INVAL);
+        return Aead::Refused(answer::INVALID);
     };
     let op = if seal {
         kv::AEAD_SEAL_UNITS
@@ -678,13 +667,13 @@ pub unsafe fn aead(
     if rc == 0 {
         if seal {
             let Some(sealed) = u::tag(&arg) else {
-                return Aead::Refused(E_INVAL);
+                return Aead::Refused(answer::INVALID);
             };
             core::ptr::copy_nonoverlapping(sealed.as_ptr(), tag, u::TAG_LEN);
         }
         Aead::Ok
-    } else if !seal && rc == E_INVAL {
-        // The request was checked well-formed above, so an open's `EINVAL`
+    } else if !seal && rc == answer::INVALID {
+        // The request was checked well-formed above, so an open's `INVALID`
         // is the tag not verifying.
         Aead::AuthFailed
     } else {

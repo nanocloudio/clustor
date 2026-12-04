@@ -57,9 +57,8 @@
 use super::abi::SyscallTable;
 use super::{wire, wire_channels};
 
-// Role bits
+// Role bits. 0x02 is unassigned: no identity resolves to it.
 pub const ROLE_OPERATOR: u8 = 0x01;
-pub const ROLE_TENANT_ADMIN: u8 = 0x02;
 pub const ROLE_OBSERVER: u8 = 0x04;
 pub const ROLE_BREAKGLASS: u8 = 0x08;
 
@@ -115,6 +114,7 @@ impl IdentityBinding {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Origin {
     Wire,
+    #[cfg(feature = "http")]
     Http,
 }
 
@@ -255,6 +255,7 @@ pub unsafe fn evaluate(r: &mut Rbac, sys: &SyscallTable, origin: Origin, payload
         Origin::Wire => lookup_role(r, conn_id),
         // HTTP conn_ids live in the listener's namespace; never
         // resolve them against wire identity bindings.
+        #[cfg(feature = "http")]
         Origin::Http => r.default_role,
     };
     let authorized = (role & (ROLE_OPERATOR | ROLE_BREAKGLASS)) != 0;

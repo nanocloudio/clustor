@@ -24,12 +24,6 @@
 //! ```
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other clustor modules and the \
-              host tests"
-)]
 
 use core::ffi::c_void;
 
@@ -39,11 +33,11 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/directory_front_core.rs"]
-mod core_front;
+pub mod core_front;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 #[path = "../../common/wire_channels.rs"]
-mod wire_channels;
+pub mod wire_channels;
 
 use core_front::{
     refusal_answer, FrontCore, FrontRefusal, FRONT_CMD_MAX, FRONT_REPLY_MAX, NS_AT, NS_OP, NS_RS,
@@ -92,10 +86,6 @@ struct ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block

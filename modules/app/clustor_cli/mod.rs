@@ -19,12 +19,6 @@
 //! non-zero so scripts fail closed on a damaged segment.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other clustor modules and the \
-              host tests"
-)]
 
 use core::ffi::c_void;
 
@@ -35,15 +29,14 @@ use fluxor_rt::*;
 
 // The repo's single CRC32C owner — identical source to the WAL's.
 #[path = "../../common/collections.rs"]
-mod collections;
+pub mod collections;
 use collections::Crc32c;
 // The WAL frame contract itself — the same file durability's replay
 // compiles, so wal-scan's verdict is replay's by construction.
 #[path = "../../common/wal_frame.rs"]
-mod wal_frame;
+pub mod wal_frame;
 use wal_frame::{FRAME_HDR, MAX_ENTRY_LEN};
 
-const PORT_INPUT: u8 = 0;
 const PORT_OUTPUT: u8 = 1;
 
 /// Binary staging cap for decoded `crc`/`wal-scan`/`wal-frame` input. Input
@@ -362,10 +355,6 @@ fn cmd_wal_scan(s: &mut State, a: usize, b: usize) -> (usize, i32) {
 }
 
 fluxor_rt::module_facts! { state: State }
-
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_new"]

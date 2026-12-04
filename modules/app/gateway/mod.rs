@@ -49,12 +49,6 @@
 //! a section's routing chains bill the section's driving component.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other clustor modules and the \
-              host tests"
-)]
 
 use core::ffi::c_void;
 
@@ -64,15 +58,15 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/step_accounting.rs"]
-mod step_accounting;
+pub mod step_accounting;
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 #[path = "../../common/wal_frame.rs"]
-mod wal_frame;
+pub mod wal_frame;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 #[path = "../../common/wire_channels.rs"]
-mod wire_channels;
+pub mod wire_channels;
 
 mod codec;
 mod surface;
@@ -128,10 +122,6 @@ fluxor_rt::module_facts! {
         out 7 CLIENT_RESPONSES_MAX_RECORD = surface::RESPONSE_RECORD_MAX,
     ],
 }
-
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
@@ -342,6 +332,26 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             for (h, &id) in s.comp_step.iter().zip(COMP_IDS.iter()) {
                 h.emit(sys, s.throttle.out_metrics, id, 0);
             }
+            // The surface's counted losses: a count nobody can read is
+            // not counted loss.
+            wire_channels::emit_metrics(
+                sys,
+                s.throttle.out_metrics,
+                wire::SOURCE_ID_SURFACE,
+                0,
+                &[
+                    (
+                        wire::metric_ids::SURFACE_RESPONSES_DROPPED,
+                        wire::METRIC_KIND_COUNTER,
+                        i64::from(surface::responses_dropped(&s.surface)),
+                    ),
+                    (
+                        wire::metric_ids::SURFACE_CLIENT_REPLIES_DISCARDED,
+                        wire::METRIC_KIND_COUNTER,
+                        i64::from(surface::client_replies_discarded(&s.surface)),
+                    ),
+                ],
+            );
         }
 
         let work_after = surface::work_count(&s.surface)

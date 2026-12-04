@@ -37,6 +37,8 @@ use super::{
 };
 use fs_step::{later, Io};
 
+use fluxor_abi::answer;
+
 /// Frame header size, as `u32` for the cursor/offset arithmetic in
 /// this file. The canonical constant (and the full frame contract
 /// shared with `clustor_cli`'s `wal-scan`) is `common/wal_frame.rs`.
@@ -272,7 +274,6 @@ impl MemoryEntry {
 // FS opcodes (from abi::dev_fs)
 use super::abi::contracts::storage::fs::{seek, stat, Stat};
 const FS_OPEN: u32 = super::abi::registry::fs::OPEN;
-const FS_READ: u32 = super::abi::registry::fs::READ;
 const FS_SEEK: u32 = super::abi::registry::fs::SEEK;
 const FS_WRITE: u32 = super::abi::registry::fs::WRITE;
 const FS_FSYNC: u32 = super::abi::registry::fs::FSYNC;
@@ -286,8 +287,8 @@ const FS_OPEN_CREATE: u32 = super::abi::registry::fs::OPEN_CREATE;
 /// Remove a file by path (`modules/sdk/contracts/storage/fs.rs::UNLINK`).
 /// Gated on the provider's `caps::UNLINK` bit — see `fs_unlink_supported`.
 const FS_UNLINK: u32 = super::abi::registry::fs::UNLINK;
-/// Directory create (single-level, EEXIST-idempotent on the linux
-/// provider; bare-metal FAT32 answers a clean ENOSYS). Used once per
+/// Directory create (single-level, EXISTS-idempotent on the linux
+/// provider; bare-metal FAT32 answers a clean UNKNOWN_OP). Used once per
 /// boot to self-heal a missing `wal/` parent in dir-mode layouts.
 ///
 /// Deliberately NOT gated on `caps::MKDIR` the way `FS_UNLINK` is
@@ -316,14 +317,6 @@ const FS_CAP_FSYNC_NAME: u32 = 1 << 11;
 /// (`modules/sdk/contracts/storage/fs.rs::{CAPS, caps::UNLINK}`).
 const FS_CAPS: u32 = super::abi::registry::fs::CAPS;
 const FS_CAP_UNLINK: u32 = 1 << 5;
-/// FS ENOSYS: the provider implements no such opcode. Distinct from an
-/// allocation or device failure, which must never be reinterpreted as
-/// "this backend does not offer the feature".
-const FS_E_NOSYS: i32 = -38;
-/// FS ENOENT: the named file is not there. The read-only opener
-/// (`FS_OPEN`) answers this for a name that does not exist, which is how
-/// an absent segment is told apart from a provider that is refusing.
-const FS_E_NOENT: i32 = -2;
 
 /// The size a `STAT` answer reports, saturated to the segment cursor's
 /// width; 0 for a record that does not decode.
@@ -348,17 +341,6 @@ const NAME_FENCE_ABSENT: u8 = 2;
 const SEGMENT_MODE_DYNAMIC: i64 = 0;
 const SEGMENT_MODE_FIXED: i64 = 1;
 const SEGMENT_MODE_FALLBACK: i64 = 2;
-
-/// FS E_AGAIN / E_INPROGRESS are never failures here. Every fs call is
-/// non-blocking (`fs_step`): `EAGAIN` means nothing moved — the provider is
-/// still mounting, a bounded resource is full, or the data is not cached
-/// yet — and `EINPROGRESS` means a multi-step operation was taken and is
-/// decided on a later ask of the byte-identical request. Every sequence
-/// below keeps its in-flight request in `Wal` and resumes it on a later
-/// step; while a durable write is undecided the WAL holds new entries (raft
-/// backpressures) rather than degrading to in-memory, which would drop
-/// durability once the provider came up.
-const FS_E_INPROGRESS: i32 = fs_step::E_INPROGRESS;
 
 /// How a resumable fs sequence stands after one step's asks.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -614,7 +596,7 @@ pub struct Wal {
     last_req_index: u64,
 
     // File I/O
-    fd: i32, // file descriptor for current segment, -1 = not open
+    file: i32, // file descriptor for current segment, -1 = not open
     /// One-shot guard for the `[wal] open fail` hard-error log.
     no_fs_logged: bool,
     /// In-memory retention marker. Set ONLY by the `volatile` build
@@ -623,12 +605,12 @@ pub struct Wal {
     /// `write_errors`, retry next step) so raft backpressures instead
     /// of the WAL acking entries it can't persist — a disk graph must
     /// never silently certify durability it doesn't have. While
-    /// `fd < 0` the WAL treats the FS as "coming up" (E_AGAIN-patient)
+    /// `file < 0` the WAL treats the FS as "coming up" (answer::RETRY-patient)
     /// or broken (hard error), and waits either way.
     no_fs: bool,
     /// One-shot guard for the dir-mode `wal/` parent self-heal: nothing
     /// creates `wal/` outside the test harness, and the provider maps
-    /// every open failure to one errno, so a missing parent is
+    /// every open failure to one answer, so a missing parent is
     /// indistinguishable from a dead disk until mkdir+retry has been
     /// tried once.
     mkdir_attempted: bool,
@@ -643,7 +625,7 @@ pub struct Wal {
     write_buf: [u8; WRITE_BUF_SIZE],
     write_pos: u16,
     /// The staged bytes end in a zero-length replay terminator after a
-    /// truncate. Such a batch is flushed immediately and the fd is rewound to
+    /// truncate. Such a batch is flushed immediately and the file is rewound to
     /// logical `cursor` before fsync/ack.
     staged_terminator: bool,
 
@@ -710,7 +692,7 @@ pub struct Wal {
     retire_partial: bool,
     /// Write state the truncation publishes once the range is inert:
     /// descriptor, sequence, cursor, and physical extent.
-    retire_fd: i32,
+    retire_file: i32,
     retire_seq: u32,
     retire_cursor: u32,
     retire_high_water: u32,
@@ -733,7 +715,7 @@ pub struct Wal {
     // Replay state
     phase: u8,             // PHASE_REPLAY or PHASE_NORMAL
     replay_seg: u32,       // current segment being replayed
-    replay_fd: i32,        // fd for replay segment, -1 = none
+    replay_file: i32,      // file for replay segment, -1 = none
     replay_file_size: u32, // total bytes in replay segment
     replay_pos: u32,       // current read position
     /// Consecutive `FS_OPEN` failures while scanning for the next
@@ -805,14 +787,14 @@ pub struct Wal {
     name_fence_fail_logged: bool,
     pub fixed_segment: u8,
     fixed_segment_active: bool,
-    /// Set once `PREALLOCATE` has answered `ENOSYS` for this provider:
+    /// Set once `PREALLOCATE` has answered `UNKNOWN_OP` for this provider:
     /// fixed segments were requested, the backend has no such opcode,
     /// and every segment is a normal dynamically grown file. Reported
     /// as `SEGMENT_MODE_FALLBACK` so protected operation and
     /// compatibility operation are distinguishable from outside.
     preallocate_unsupported: bool,
-    /// The errno of the most recent `PREALLOCATE` refusal that was NOT
-    /// `ENOSYS` (allocation or device failure), or 0. Reported as
+    /// The answer of the most recent `PREALLOCATE` refusal that was NOT
+    /// `UNKNOWN_OP` (allocation or device failure), or 0. Reported as
     /// `WAL_PREALLOCATE_ERRNO`.
     preallocate_errno: i32,
     /// Counter behind `WAL_PREALLOCATE_FAILURES`.
@@ -888,14 +870,14 @@ pub struct Wal {
     entryreq_notfound: u32,
     /// Serves refused because the segment would not open (telemetry).
     entryreq_open_fail: u32,
-    /// The read fd an entry serve holds open on a SEALED segment, and
+    /// The read file an entry serve holds open on a SEALED segment, and
     /// that segment. A catch-up asks for a segment's entries one by one,
     /// and on a FAT32 root every open is a directory scan that can answer
-    /// `E_AGAIN`, so opening per entry caps a catch-up at the scan rate
+    /// `answer::RETRY`, so opening per entry caps a catch-up at the scan rate
     /// and refuses some serves outright. The live segment is never held
-    /// (its size grows under the writer); a retired segment drops its fd
+    /// (its size grows under the writer); a retired segment drops its file
     /// before the unlink.
-    serve_fd: i32,
+    serve_file: i32,
     serve_seg: u32,
     /// Diagnostic: entry requests served via the below-floor segment scan.
     entryreq_scan_served: u32,
@@ -918,9 +900,9 @@ pub struct Wal {
     scan_target: u64,
     /// Segment currently being walked.
     scan_seg: u32,
-    /// Read-only fd on `scan_seg` (-1 = none). Kept open across steps
-    /// and across served requests as a warm cursor. Never `s.fd`.
-    scan_fd: i32,
+    /// Read-only file on `scan_seg` (-1 = none). Kept open across steps
+    /// and across served requests as a warm cursor. Never `s.file`.
+    scan_file: i32,
     scan_pos: u32,
     scan_file_size: u32,
     /// Consecutive missing-segment opens (gap tolerance, as replay).
@@ -1012,8 +994,8 @@ pub struct Wal {
     //
     // No fs call waits on the device, so every multi-call sequence keeps
     // its request here and resumes it on a later step (see `fs_step`).
-    /// An `FS_FSYNC` on `fd` was asked and has not been decided. Until it
-    /// is, nothing writes through `fd`: a re-ask is byte-identical to the
+    /// An `FS_FSYNC` on `file` was asked and has not been decided. Until it
+    /// is, nothing writes through `file`: a re-ask is byte-identical to the
     /// first ask, so its decision covers only the bytes written before it,
     /// and a write in between would be acknowledged by a fence that never
     /// covered it. Staging holds meanwhile.
@@ -1028,9 +1010,9 @@ pub struct Wal {
     /// decision. Staging holds until the next segment is the live one.
     rotating: bool,
     /// Segment admission (`OPEN_*` phases): the descriptor being admitted
-    /// is held here, never in `fd`, until the name fence admits it.
+    /// is held here, never in `file`, until the name fence admits it.
     open_phase: u8,
-    open_fd: i32,
+    open_file: i32,
     open_moved: u8,
     /// The last `FS_OPEN_CREATE` answer, for the `[wal] open rc=` line.
     open_rc: i32,
@@ -1055,7 +1037,7 @@ pub struct Wal {
     /// terminator descriptor, and whether the unlink was taken.
     rm_seq: u32,
     rm_phase: u8,
-    rm_fd: i32,
+    rm_file: i32,
     rm_moved: u8,
     rm_unlinked: bool,
     rm_taken: bool,
@@ -1065,14 +1047,14 @@ pub struct Wal {
     /// Floor-sidecar persist in flight (`SC_*`), the values it writes, and
     /// the values wanted next.
     sc_phase: u8,
-    sc_fd: i32,
+    sc_file: i32,
     sc_moved: u8,
     sc_floor: u32,
     sc_start: u32,
     floor_wanted: u32,
     start_wanted: u32,
     /// Replay's read of the floor sidecar: descriptor, bytes, buffer.
-    floor_rd_fd: i32,
+    floor_rd_file: i32,
     floor_rd_got: u8,
     floor_rd_buf: [u8; 8],
     /// Replay's open segment has been sized (`FS_STAT` answered).
@@ -1096,7 +1078,7 @@ pub struct Wal {
     sv_phase: u8,
     sv_sealed: bool,
     sv_own: bool,
-    sv_fd: i32,
+    sv_file: i32,
     sv_request_id: u32,
     sv_index: u64,
     sv_chan: i32,
@@ -1183,7 +1165,7 @@ pub unsafe fn init(s: &mut Wal) {
     s.retire_from = 0;
     s.retire_through = 0;
     s.retire_partial = false;
-    s.retire_fd = -1;
+    s.retire_file = -1;
     s.retire_seq = 0;
     s.retire_cursor = 0;
     s.retire_high_water = 0;
@@ -1229,7 +1211,7 @@ pub unsafe fn init(s: &mut Wal) {
     s.entryreq_served = 0;
     s.entryreq_notfound = 0;
     s.entryreq_open_fail = 0;
-    s.serve_fd = -1;
+    s.serve_file = -1;
     s.serve_seg = 0;
     s.entryreq_scan_served = 0;
     s.scan_active = false;
@@ -1237,7 +1219,7 @@ pub unsafe fn init(s: &mut Wal) {
     s.scan_request_id = 0;
     s.scan_target = 0;
     s.scan_seg = 0;
-    s.scan_fd = -1;
+    s.scan_file = -1;
     s.scan_pos = 0;
     s.scan_file_size = 0;
     s.scan_misses = 0;
@@ -1260,11 +1242,11 @@ pub unsafe fn init(s: &mut Wal) {
     s.segment_seq = 1;
     s.oldest_segment_seq = 1;
     s.crc = Crc32c::new();
-    s.fd = -1;
+    s.file = -1;
     s.no_fs_logged = false;
     s.no_fs = false;
     s.mkdir_attempted = false;
-    s.dbg_last_open_rc = 1; // sentinel != any real fd/errno so first rc logs
+    s.dbg_last_open_rc = 1; // sentinel != any real file/answer so first rc logs
     s.dbg_steps = 0;
     s.input_budget_bytes = 0;
     s.pump_records = 0;
@@ -1286,7 +1268,7 @@ pub unsafe fn init(s: &mut Wal) {
     s.fsync_buckets = [0u32; wire::hist::FSYNC_LATENCY_US.len() + 1];
     s.phase = PHASE_REPLAY;
     s.replay_seg = 1;
-    s.replay_fd = -1;
+    s.replay_file = -1;
     s.replay_file_size = 0;
     s.replay_pos = 0;
     s.replay_misses = 0;
@@ -1317,7 +1299,7 @@ pub unsafe fn init(s: &mut Wal) {
     s.flush_moved = 0;
     s.rotating = false;
     s.open_phase = OPEN_IDLE;
-    s.open_fd = -1;
+    s.open_file = -1;
     s.open_moved = 0;
     s.open_rc = 1;
     s.dir_unfenced = false;
@@ -1332,20 +1314,20 @@ pub unsafe fn init(s: &mut Wal) {
     s.retire_moved = 0;
     s.rm_seq = 0;
     s.rm_phase = RM_START;
-    s.rm_fd = -1;
+    s.rm_file = -1;
     s.rm_moved = 0;
     s.rm_unlinked = false;
     s.rm_taken = false;
     s.cp_phase = CP_UNLINK;
     s.cp_taken = false;
     s.sc_phase = SC_IDLE;
-    s.sc_fd = -1;
+    s.sc_file = -1;
     s.sc_moved = 0;
     s.sc_floor = 0;
     s.sc_start = 0;
     s.floor_wanted = 0;
     s.start_wanted = 0;
-    s.floor_rd_fd = -1;
+    s.floor_rd_file = -1;
     s.floor_rd_got = 0;
     s.floor_rd_buf = [0; 8];
     s.replay_sized = false;
@@ -1360,7 +1342,7 @@ pub unsafe fn init(s: &mut Wal) {
     s.sv_phase = SV_OPEN;
     s.sv_sealed = false;
     s.sv_own = false;
-    s.sv_fd = -1;
+    s.sv_file = -1;
     s.sv_request_id = 0;
     s.sv_index = 0;
     s.sv_chan = -1;
@@ -1430,7 +1412,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
 
     // A truncation mid-retirement owns the write state: its descriptor
     // and segment sequence are parked in the `retire_*` fields and
-    // `s.fd` is withheld, so opening a segment here would create a fresh
+    // `s.file` is withheld, so opening a segment here would create a fresh
     // file at a sequence the retirement is about to remove and append to
     // it at a cursor that belongs to another file. Drive the retirement
     // and nothing else until the discarded range is inert.
@@ -1448,14 +1430,14 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
     // FS-readiness gate. While the segment isn't open, (re)try the open
     // every step and HOLD: don't drain new entries, so raft
     // backpressures and nothing is acked that can't be persisted. This
-    // covers both E_AGAIN (provider still initialising — fat32 reading
+    // covers both answer::RETRY (provider still initialising — fat32 reading
     // the BPB on a pi5 cold boot) and hard failures (broken path/disk;
     // `[wal] open fail` + write_errors say so). A disk build never
     // falls through to in-memory operation — that is the `volatile`
     // variant's declared mode (`no_fs`, set at arm), never a fallback.
-    if s.fd < 0 && !s.no_fs {
+    if s.file < 0 && !s.no_fs {
         ensure_segment_open(s, sys);
-        if s.fd < 0 && !s.no_fs {
+        if s.file < 0 && !s.no_fs {
             emit_metrics(s, sys);
             return StepReturn::Continue;
         }
@@ -1510,7 +1492,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
     // outstanding against this segment (a ticket is valid only on the
     // descriptor that produced it, and only until that descriptor
     // closes). A rotation already under way is resumed.
-    if s.rotating || (s.fd >= 0 && s.cursor >= s.segment_limit && quiescent(s)) {
+    if s.rotating || (s.file >= 0 && s.cursor >= s.segment_limit && quiescent(s)) {
         rotate_segment(s, sys);
     }
 
@@ -2137,10 +2119,10 @@ unsafe fn serve_clear(
         return;
     }
 
-    // A serve reads through a fd of its own, the live segment included.
-    // Reading through the writer's fd seeks it across its own write-back
+    // A serve reads through a file of its own, the live segment included.
+    // Reading through the writer's file seeks it across its own write-back
     // sector, and a frame's trailing bytes can then be read before they
-    // land. A sealed segment's fd is kept for the next serve; the live
+    // land. A sealed segment's file is kept for the next serve; the live
     // segment's is opened and closed per serve. The open, seek and read
     // are resumed across steps (`continue_serve`) until they answer.
     begin_serve(s, sys, loc, request_id, wal_index, reply_chan, false);
@@ -2164,7 +2146,7 @@ unsafe fn begin_serve(
     s.sv_phase = SV_OPEN;
     s.sv_sealed = sealed_frame;
     s.sv_own = false;
-    s.sv_fd = -1;
+    s.sv_file = -1;
     s.sv_request_id = request_id;
     s.sv_index = wal_index;
     s.sv_chan = chan;
@@ -2179,9 +2161,9 @@ unsafe fn begin_serve(
 /// # Safety
 /// `sys` must reach live kernel routines per the module ABI.
 unsafe fn end_serve(s: &mut Wal, sys: &SyscallTable) {
-    if s.sv_own && s.sv_fd >= 0 {
+    if s.sv_own && s.sv_file >= 0 {
         (sys.provider_call)(
-            s.sv_fd,
+            s.sv_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
@@ -2189,7 +2171,7 @@ unsafe fn end_serve(s: &mut Wal, sys: &SyscallTable) {
             0,
         );
     }
-    s.sv_fd = -1;
+    s.sv_file = -1;
     s.sv_own = false;
     s.sv_active = false;
     s.sv_cold = false;
@@ -2212,7 +2194,7 @@ unsafe fn serve_not_found(s: &mut Wal, sys: &SyscallTable) {
 
 /// Resume the read-back serve: open (or reuse) the segment's read
 /// descriptor, seek to the frame, read it whole into `serve_buf` across as
-/// many steps as the provider needs, then verify and answer. An `EAGAIN`
+/// many steps as the provider needs, then verify and answer. An `RETRY`
 /// or a short read is never a NOT_FOUND: the serve waits for the bytes.
 ///
 /// # Safety
@@ -2237,20 +2219,20 @@ unsafe fn continue_serve(s: &mut Wal, sys: &SyscallTable) {
     }
     if s.sv_phase == SV_OPEN {
         let sealed_seg = loc.seg_seq != s.segment_seq;
-        if sealed_seg && s.serve_fd >= 0 && s.serve_seg == loc.seg_seq {
-            s.sv_fd = s.serve_fd;
+        if sealed_seg && s.serve_file >= 0 && s.serve_seg == loc.seg_seq {
+            s.sv_file = s.serve_file;
             s.sv_own = false;
         } else {
-            if s.serve_fd >= 0 {
+            if s.serve_file >= 0 {
                 (sys.provider_call)(
-                    s.serve_fd,
+                    s.serve_file,
                     FS_CLOSE,
                     core::ptr::null_mut(),
                     0,
                     core::ptr::null_mut(),
                     0,
                 );
-                s.serve_fd = -1;
+                s.serve_file = -1;
             }
             let mut path = [0u8; WAL_PATH_MAX];
             let plen = encode_segment_path(
@@ -2260,7 +2242,7 @@ unsafe fn continue_serve(s: &mut Wal, sys: &SyscallTable) {
                 &s.dir,
                 &mut path,
             );
-            let fd = (sys.provider_call)(
+            let file = (sys.provider_call)(
                 -1,
                 FS_OPEN,
                 path.as_mut_ptr(),
@@ -2268,10 +2250,10 @@ unsafe fn continue_serve(s: &mut Wal, sys: &SyscallTable) {
                 core::ptr::null_mut(),
                 0,
             );
-            if later(fd) {
+            if later(file) {
                 return; // the open is asked again next step
             }
-            if fd < 0 {
+            if file < 0 {
                 s.entryreq_open_fail = s.entryreq_open_fail.saturating_add(1);
                 // The first few: which segment, and the provider's answer.
                 if s.entryreq_open_fail <= 3 {
@@ -2284,7 +2266,7 @@ unsafe fn continue_serve(s: &mut Wal, sys: &SyscallTable) {
                         s.sv_index as u32,
                     );
                     p += emit_field(line.as_mut_ptr(), p, b" seg=", loc.seg_seq);
-                    p += emit_field(line.as_mut_ptr(), p, b" rc=-", fd.unsigned_abs());
+                    p += emit_field(line.as_mut_ptr(), p, b" rc=-", file.unsigned_abs());
                     p += emit_field(line.as_mut_ptr(), p, b" live_seg=", s.segment_seq);
                     p += emit_field(line.as_mut_ptr(), p, b" oldest=", s.oldest_segment_seq);
                     dev_log(sys, 2, line.as_ptr(), p);
@@ -2293,13 +2275,13 @@ unsafe fn continue_serve(s: &mut Wal, sys: &SyscallTable) {
                 return;
             }
             if sealed_seg {
-                s.serve_fd = fd;
+                s.serve_file = file;
                 s.serve_seg = loc.seg_seq;
                 s.sv_own = false;
             } else {
                 s.sv_own = true;
             }
-            s.sv_fd = fd;
+            s.sv_file = file;
         }
         s.sv_phase = SV_SEEK;
     }
@@ -2307,7 +2289,7 @@ unsafe fn continue_serve(s: &mut Wal, sys: &SyscallTable) {
         let off = loc.payload_offset.saturating_sub(lead);
         let mut seek_arg = seek::encode(u64::from(off));
         let rc = (sys.provider_call)(
-            s.sv_fd,
+            s.sv_file,
             FS_SEEK,
             seek_arg.as_mut_ptr(),
             seek::ARG_LEN,
@@ -2328,7 +2310,7 @@ unsafe fn continue_serve(s: &mut Wal, sys: &SyscallTable) {
         let mut got = s.sv_got as usize;
         let io = fs_step::read_into(
             sys.provider_call,
-            s.sv_fd,
+            s.sv_file,
             s.serve_buf.as_mut_ptr(),
             flen,
             &mut got,
@@ -2349,16 +2331,16 @@ unsafe fn continue_serve(s: &mut Wal, sys: &SyscallTable) {
     if chan < 0 || !wire_channels::writable(sys, chan) {
         return;
     }
-    if s.sv_own && s.sv_fd >= 0 {
+    if s.sv_own && s.sv_file >= 0 {
         (sys.provider_call)(
-            s.sv_fd,
+            s.sv_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.sv_fd = -1;
+        s.sv_file = -1;
         s.sv_own = false;
     }
     let before = s.entryreq_served;
@@ -2727,9 +2709,9 @@ unsafe fn serve_sealed(
 /// # Safety
 /// `sys` must reach live kernel routines per the module ABI.
 unsafe fn scan_next_segment(s: &mut Wal, sys: &SyscallTable) {
-    if s.scan_fd >= 0 {
+    if s.scan_file >= 0 {
         (sys.provider_call)(
-            s.scan_fd,
+            s.scan_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
@@ -2737,7 +2719,7 @@ unsafe fn scan_next_segment(s: &mut Wal, sys: &SyscallTable) {
             0,
         );
     }
-    s.scan_fd = -1;
+    s.scan_file = -1;
     s.scan_sized = false;
     s.scan_got = 0;
     s.scan_seg = s.scan_seg.saturating_add(1);
@@ -2762,7 +2744,7 @@ unsafe fn scan_sealed_records(s: &mut Wal, sys: &SyscallTable) {
             }
             let mut pos = seek::encode(u64::from(s.scan_pos));
             let rc = (sys.provider_call)(
-                s.scan_fd,
+                s.scan_file,
                 FS_SEEK,
                 pos.as_mut_ptr(),
                 seek::ARG_LEN,
@@ -2782,7 +2764,7 @@ unsafe fn scan_sealed_records(s: &mut Wal, sys: &SyscallTable) {
             let mut got = s.scan_got as usize;
             let io = fs_step::read_into(
                 sys.provider_call,
-                s.scan_fd,
+                s.scan_file,
                 s.seal_frame.as_mut_ptr(),
                 sealed::WAL_PREFIX_LEN,
                 &mut got,
@@ -2815,7 +2797,7 @@ unsafe fn scan_sealed_records(s: &mut Wal, sys: &SyscallTable) {
         let mut got = s.scan_got as usize;
         let io = fs_step::read_into(
             sys.provider_call,
-            s.scan_fd,
+            s.scan_file,
             s.seal_frame.as_mut_ptr(),
             flen,
             &mut got,
@@ -2894,13 +2876,13 @@ unsafe fn scan_sealed_records(s: &mut Wal, sys: &SyscallTable) {
 /// # Safety
 /// Exclusive `&mut Wal`; `sys` must reach live kernel routines.
 unsafe fn read_located(s: &mut Wal, sys: &SyscallTable, at: u32, want: usize) -> Io {
-    if s.scan_fd < 0 || want > SEALED_FRAME_MAX {
+    if s.scan_file < 0 || want > SEALED_FRAME_MAX {
         return Io::Fail(-1);
     }
     if !s.dlv_seeked {
         let mut pos = seek::encode(u64::from(at));
         let rc = (sys.provider_call)(
-            s.scan_fd,
+            s.scan_file,
             FS_SEEK,
             pos.as_mut_ptr(),
             seek::ARG_LEN,
@@ -2919,7 +2901,7 @@ unsafe fn read_located(s: &mut Wal, sys: &SyscallTable, at: u32, want: usize) ->
     let mut got = s.dlv_got as usize;
     let io = fs_step::read_into(
         sys.provider_call,
-        s.scan_fd,
+        s.scan_file,
         s.seal_frame.as_mut_ptr(),
         want,
         &mut got,
@@ -3030,7 +3012,7 @@ unsafe fn begin_entry_scan(s: &mut Wal, sys: &SyscallTable, request_id: u32, wal
     // index order (appends are contiguous; truncation invalidates the
     // cursor — see `truncate_after`), so a target past the last record
     // the cursor walked resumes mid-segment instead of rescanning.
-    let warm = s.scan_fd >= 0 && s.scan_last_index > 0 && wal_index > s.scan_last_index;
+    let warm = s.scan_file >= 0 && s.scan_last_index > 0 && wal_index > s.scan_last_index;
     if !warm {
         reset_scan_cursor(s, sys);
         s.scan_seg = segment_for(s, wal_index);
@@ -3056,7 +3038,7 @@ unsafe fn begin_entry_scan(s: &mut Wal, sys: &SyscallTable, request_id: u32, wal
     }
 }
 
-/// Drop any scan fd and forget the warm cursor. Does NOT touch the
+/// Drop any scan file and forget the warm cursor. Does NOT touch the
 /// pending target/reply flags — callers decide those.
 ///
 /// # Safety
@@ -3064,16 +3046,16 @@ unsafe fn begin_entry_scan(s: &mut Wal, sys: &SyscallTable, request_id: u32, wal
 /// Caller must hold an exclusive `&mut Wal` and supply a valid
 /// `&SyscallTable` per the module ABI.
 unsafe fn reset_scan_cursor(s: &mut Wal, sys: &SyscallTable) {
-    if s.scan_fd >= 0 {
+    if s.scan_file >= 0 {
         (sys.provider_call)(
-            s.scan_fd,
+            s.scan_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.scan_fd = -1;
+        s.scan_file = -1;
     }
     s.scan_sized = false;
     s.scan_got = 0;
@@ -3155,7 +3137,7 @@ unsafe fn step_entry_scan(s: &mut Wal, sys: &SyscallTable) {
     // a cold open can pay the directory-scan penalty (see step_replay).
     // An open or a size not answered yet is asked again next step; only
     // an answered miss counts against the gap tolerance.
-    if s.scan_fd < 0 {
+    if s.scan_file < 0 {
         if s.scan_seg > s.segment_seq {
             // Walked past the live segment without finding the index.
             fail_entry_scan(s, sys);
@@ -3169,7 +3151,7 @@ unsafe fn step_entry_scan(s: &mut Wal, sys: &SyscallTable) {
             &s.dir,
             &mut path,
         );
-        let fd = (sys.provider_call)(
+        let file = (sys.provider_call)(
             -1,
             FS_OPEN,
             path.as_mut_ptr(),
@@ -3177,10 +3159,10 @@ unsafe fn step_entry_scan(s: &mut Wal, sys: &SyscallTable) {
             core::ptr::null_mut(),
             0,
         );
-        if later(fd) {
+        if later(file) {
             return;
         } // provider initialising, or the directory not cached — retry
-        if fd < 0 {
+        if file < 0 {
             // Missing segment: tolerate gaps exactly like replay.
             s.scan_misses = s.scan_misses.saturating_add(1);
             if s.scan_misses >= REPLAY_GAP_TOLERANCE {
@@ -3190,14 +3172,14 @@ unsafe fn step_entry_scan(s: &mut Wal, sys: &SyscallTable) {
             s.scan_seg = s.scan_seg.saturating_add(1);
             return;
         }
-        s.scan_fd = fd;
+        s.scan_file = file;
         s.scan_sized = false;
         s.scan_got = 0;
     }
     if !s.scan_sized {
         let mut stat_buf = [0u8; stat::LEN];
         let stat_rc = (sys.provider_call)(
-            s.scan_fd,
+            s.scan_file,
             FS_STAT,
             stat_buf.as_mut_ptr(),
             stat::LEN,
@@ -3243,7 +3225,7 @@ unsafe fn step_entry_scan(s: &mut Wal, sys: &SyscallTable) {
             }
             let mut seek_arg = seek::encode(u64::from(s.scan_pos));
             let rc = (sys.provider_call)(
-                s.scan_fd,
+                s.scan_file,
                 FS_SEEK,
                 seek_arg.as_mut_ptr(),
                 seek::ARG_LEN,
@@ -3263,7 +3245,7 @@ unsafe fn step_entry_scan(s: &mut Wal, sys: &SyscallTable) {
             let mut got = s.scan_got as usize;
             let io = fs_step::read_into(
                 sys.provider_call,
-                s.scan_fd,
+                s.scan_file,
                 s.scan_hdr.as_mut_ptr(),
                 FRAME_HDR as usize,
                 &mut got,
@@ -3295,7 +3277,7 @@ unsafe fn step_entry_scan(s: &mut Wal, sys: &SyscallTable) {
             let mut got = s.scan_got as usize;
             let io = fs_step::read_into(
                 sys.provider_call,
-                s.scan_fd,
+                s.scan_file,
                 s.scan_hdr.as_mut_ptr(),
                 FRAME_HDR as usize + 16,
                 &mut got,
@@ -3375,7 +3357,7 @@ unsafe fn deliver_scan(s: &mut Wal, sys: &SyscallTable) {
 }
 
 /// Emit the reply for a scan-located record: read the payload from the
-/// scan fd and send it in the same wire shape as the ring-served path.
+/// scan file and send it in the same wire shape as the ring-served path.
 /// Retries next step if the reply channel is full. On success the
 /// cursor advances past the record so a follow-up sequential request
 /// resumes without rescanning.
@@ -3521,7 +3503,7 @@ unsafe fn drain_compact_before(s: &mut Wal, sys: &SyscallTable) -> bool {
     // Control work rewinds or retires segments, so it waits for the live
     // segment to be admitted: an admission still in flight holds its own
     // descriptor that a truncation could not see.
-    if s.fd < 0 && !s.no_fs {
+    if s.file < 0 && !s.no_fs {
         return continue_compaction(s, sys);
     }
     // A truncation parked on the segment walk owns the control channel:
@@ -3973,7 +3955,7 @@ unsafe fn truncate_current_segment(s: &mut Wal, sys: &SyscallTable, new_cursor: 
         s.cursor = new_cursor;
         return Step::Done;
     }
-    if s.fd < 0 {
+    if s.file < 0 {
         // A disk segment with no descriptor: the open failed, is still
         // settling, or the descriptor is parked by a retirement. The
         // suffix is untouched on media either way.
@@ -3983,7 +3965,7 @@ unsafe fn truncate_current_segment(s: &mut Wal, sys: &SyscallTable, new_cursor: 
     if s.tc_phase == TC_SEEK {
         let mut pos = seek::encode(u64::from(new_cursor));
         let rc = (sys.provider_call)(
-            s.fd,
+            s.file,
             FS_SEEK,
             pos.as_mut_ptr(),
             seek::ARG_LEN,
@@ -4006,7 +3988,7 @@ unsafe fn truncate_current_segment(s: &mut Wal, sys: &SyscallTable, new_cursor: 
         let io = fs_step::write_from(
             sys.provider_call,
             FS_WRITE,
-            s.fd,
+            s.file,
             zero.as_ptr(),
             4,
             &mut moved,
@@ -4021,7 +4003,7 @@ unsafe fn truncate_current_segment(s: &mut Wal, sys: &SyscallTable, new_cursor: 
             Io::Done => s.tc_phase = TC_FSYNC,
         }
     }
-    match sync_fd(s, sys) {
+    match sync_file(s, sys) {
         Step::Later => return Step::Later,
         Step::Fail => {
             s.write_errors = s.write_errors.saturating_add(1);
@@ -4102,7 +4084,7 @@ unsafe fn flush_truncate_ack(s: &mut Wal, sys: &SyscallTable) {
 ///
 /// The keep segment's terminator (`retire_prep`) and the retirement of
 /// the range are both paced by `continue_retirement`, so this returns
-/// with the write state parked rather than published: `s.fd` stays
+/// with the write state parked rather than published: `s.file` stays
 /// withheld and `s.segment_seq`/`s.cursor` keep addressing the
 /// pre-truncation segment, which nothing may write through while
 /// `retire_active` holds. Returns whether any segment was retired here.
@@ -4122,16 +4104,16 @@ unsafe fn begin_cross_segment_truncate(
 ) -> bool {
     // The live segment is quiescent (every batch fenced, no ticket
     // outstanding), so nothing its close would drop is owed durability.
-    if s.fd >= 0 {
+    if s.file >= 0 {
         (sys.provider_call)(
-            s.fd,
+            s.file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.fd = -1;
+        s.file = -1;
     }
     let old_seq = s.segment_seq;
 
@@ -4139,7 +4121,7 @@ unsafe fn begin_cross_segment_truncate(
         // Whole-log discard: every segment is retired and appends
         // continue in a FRESH file at the next seq — never a stale file
         // reused in place.
-        s.retire_fd = -1;
+        s.retire_file = -1;
         s.retire_seq = old_seq.saturating_add(1);
         s.retire_cursor = 0;
         s.retire_high_water = 0;
@@ -4151,7 +4133,7 @@ unsafe fn begin_cross_segment_truncate(
         // Re-open the keep segment for writing, learn its physical
         // extent (the stale-suffix high-water), and persist the
         // terminator at the new tail before anything is deleted.
-        s.retire_fd = -1;
+        s.retire_file = -1;
         s.retire_seq = keep_seg;
         s.retire_cursor = new_cursor;
         s.retire_high_water = new_cursor;
@@ -4177,16 +4159,16 @@ unsafe fn begin_cross_segment_truncate(
 /// # Safety
 /// `sys` must reach live kernel routines per the module ABI.
 unsafe fn refuse_retire_prep(s: &mut Wal, sys: &SyscallTable, what: &[u8]) {
-    if s.retire_fd >= 0 {
+    if s.retire_file >= 0 {
         (sys.provider_call)(
-            s.retire_fd,
+            s.retire_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.retire_fd = -1;
+        s.retire_file = -1;
     }
     s.retire_active = false;
     s.retire_prep = PREP_DONE;
@@ -4217,7 +4199,7 @@ unsafe fn continue_retire_prep(s: &mut Wal, sys: &SyscallTable) -> Step {
                     &s.dir,
                     &mut path,
                 );
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPEN_CREATE,
                     path.as_mut_ptr(),
@@ -4225,20 +4207,20 @@ unsafe fn continue_retire_prep(s: &mut Wal, sys: &SyscallTable) -> Step {
                     core::ptr::null_mut(),
                     0,
                 );
-                if later(fd) {
+                if later(file) {
                     return Step::Later;
                 }
-                if fd < 0 {
+                if file < 0 {
                     refuse_retire_prep(s, sys, b"[wal] FATAL truncate reopen");
                     return Step::Fail;
                 }
-                s.retire_fd = fd;
+                s.retire_file = file;
                 s.retire_prep = PREP_STAT;
             }
             PREP_STAT => {
                 let mut stat_buf = [0u8; stat::LEN];
                 let rc = (sys.provider_call)(
-                    s.retire_fd,
+                    s.retire_file,
                     FS_STAT,
                     stat_buf.as_mut_ptr(),
                     stat::LEN,
@@ -4255,7 +4237,7 @@ unsafe fn continue_retire_prep(s: &mut Wal, sys: &SyscallTable) -> Step {
             PREP_SEEK => {
                 let mut pos = seek::encode(u64::from(s.retire_cursor));
                 let rc = (sys.provider_call)(
-                    s.retire_fd,
+                    s.retire_file,
                     FS_SEEK,
                     pos.as_mut_ptr(),
                     seek::ARG_LEN,
@@ -4278,7 +4260,7 @@ unsafe fn continue_retire_prep(s: &mut Wal, sys: &SyscallTable) -> Step {
                 let io = fs_step::write_from(
                     sys.provider_call,
                     FS_WRITE,
-                    s.retire_fd,
+                    s.retire_file,
                     zero.as_ptr(),
                     4,
                     &mut moved,
@@ -4295,7 +4277,7 @@ unsafe fn continue_retire_prep(s: &mut Wal, sys: &SyscallTable) -> Step {
             }
             PREP_FSYNC => {
                 let rc = (sys.provider_call)(
-                    s.retire_fd,
+                    s.retire_file,
                     FS_FSYNC,
                     core::ptr::null_mut(),
                     0,
@@ -4377,16 +4359,16 @@ unsafe fn continue_retirement(s: &mut Wal, sys: &SyscallTable) -> bool {
                 }
                 // Nothing retired: hand the pre-truncation state back
                 // untouched and refuse.
-                if s.retire_fd >= 0 {
+                if s.retire_file >= 0 {
                     (sys.provider_call)(
-                        s.retire_fd,
+                        s.retire_file,
                         FS_CLOSE,
                         core::ptr::null_mut(),
                         0,
                         core::ptr::null_mut(),
                         0,
                     );
-                    s.retire_fd = -1;
+                    s.retire_file = -1;
                 }
                 s.retire_active = false;
                 s.truncate_failures = s.truncate_failures.saturating_add(1);
@@ -4405,7 +4387,7 @@ unsafe fn continue_retirement(s: &mut Wal, sys: &SyscallTable) -> bool {
     }
 
     // The range is inert: adopt the parked write state and publish.
-    s.fd = s.retire_fd;
+    s.file = s.retire_file;
     s.segment_seq = s.retire_seq;
     s.cursor = s.retire_cursor;
     s.seg_high_water = s.retire_high_water;
@@ -4416,7 +4398,7 @@ unsafe fn continue_retirement(s: &mut Wal, sys: &SyscallTable) -> bool {
         s.oldest_segment_seq = s.segment_seq;
         s.fixed_segment_active = false;
     }
-    s.retire_fd = -1;
+    s.retire_file = -1;
     s.retire_active = false;
     s.retire_partial = false;
     publish_truncation(
@@ -4434,7 +4416,7 @@ unsafe fn continue_retirement(s: &mut Wal, sys: &SyscallTable) -> bool {
 /// first frame header with a zero-length terminator so replay stops at
 /// offset 0 even though the file still exists.
 ///
-/// Close the held serve-path read fd if it is on segment `seq`, which is
+/// Close the held serve-path read file if it is on segment `seq`, which is
 /// about to be unlinked or rewritten. A serve reading through it is
 /// abandoned without a reply (the requester re-asks): the descriptor
 /// number may be handed out again once closed.
@@ -4443,27 +4425,27 @@ unsafe fn continue_retirement(s: &mut Wal, sys: &SyscallTable) -> bool {
 ///
 /// Caller must hold an exclusive `&mut Wal` and supply a valid
 /// `&SyscallTable` per the module ABI.
-unsafe fn drop_serve_fd(s: &mut Wal, sys: &SyscallTable, seq: u32) {
+unsafe fn drop_serve_file(s: &mut Wal, sys: &SyscallTable, seq: u32) {
     if s.sv_active && s.sv_loc.seg_seq == seq {
         end_serve(s, sys);
     }
-    if s.serve_fd >= 0 && s.serve_seg == seq {
+    if s.serve_file >= 0 && s.serve_seg == seq {
         (sys.provider_call)(
-            s.serve_fd,
+            s.serve_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.serve_fd = -1;
+        s.serve_file = -1;
     }
 }
 
 /// Reset the segment-invalidation machine.
 fn rm_reset(s: &mut Wal) {
     s.rm_phase = RM_START;
-    s.rm_fd = -1;
+    s.rm_file = -1;
     s.rm_moved = 0;
     s.rm_unlinked = false;
     s.rm_taken = false;
@@ -4474,16 +4456,16 @@ fn rm_reset(s: &mut Wal) {
 /// # Safety
 /// `sys` must reach live kernel routines per the module ABI.
 unsafe fn rm_close(s: &mut Wal, sys: &SyscallTable) {
-    if s.rm_fd >= 0 {
+    if s.rm_file >= 0 {
         (sys.provider_call)(
-            s.rm_fd,
+            s.rm_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.rm_fd = -1;
+        s.rm_file = -1;
     }
 }
 
@@ -4508,8 +4490,8 @@ unsafe fn rm_fail(s: &mut Wal, sys: &SyscallTable) -> Step {
 /// reported retired.
 ///
 /// A step machine over `rm_*`: each request is re-asked unchanged until
-/// the provider decides it. An `UNLINK` that was taken (`EINPROGRESS`)
-/// and whose decision the provider then dropped answers `ENOENT` when
+/// the provider decides it. An `UNLINK` that was taken (`IN_PROGRESS`)
+/// and whose decision the provider then dropped answers `NOT_FOUND` when
 /// re-asked — the removal it started has happened, and that is read as
 /// the unlink succeeding, not as an absent segment. `Done` once segment
 /// `seq` is inert by a durable name operation.
@@ -4523,7 +4505,7 @@ unsafe fn invalidate_segment(s: &mut Wal, sys: &SyscallTable, seq: u32) -> Step 
         rm_close(s, sys);
         rm_reset(s);
         s.rm_seq = seq;
-        drop_serve_fd(s, sys, seq);
+        drop_serve_file(s, sys, seq);
         if !ensure_fs_caps(s, sys) {
             return Step::Later;
         }
@@ -4546,13 +4528,13 @@ unsafe fn invalidate_segment(s: &mut Wal, sys: &SyscallTable, seq: u32) -> Step 
                     core::ptr::null_mut(),
                     0,
                 );
-                if rc == FS_E_INPROGRESS {
+                if rc == answer::IN_PROGRESS {
                     s.rm_taken = true;
                 }
                 if later(rc) {
                     return Step::Later;
                 }
-                s.rm_phase = if rc == 0 || (rc == FS_E_NOENT && s.rm_taken) {
+                s.rm_phase = if rc == 0 || (rc == answer::NOT_FOUND && s.rm_taken) {
                     RM_UNAME
                 } else {
                     RM_PROBE
@@ -4575,7 +4557,7 @@ unsafe fn invalidate_segment(s: &mut Wal, sys: &SyscallTable, seq: u32) -> Step 
             RM_PROBE => {
                 // A name that is not there is already inert — unless this
                 // machine is what removed it. Probe with the read-only
-                // opener, which answers ENOENT rather than minting the
+                // opener, which answers NOT_FOUND rather than minting the
                 // file, so that a refusal from the write tier below can be
                 // read as what it is: a failing FS, not an absent segment.
                 // Retirement answers a durability question, and a dying
@@ -4601,14 +4583,14 @@ unsafe fn invalidate_segment(s: &mut Wal, sys: &SyscallTable, seq: u32) -> Step 
                         core::ptr::null_mut(),
                         0,
                     );
-                } else if probe == FS_E_NOENT && !s.rm_unlinked {
+                } else if probe == answer::NOT_FOUND && !s.rm_unlinked {
                     rm_reset(s);
                     return Step::Done;
                 }
                 s.rm_phase = RM_CREATE;
             }
             RM_CREATE => {
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPEN_CREATE,
                     path.as_mut_ptr(),
@@ -4616,19 +4598,19 @@ unsafe fn invalidate_segment(s: &mut Wal, sys: &SyscallTable, seq: u32) -> Step 
                     core::ptr::null_mut(),
                     0,
                 );
-                if later(fd) {
+                if later(file) {
                     return Step::Later;
                 }
-                if fd < 0 {
+                if file < 0 {
                     return rm_fail(s, sys);
                 }
-                s.rm_fd = fd;
+                s.rm_file = file;
                 s.rm_phase = RM_SEEK;
             }
             RM_SEEK => {
                 let mut pos = seek::encode(0);
                 let rc = (sys.provider_call)(
-                    s.rm_fd,
+                    s.rm_file,
                     FS_SEEK,
                     pos.as_mut_ptr(),
                     seek::ARG_LEN,
@@ -4650,7 +4632,7 @@ unsafe fn invalidate_segment(s: &mut Wal, sys: &SyscallTable, seq: u32) -> Step 
                 let io = fs_step::write_from(
                     sys.provider_call,
                     FS_WRITE,
-                    s.rm_fd,
+                    s.rm_file,
                     zero.as_ptr(),
                     4,
                     &mut moved,
@@ -4666,7 +4648,7 @@ unsafe fn invalidate_segment(s: &mut Wal, sys: &SyscallTable, seq: u32) -> Step 
                 // The terminator's durability is fenced BEFORE the close:
                 // CLOSE never waits and reports no write-back failure.
                 let rc = (sys.provider_call)(
-                    s.rm_fd,
+                    s.rm_file,
                     FS_FSYNC,
                     core::ptr::null_mut(),
                     0,
@@ -4979,7 +4961,7 @@ unsafe fn continue_compaction(s: &mut Wal, sys: &SyscallTable) -> bool {
             );
             if s.cp_phase == CP_UNLINK {
                 if !s.cp_taken {
-                    drop_serve_fd(s, sys, s.oldest_segment_seq);
+                    drop_serve_file(s, sys, s.oldest_segment_seq);
                 }
                 let rc = (sys.provider_call)(
                     -1,
@@ -4989,18 +4971,18 @@ unsafe fn continue_compaction(s: &mut Wal, sys: &SyscallTable) -> bool {
                     core::ptr::null_mut(),
                     0,
                 );
-                if rc == FS_E_INPROGRESS {
+                if rc == answer::IN_PROGRESS {
                     s.cp_taken = true;
                 }
                 if later(rc) {
                     return unlinks > 0; // the same unlink is asked again next step
                 }
-                // A taken unlink whose decision was dropped answers ENOENT
+                // A taken unlink whose decision was dropped answers NOT_FOUND
                 // when re-asked: its removal happened.
-                if rc == 0 || (rc == FS_E_NOENT && s.cp_taken) {
+                if rc == 0 || (rc == answer::NOT_FOUND && s.cp_taken) {
                     s.cp_phase = CP_NAME;
                 } else {
-                    // ENOENT is expected after skip_replay orphaned a prior
+                    // NOT_FOUND is expected after skip_replay orphaned a prior
                     // run's numbering, or when an operator GC'd out-of-band.
                     dev_log(sys, 3, b"[wal] compact orphan".as_ptr(), 20);
                 }
@@ -5032,7 +5014,7 @@ unsafe fn continue_compaction(s: &mut Wal, sys: &SyscallTable) -> bool {
 
 /// Lazily probe the FS provider's capability bitmap for `UNLINK` support.
 /// Cached after the first answered probe (`0` = unprobed, `1` = yes,
-/// `2` = no); a CAPS call the provider cannot answer yet (`EAGAIN` while
+/// `2` = no); a CAPS call the provider cannot answer yet (`RETRY` while
 /// it mounts) stays unprobed and retries rather than caching a transient
 /// answer as "unsupported". Callers that need to know check
 /// `ensure_fs_caps` first.
@@ -5045,7 +5027,7 @@ unsafe fn fs_unlink_supported(s: &mut Wal, sys: &SyscallTable) -> bool {
 /// and caches the `UNLINK` disposition (`fs_unlink_probe`), the
 /// name-publication disposition (`name_fence_probe`), and whether the
 /// async durable-write tier is available (`fs_async`). Returns whether the
-/// bitmap is known. `EAGAIN` (the provider is still attaching its volume,
+/// bitmap is known. `RETRY` (the provider is still attaching its volume,
 /// and a capability can depend on the volume) leaves everything unprobed
 /// and is asked again later — it is never latched as "absent". Any other
 /// failure is a provider that cannot describe itself; it is latched as
@@ -5194,10 +5176,10 @@ unsafe fn step_replay(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
     //
     // Every call here is non-blocking: an open, a size, or a frame that
     // has not answered yet is resumed where it stopped next step — an
-    // `EAGAIN` is never read as a missing segment (that would skip real
+    // `RETRY` is never read as a missing segment (that would skip real
     // segments and lose committed state on recovery) nor a short frame
     // as a torn one.
-    if s.replay_fd < 0 {
+    if s.replay_file < 0 {
         // Consult the persisted segment floor once per replay pass. A
         // long-lived log compacts more leading segments away than
         // REPLAY_GAP_TOLERANCE covers, so probing blindly from seq 1
@@ -5208,7 +5190,7 @@ unsafe fn step_replay(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
             return read_replay_floor(s, sys);
         }
         build_segment_path(s, s.replay_seg);
-        let fd = (sys.provider_call)(
+        let file = (sys.provider_call)(
             -1,
             FS_OPEN,
             s.path_buf.as_mut_ptr(),
@@ -5216,13 +5198,13 @@ unsafe fn step_replay(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
             core::ptr::null_mut(),
             0,
         );
-        if later(fd) {
+        if later(file) {
             // FS provider still initialising (fat32 reading the BPB on a pi5
             // cold boot), or the directory not cached yet. Do NOT count this
             // as a missing segment. Wait and retry the same seq next step.
             return StepReturn::Continue;
         }
-        if fd < 0 {
+        if file < 0 {
             // Missing segment — count it and either advance or
             // declare replay done depending on the miss tally.
             s.replay_misses = s.replay_misses.saturating_add(1);
@@ -5258,7 +5240,7 @@ unsafe fn step_replay(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
             // re-steps once into PHASE_NORMAL, which returns Continue.
             return StepReturn::Burst;
         }
-        s.replay_fd = fd;
+        s.replay_file = file;
         s.replay_sized = false;
         s.replay_got = 0;
     }
@@ -5269,7 +5251,7 @@ unsafe fn step_replay(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
         // way we treat a final miss: terminate replay here.
         let mut stat_buf = [0u8; stat::LEN];
         let stat_rc = (sys.provider_call)(
-            s.replay_fd,
+            s.replay_file,
             FS_STAT,
             stat_buf.as_mut_ptr(),
             stat::LEN,
@@ -5281,7 +5263,7 @@ unsafe fn step_replay(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
         }
         let size = if stat_rc < 0 { 0 } else { stat_size(&stat_buf) };
         if size == 0 {
-            close_replay_fd(s, sys);
+            close_replay_file(s, sys);
             // Freeze the durable high-water reconstructed by replay.
             s.replay_recovered_index = s.current_index;
             s.replay_recovered_term = s.current_term;
@@ -5302,7 +5284,7 @@ unsafe fn step_replay(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
         s.replay_last_found = s.replay_seg;
 
         if wal_seal::enabled(s) && !wal_seal::on_replay_segment(s, sys) {
-            close_replay_fd(s, sys);
+            close_replay_file(s, sys);
             return StepReturn::Continue;
         }
 
@@ -5312,7 +5294,7 @@ unsafe fn step_replay(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
             // `segment_seq` lands past every existing file (fresh appends
             // must never land in a stale segment) — their entries are
             // never read, acked, or recorded.
-            close_replay_fd(s, sys);
+            close_replay_file(s, sys);
             s.replay_seg = s.replay_seg.saturating_add(1);
             return StepReturn::Burst;
         }
@@ -5360,7 +5342,7 @@ unsafe fn step_replay(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
             let mut got = s.replay_got as usize;
             let io = fs_step::read_into(
                 sys.provider_call,
-                s.replay_fd,
+                s.replay_file,
                 s.replay_hdr.as_mut_ptr(),
                 FRAME_HDR as usize,
                 &mut got,
@@ -5398,7 +5380,7 @@ unsafe fn step_replay(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
         let mut got = (s.replay_got - FRAME_HDR) as usize;
         let io = fs_step::read_into(
             sys.provider_call,
-            s.replay_fd,
+            s.replay_file,
             s.msg_buf.as_mut_ptr(),
             entry_len,
             &mut got,
@@ -5487,10 +5469,10 @@ unsafe fn step_replay(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
 ///
 /// # Safety
 /// `sys` must reach live kernel routines per the module ABI.
-unsafe fn close_replay_fd(s: &mut Wal, sys: &SyscallTable) {
-    if s.replay_fd >= 0 {
+unsafe fn close_replay_file(s: &mut Wal, sys: &SyscallTable) {
+    if s.replay_file >= 0 {
         (sys.provider_call)(
-            s.replay_fd,
+            s.replay_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
@@ -5498,7 +5480,7 @@ unsafe fn close_replay_fd(s: &mut Wal, sys: &SyscallTable) {
             0,
         );
     }
-    s.replay_fd = -1;
+    s.replay_file = -1;
     s.replay_sized = false;
     s.replay_got = 0;
 }
@@ -5512,7 +5494,7 @@ unsafe fn end_replay_segment(s: &mut Wal, sys: &SyscallTable, torn: bool) {
     if torn {
         s.replay_tainted = true;
     }
-    close_replay_fd(s, sys);
+    close_replay_file(s, sys);
     s.replay_seg += 1;
 }
 
@@ -5523,10 +5505,10 @@ unsafe fn end_replay_segment(s: &mut Wal, sys: &SyscallTable, torn: bool) {
 /// # Safety
 /// Exclusive `&mut Wal`; `sys` must reach live kernel routines.
 unsafe fn read_replay_floor(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
-    if s.floor_rd_fd < 0 {
+    if s.floor_rd_file < 0 {
         let mut path = [0u8; WAL_PATH_MAX];
         let plen = encode_floor_path(s.partition_id, s.root_path != 0, &s.dir, &mut path);
-        let fd = (sys.provider_call)(
+        let file = (sys.provider_call)(
             -1,
             FS_OPEN,
             path.as_mut_ptr(),
@@ -5534,15 +5516,15 @@ unsafe fn read_replay_floor(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
             core::ptr::null_mut(),
             0,
         );
-        if later(fd) {
+        if later(file) {
             return StepReturn::Continue; // provider initialising — retry
         }
-        if fd < 0 {
+        if file < 0 {
             s.replay_floor_checked = true;
             // The open may have paid the cold directory-scan penalty.
             return StepReturn::Burst;
         }
-        s.floor_rd_fd = fd;
+        s.floor_rd_file = file;
         s.floor_rd_got = 0;
     }
     // `[floor:u32][replay_start:u32]`; a 4-byte file from an earlier
@@ -5550,7 +5532,7 @@ unsafe fn read_replay_floor(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
     let mut got = s.floor_rd_got as usize;
     let io = fs_step::read_into(
         sys.provider_call,
-        s.floor_rd_fd,
+        s.floor_rd_file,
         s.floor_rd_buf.as_mut_ptr(),
         8,
         &mut got,
@@ -5560,14 +5542,14 @@ unsafe fn read_replay_floor(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
         return StepReturn::Continue;
     }
     (sys.provider_call)(
-        s.floor_rd_fd,
+        s.floor_rd_file,
         FS_CLOSE,
         core::ptr::null_mut(),
         0,
         core::ptr::null_mut(),
         0,
     );
-    s.floor_rd_fd = -1;
+    s.floor_rd_file = -1;
     let n = if matches!(io, Io::Fail(_)) { 0 } else { got };
     let val = s.floor_rd_buf;
     if n >= 4 {
@@ -5797,16 +5779,16 @@ unsafe fn persist_replay_start(s: &mut Wal, sys: &SyscallTable, seg: u32) {
 /// # Safety
 /// `sys` must reach live kernel routines per the module ABI.
 unsafe fn sidecar_reset(s: &mut Wal, sys: &SyscallTable) {
-    if s.sc_fd >= 0 {
+    if s.sc_file >= 0 {
         (sys.provider_call)(
-            s.sc_fd,
+            s.sc_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.sc_fd = -1;
+        s.sc_file = -1;
     }
     s.sc_phase = SC_IDLE;
     s.sc_moved = 0;
@@ -5841,7 +5823,7 @@ unsafe fn sidecar_step(s: &mut Wal, sys: &SyscallTable) {
     loop {
         match s.sc_phase {
             SC_OPEN => {
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPEN_CREATE,
                     path.as_mut_ptr(),
@@ -5849,14 +5831,14 @@ unsafe fn sidecar_step(s: &mut Wal, sys: &SyscallTable) {
                     core::ptr::null_mut(),
                     0,
                 );
-                if later(fd) {
+                if later(file) {
                     return;
                 }
-                if fd < 0 {
+                if file < 0 {
                     sidecar_refused(s, sys);
                     return;
                 }
-                s.sc_fd = fd;
+                s.sc_file = file;
                 s.sc_phase = SC_WRITE;
             }
             SC_WRITE => {
@@ -5867,7 +5849,7 @@ unsafe fn sidecar_step(s: &mut Wal, sys: &SyscallTable) {
                 let io = fs_step::write_from(
                     sys.provider_call,
                     FS_WRITE,
-                    s.sc_fd,
+                    s.sc_file,
                     val.as_ptr(),
                     8,
                     &mut moved,
@@ -5885,7 +5867,7 @@ unsafe fn sidecar_step(s: &mut Wal, sys: &SyscallTable) {
             SC_FSYNC => {
                 // Fenced before the close: CLOSE reports no write-back.
                 let rc = (sys.provider_call)(
-                    s.sc_fd,
+                    s.sc_file,
                     FS_FSYNC,
                     core::ptr::null_mut(),
                     0,
@@ -5900,14 +5882,14 @@ unsafe fn sidecar_step(s: &mut Wal, sys: &SyscallTable) {
                     return;
                 }
                 (sys.provider_call)(
-                    s.sc_fd,
+                    s.sc_file,
                     FS_CLOSE,
                     core::ptr::null_mut(),
                     0,
                     core::ptr::null_mut(),
                     0,
                 );
-                s.sc_fd = -1;
+                s.sc_file = -1;
                 s.sc_phase = SC_NAME;
             }
             SC_NAME => match fence_wal_dir(s, sys) {
@@ -6032,7 +6014,7 @@ unsafe fn process_entries(s: &mut Wal, sys: &SyscallTable) {
     // is what keeps a segment bounded under sustained pipelined load —
     // staging past the limit would keep a fence in flight forever, and
     // the segment would never be quiescent enough to rotate.
-    if s.fd >= 0 && s.cursor >= s.segment_limit && !rotate_before_append(s, sys) {
+    if s.file >= 0 && s.cursor >= s.segment_limit && !rotate_before_append(s, sys) {
         return;
     }
     if s.fs_async && s.fence_depth > 1 {
@@ -6168,7 +6150,7 @@ unsafe fn process_entries(s: &mut Wal, sys: &SyscallTable) {
 
     let entry_payload_offset = s.cursor.saturating_add(wal_seal::payload_lead(s));
     ensure_segment_open(s, sys);
-    if s.fd < 0 {
+    if s.file < 0 {
         if s.no_fs {
             // Explicit ephemeral mode: retain the recent proposal body for
             // the same random-access gap-refetch contract as the disk path,
@@ -6208,7 +6190,7 @@ unsafe fn process_entries(s: &mut Wal, sys: &SyscallTable) {
         // the NEXT record (which is then unrepairable once commit passes it).
         s.stashed_len = plen as u16;
         s.write_errors = s.write_errors.saturating_add(1);
-        dev_log(sys, 3, b"[wal] entry FAIL no-fd".as_ptr(), 22);
+        dev_log(sys, 3, b"[wal] entry FAIL no-file".as_ptr(), 24);
         return;
     }
     // Stage a complete record contiguously so group mode coalesces
@@ -6305,7 +6287,7 @@ unsafe fn process_entries(s: &mut Wal, sys: &SyscallTable) {
 
     // A truncate leaves stale bytes beyond the logical tail. Append a replay
     // terminator to this staged write and flush it immediately; flush_batch
-    // restores the fd to `cursor` before the durability barrier.
+    // restores the file to `cursor` before the durability barrier.
     if s.cursor < s.seg_high_water {
         if s.write_pos as usize + 4 <= WRITE_BUF_SIZE {
             let p = s.write_pos as usize;
@@ -6386,8 +6368,8 @@ unsafe fn rotate_before_append(s: &mut Wal, sys: &SyscallTable) -> bool {
 /// its failure is counted, and the close goes ahead as it always has.
 unsafe fn rotate_segment(s: &mut Wal, sys: &SyscallTable) -> bool {
     s.rotating = true;
-    if s.fd >= 0 {
-        match sync_fd(s, sys) {
+    if s.file >= 0 {
+        match sync_file(s, sys) {
             Step::Later => return false,
             Step::Fail => {
                 s.write_errors = s.write_errors.saturating_add(1);
@@ -6445,7 +6427,7 @@ unsafe fn flush_batch_pipelined(s: &mut Wal, sys: &SyscallTable) {
         let (ticket, max_index, max_term) = s.fence_ring[s.fence_ring_head as usize];
         let mut tb = ticket.to_le_bytes();
         let rc = (sys.provider_call)(
-            s.fd,
+            s.file,
             FS_FSYNC_POLL,
             tb.as_mut_ptr(),
             8,
@@ -6512,7 +6494,7 @@ unsafe fn flush_batch_pipelined(s: &mut Wal, sys: &SyscallTable) {
     // Open the durability fence covering everything written so far.
     let mut tb = [0u8; 8];
     let rc = (sys.provider_call)(
-        s.fd,
+        s.file,
         FS_FSYNC_SUBMIT,
         tb.as_mut_ptr(),
         8,
@@ -6592,7 +6574,7 @@ unsafe fn flush_batch(s: &mut Wal, sys: &SyscallTable) {
         if s.fence_pending {
             let mut tb = s.fence_ticket.to_le_bytes();
             let rc = (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_FSYNC_POLL,
                 tb.as_mut_ptr(),
                 8,
@@ -6659,7 +6641,7 @@ unsafe fn flush_batch(s: &mut Wal, sys: &SyscallTable) {
                 // on a later step once the poll (above) reports durable.
                 let mut tb = [0u8; 8];
                 let rc = (sys.provider_call)(
-                    s.fd,
+                    s.file,
                     FS_FSYNC_SUBMIT,
                     tb.as_mut_ptr(),
                     8,
@@ -6686,7 +6668,7 @@ unsafe fn flush_batch(s: &mut Wal, sys: &SyscallTable) {
                 return;
             }
 
-            match sync_fd(s, sys) {
+            match sync_file(s, sys) {
                 // Taken, not decided: re-asked, byte-identical, next step.
                 // Staging holds meanwhile (`sync_pending`).
                 Step::Later => return,
@@ -6740,9 +6722,9 @@ unsafe fn flush_batch(s: &mut Wal, sys: &SyscallTable) {
 
 /// Open or create the current WAL segment file. Replay (read-only)
 /// still uses `FS_OPEN` so it can detect "no more segments" via
-/// ENODEV; the write side needs the create tier.
+/// NO_DEVICE; the write side needs the create tier.
 ///
-/// A persistent `fd < 0` means the FS is initialising, the admission is
+/// A persistent `file < 0` means the FS is initialising, the admission is
 /// still in flight (an open, preallocation, terminator fsync or name
 /// fence awaiting its decision), the path is broken (hard error, after
 /// the one-shot `wal/` self-heal), or the descriptor was refused after
@@ -6756,7 +6738,7 @@ unsafe fn flush_batch(s: &mut Wal, sys: &SyscallTable) {
 /// `&SyscallTable` whose function pointers reach live kernel routines
 /// per `fluxor_abi`.
 unsafe fn ensure_segment_open(s: &mut Wal, sys: &SyscallTable) {
-    if s.fd >= 0 {
+    if s.file >= 0 {
         return;
     }
     if VOLATILE {
@@ -6770,9 +6752,9 @@ unsafe fn ensure_segment_open(s: &mut Wal, sys: &SyscallTable) {
         s.open_phase = OPEN_CREATE;
     }
     let outcome = open_segment_attempt(s, sys);
-    // DIAG: surface the create rc (E_AGAIN=-11 = fat32 not ready, retry;
+    // DIAG: surface the create rc (answer::RETRY=-11 = fat32 not ready, retry;
     // a hard negative = no/failed FS provider; >=0 = disk-backed).
-    let shown = if s.fd >= 0 { s.fd } else { s.open_rc };
+    let shown = if s.file >= 0 { s.file } else { s.open_rc };
     if shown != s.dbg_last_open_rc {
         s.dbg_last_open_rc = shown;
         let mut m = [0u8; 32];
@@ -6788,7 +6770,7 @@ unsafe fn ensure_segment_open(s: &mut Wal, sys: &SyscallTable) {
         q += fmt_u32_raw(p.add(q), (shown as i64).unsigned_abs() as u32);
         dev_log(sys, 3, p, q);
     }
-    // Hard failure in a DISK build: fail closed, loudly. `fd` stays -1,
+    // Hard failure in a DISK build: fail closed, loudly. `file` stays -1,
     // appends stash with `write_errors` and are never acked, raft
     // backpressures, and the open retries every step — the graph holds
     // rather than certifying durability it doesn't have. (In-memory
@@ -6811,7 +6793,7 @@ unsafe fn ensure_segment_open(s: &mut Wal, sys: &SyscallTable) {
 /// or the descriptor was refused after opening, where the path is fine
 /// and the guarantee is not.
 enum OpenOutcome {
-    /// `s.fd` holds an admitted descriptor.
+    /// `s.file` holds an admitted descriptor.
     Admitted,
     /// The provider is still initialising, or a step of the admission
     /// awaits its decision; it resumes where it stopped next step.
@@ -6829,16 +6811,16 @@ enum OpenOutcome {
 /// # Safety
 /// `sys` must reach live kernel routines per the module ABI.
 unsafe fn refuse_open(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
-    if s.open_fd >= 0 {
+    if s.open_file >= 0 {
         (sys.provider_call)(
-            s.open_fd,
+            s.open_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.open_fd = -1;
+        s.open_file = -1;
     }
     s.open_phase = OPEN_IDLE;
     s.fixed_segment_active = false;
@@ -6849,8 +6831,8 @@ unsafe fn refuse_open(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
 /// phases: create, reserve fixed capacity where that is configured (with
 /// a durable empty-log terminator), fence the name, learn the stale
 /// extent. Each phase's request is re-asked, unchanged, until the
-/// provider decides it; the descriptor is held in `open_fd` and reaches
-/// `s.fd` only when admitted.
+/// provider decides it; the descriptor is held in `open_file` and reaches
+/// `s.file` only when admitted.
 ///
 /// The name fence is the single admission point: the bytes of a fresh
 /// segment are reachable by no durable name until its parent-directory
@@ -6865,7 +6847,7 @@ unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
     loop {
         match s.open_phase {
             OPEN_CREATE => {
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPEN_CREATE,
                     s.path_buf.as_mut_ptr(),
@@ -6873,12 +6855,12 @@ unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
                     core::ptr::null_mut(),
                     0,
                 );
-                s.open_rc = fd;
-                if later(fd) {
+                s.open_rc = file;
+                if later(file) {
                     return OpenOutcome::Settling;
                 }
-                if fd < 0 {
-                    // The provider maps every open failure to one errno, so
+                if file < 0 {
+                    // The provider maps every open failure to one answer, so
                     // a missing `wal/` parent (nothing creates it outside
                     // the test harness) is indistinguishable from a dead
                     // disk — self-heal the parent once and retry. The retry
@@ -6893,7 +6875,7 @@ unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
                     s.open_phase = OPEN_IDLE;
                     return OpenOutcome::OpenFailed;
                 }
-                s.open_fd = fd;
+                s.open_file = file;
                 s.open_moved = 0;
                 s.open_phase = if s.fixed_segment != 0 {
                     OPEN_PREALLOC
@@ -6932,7 +6914,7 @@ unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
                 let capacity = s.segment_limit.saturating_add(4);
                 let cap = capacity.to_le_bytes();
                 let prc = (sys.provider_call)(
-                    s.open_fd,
+                    s.open_file,
                     FS_PREALLOCATE,
                     cap.as_ptr() as *mut u8,
                     4,
@@ -6953,13 +6935,13 @@ unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
                     // stale preallocated data.
                     s.open_moved = 0;
                     s.open_phase = OPEN_TERM;
-                } else if prc == FS_E_NOSYS {
+                } else if prc == answer::UNKNOWN_OP {
                     // The backend has no such opcode. Fixed segments are a
                     // protection this provider cannot offer, so the
                     // descriptor remains a normal EOF-sized append file — a
                     // compatibility mode, reported as SEGMENT_MODE_FALLBACK
                     // so it is never mistaken for protected operation.
-                    // ENOSYS alone selects this: the open above already
+                    // UNKNOWN_OP alone selects this: the open above already
                     // bound a provider, so any other error is that provider
                     // or its device failing, and downgrading the durability
                     // mode on a fault would answer a broken store by
@@ -6970,12 +6952,12 @@ unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
                     }
                     s.open_phase = OPEN_NAME;
                 } else {
-                    // ENOSPC, EIO, ENODEV, or any other refusal from a
+                    // NO_SPACE, IO_FAILED, NO_DEVICE, or any other refusal from a
                     // provider that DOES implement the opcode — the open
                     // above proves one is bound. A full disk or a failing
                     // device is a failure of this segment, not a licence to
                     // write it in a different mode: refuse admission and
-                    // surface the errno.
+                    // surface the answer.
                     s.preallocate_errno = prc;
                     s.preallocate_failures = s.preallocate_failures.saturating_add(1);
                     s.write_errors = s.write_errors.saturating_add(1);
@@ -6989,7 +6971,7 @@ unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
                 let io = fs_step::write_from(
                     sys.provider_call,
                     FS_WRITE,
-                    s.open_fd,
+                    s.open_file,
                     zero.as_ptr(),
                     4,
                     &mut moved,
@@ -7008,7 +6990,7 @@ unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
             OPEN_REWIND => {
                 let mut pos = seek::encode(0);
                 let sr = (sys.provider_call)(
-                    s.open_fd,
+                    s.open_file,
                     FS_SEEK,
                     pos.as_mut_ptr(),
                     seek::ARG_LEN,
@@ -7027,7 +7009,7 @@ unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
             }
             OPEN_FSYNC => {
                 let fr = (sys.provider_call)(
-                    s.open_fd,
+                    s.open_file,
                     FS_FSYNC,
                     core::ptr::null_mut(),
                     0,
@@ -7083,8 +7065,8 @@ unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
                             OPEN_STAT
                         };
                         if s.open_phase == OPEN_IDLE {
-                            s.fd = s.open_fd;
-                            s.open_fd = -1;
+                            s.file = s.open_file;
+                            s.open_file = -1;
                             return OpenOutcome::Admitted;
                         }
                     }
@@ -7100,7 +7082,7 @@ unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
                 // into the stale ones.
                 let mut stat_buf = [0u8; stat::LEN];
                 let rc = (sys.provider_call)(
-                    s.open_fd,
+                    s.open_file,
                     FS_STAT,
                     stat_buf.as_mut_ptr(),
                     stat::LEN,
@@ -7116,8 +7098,8 @@ unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
                         s.seg_high_water = size;
                     }
                 }
-                s.fd = s.open_fd;
-                s.open_fd = -1;
+                s.file = s.open_file;
+                s.open_file = -1;
                 s.open_phase = OPEN_IDLE;
                 return OpenOutcome::Admitted;
             }
@@ -7229,7 +7211,7 @@ unsafe fn write_staged(s: &mut Wal, sys: &SyscallTable, op: u32) -> Step {
     if moved < staged_len {
         let mut seek_arg = seek::encode(u64::from(batch_start.wrapping_add(moved as u32)));
         let seek_rc = (sys.provider_call)(
-            s.fd,
+            s.file,
             FS_SEEK,
             seek_arg.as_mut_ptr(),
             seek::ARG_LEN,
@@ -7247,7 +7229,7 @@ unsafe fn write_staged(s: &mut Wal, sys: &SyscallTable, op: u32) -> Step {
         let io = fs_step::write_from(
             sys.provider_call,
             op,
-            s.fd,
+            s.file,
             s.write_buf.as_ptr(),
             staged_len,
             &mut moved,
@@ -7282,7 +7264,7 @@ unsafe fn write_staged(s: &mut Wal, sys: &SyscallTable, op: u32) -> Step {
 ///
 /// The fsync is non-blocking: `Later` keeps `sync_pending` set, and the
 /// caller re-asks the byte-identical request on a later step. Until it is
-/// decided nothing writes through `fd` (see `sync_pending`). `Done` only
+/// decided nothing writes through `file` (see `sync_pending`). `Done` only
 /// on the provider's 0 — the descriptor's bytes and size are durable. A
 /// failure is not folded into the histogram (it isn't a durability
 /// measurement), and callers withhold whatever the fsync gated.
@@ -7291,8 +7273,8 @@ unsafe fn write_staged(s: &mut Wal, sys: &SyscallTable, op: u32) -> Step {
 ///
 /// Caller must hold an exclusive `&mut Wal` and supply a valid
 /// `&SyscallTable` per the module ABI.
-unsafe fn sync_fd(s: &mut Wal, sys: &SyscallTable) -> Step {
-    if s.fd < 0 {
+unsafe fn sync_file(s: &mut Wal, sys: &SyscallTable) -> Step {
+    if s.file < 0 {
         s.sync_pending = false;
         return Step::Fail;
     }
@@ -7300,7 +7282,7 @@ unsafe fn sync_fd(s: &mut Wal, sys: &SyscallTable) -> Step {
         s.sync_start_us = dev_micros(sys);
     }
     let rc = (sys.provider_call)(
-        s.fd,
+        s.file,
         FS_FSYNC,
         core::ptr::null_mut(),
         0,
@@ -7328,18 +7310,18 @@ unsafe fn sync_fd(s: &mut Wal, sys: &SyscallTable) -> Step {
 /// Caller must hold an exclusive `&mut Wal` and supply a valid
 /// `&SyscallTable` per the module ABI.
 unsafe fn close_segment(s: &mut Wal, sys: &SyscallTable) {
-    if s.fd >= 0 {
+    if s.file >= 0 {
         // CLOSE never waits and reports no write-back: everything this
         // descriptor carried that durability rests on was fenced first.
         (sys.provider_call)(
-            s.fd,
+            s.file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.fd = -1;
+        s.file = -1;
     }
     s.sync_pending = false;
     s.fixed_segment_active = false;
@@ -7371,7 +7353,7 @@ unsafe fn emit_metrics(s: &mut Wal, sys: &SyscallTable) {
     // (disk-backed), 0 = not. Rig pass rules may only key on recurring
     // signals (`standards/rig.md`), and the UDP log monitor attaches
     // after boot, so a one-shot marker is invisible to both.
-    pos += emit_field(hb.as_mut_ptr(), pos, b" fs=", (s.fd >= 0) as u32);
+    pos += emit_field(hb.as_mut_ptr(), pos, b" fs=", (s.file >= 0) as u32);
     pos += emit_field(hb.as_mut_ptr(), pos, b" seg=", s.segment_seq);
     pos += emit_field(hb.as_mut_ptr(), pos, b" entries=", s.entries_written);
     pos += emit_field(hb.as_mut_ptr(), pos, b" batch=", s.has_batch as u32);

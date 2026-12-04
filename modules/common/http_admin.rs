@@ -16,11 +16,6 @@
 //! `op_code_values_match_wire_abi` assertion in
 //! `tests/http_admin.rs` catches drift in either direction.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple targets; each consumer uses a subset of the surface so single-target rustc invocations see unused items"
-)]
-
 // Mirror of `modules/common/wire.rs`'s `ADMIN_OP_*` constants. If
 // either side changes, the `op_code_values_match_wire_ABI` test in
 // the http_admin host test crate fails.

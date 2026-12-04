@@ -1,10 +1,5 @@
 //! Shared Raft types for all clustor fluxor modules.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface so single-module rustc invocations see unused items"
-)]
-
 pub type Term = u64;
 pub type Index = u64;
 pub type ReplicaId = u8;

@@ -31,7 +31,7 @@ use super::abi::SyscallTable;
 use super::collections::Crc32c;
 use super::inbox;
 #[path = "../../common/fs_step.rs"]
-mod fs_step;
+pub mod fs_step;
 // The `meta_dir` param's validated directory (shared with durability's
 // `wal_dir`).
 #[path = "../../common/store_dir.rs"]
@@ -366,16 +366,15 @@ const FS_OPEN: u32 = super::abi::registry::fs::OPEN;
 /// if-exists). Required for the root-level metadata file on bare-metal
 /// FAT32, which has no mkdir for the default `raft/meta` parent.
 const FS_OPEN_CREATE: u32 = super::abi::registry::fs::OPEN_CREATE;
-/// FS E_AGAIN: provider present but still initialising (fat32 reading the BPB
+/// FS answer::RETRY: provider present but still initialising (fat32 reading the BPB
 /// on a pi5 cold boot). `load_metadata` must retry rather than treat this as
 /// "no metadata" — otherwise a recovering node restarts fresh.
-const FS_READ: u32 = super::abi::registry::fs::READ;
 const FS_WRITE: u32 = super::abi::registry::fs::WRITE;
 const FS_FSYNC: u32 = super::abi::registry::fs::FSYNC;
 const FS_CLOSE: u32 = super::abi::registry::fs::CLOSE;
 const FS_SEEK: u32 = super::abi::registry::fs::SEEK;
-/// Directory create (single-level, EEXIST-idempotent on the linux
-/// provider; bare-metal FAT32 answers ENOSYS). Used once per boot to
+/// Directory create (single-level, EXISTS-idempotent on the linux
+/// provider; bare-metal FAT32 answers UNKNOWN_OP). Used once per boot to
 /// self-heal a missing `raft/` parent in dir-mode persistence.
 const FS_MKDIR: u32 = super::abi::registry::fs::MKDIR;
 /// Durable publication of a parent-directory entry
@@ -401,7 +400,7 @@ const NAME_FENCE_ABSENT: u8 = 2;
 /// Outcome of a metadata persist attempt. Voting-relevant callers gate
 /// on `Persisted`; `Transient` (FS provider initialising) carries no
 /// error accounting; `Failed` counts into `meta_write_errors` and
-/// invalidates the cached fd so the next attempt reopens.
+/// invalidates the cached file so the next attempt reopens.
 #[derive(Clone, Copy, PartialEq)]
 enum PersistOutcome {
     Persisted,
@@ -813,12 +812,12 @@ pub struct Raft {
     /// The `meta_dir` param: the directory the metadata slots live in when
     /// `meta_root_path = 0` (default `raft`).
     pub meta_dir: StoreDir,
-    /// Cached fd per metadata slot (both path modes): opened once with
+    /// Cached file per metadata slot (both path modes): opened once with
     /// FS_OPEN_CREATE and reused for every persist, so a save never pays
     /// a cold dir-scan re-open. -1 = not yet opened. Invalidated (closed
     /// and reset to -1) on any write/fsync failure so a transiently
     /// broken path never permanently disenfranchises the node.
-    meta_fds: [i32; META_SLOTS],
+    meta_files: [i32; META_SLOTS],
     /// Slot index (0/1) holding the record with the highest valid
     /// generation. The next persist targets the OTHER slot, so a torn
     /// write can never damage the record recovery would fall back to.
@@ -831,7 +830,7 @@ pub struct Raft {
     /// instead). 1 (default) = persist via the FS contract.
     pub persist_meta: u8,
     /// Hard metadata persist failures (counter; metric
-    /// RAFT_META_WRITE_ERRORS). Transient E_AGAIN outcomes are not
+    /// RAFT_META_WRITE_ERRORS). Transient answer::RETRY outcomes are not
     /// counted.
     meta_write_errors: u32,
     /// One-shot guard for the `[raft] meta write fail` log.
@@ -891,7 +890,7 @@ pub struct Raft {
     /// persisted *applied* snapshot index would seed from that instead.)
     pending_recovery_reset: bool,
     /// True while the boot-time metadata load is still waiting on the FS
-    /// provider (FS_OPEN returned E_AGAIN at module_new — fat32 not ready
+    /// provider (FS_OPEN returned answer::RETRY at module_new — fat32 not ready
     /// yet). The step retries `load_metadata` until it resolves, or a
     /// recovering node restarts fresh instead of picking up its persisted
     /// term/vote/durable-index.
@@ -924,7 +923,7 @@ pub struct Raft {
     /// buffer, and the best record seen so far.
     ml_phase: u8,
     ml_slot: u8,
-    ml_fd: i32,
+    ml_file: i32,
     ml_got: u8,
     ml_buf: [u8; META_SLOT_SIZE],
     ml_best: Option<(u8, MetaRecord)>,
@@ -1242,7 +1241,7 @@ pub fn init(s: &mut Raft) {
     s.local_durable_term = 0;
     s.meta_root_path = 0;
     s.meta_dir = StoreDir::named(b"raft");
-    s.meta_fds = [-1; META_SLOTS];
+    s.meta_files = [-1; META_SLOTS];
     s.meta_slot = 0;
     s.meta_generation = 0;
     s.persist_meta = 1;
@@ -1284,7 +1283,7 @@ pub fn init(s: &mut Raft) {
     s.meta_fs_step = false;
     s.ml_phase = ML_SLOTS;
     s.ml_slot = 0;
-    s.ml_fd = -1;
+    s.ml_file = -1;
     s.ml_got = 0;
     s.ml_buf = [0; META_SLOT_SIZE];
     s.ml_best = None;
@@ -1424,7 +1423,7 @@ pub unsafe fn arm(s: &mut Raft, sys: &SyscallTable) {
         }
     } else {
         // Restore persistent state from the metadata slots. At cold boot
-        // the FS provider may not be ready (E_AGAIN); the load reports
+        // the FS provider may not be ready (answer::RETRY); the load reports
         // that and the step retries until it resolves. Waiting is not a
         // layout question — both path modes have slots to read, and a
         // graph that persists nothing took the branch above — so an
@@ -1460,12 +1459,6 @@ pub fn is_leader(s: &Raft) -> bool {
 /// barrier, "self has the entry" is exactly "self appended the entry".
 pub fn log_tip(s: &Raft) -> Index {
     s.last_log_index
-}
-
-/// The commit index: the highest index a quorum has acknowledged, or the
-/// base a state-carrying snapshot established.
-pub fn commit_index(s: &Raft) -> Index {
-    s.commit_index
 }
 
 /// Leadership snapshot for the replicator's E11 hint: (is_leader,
@@ -1536,7 +1529,7 @@ pub unsafe fn step(
     s.admin_seam_empty = admin_in.is_empty();
 
     // 0a. Boot-time metadata load retry. At cold boot the fat32 provider
-    //     isn't ready when module_new ran (FS_OPEN -> E_AGAIN), so retry
+    //     isn't ready when module_new ran (FS_OPEN -> answer::RETRY), so retry
     //     each step until the FS resolves.
     if s.meta_load_pending {
         s.meta_load_pending = load_metadata(s, sys);
@@ -6203,7 +6196,7 @@ const MJ_CHECK: u8 = 5;
 /// Returns `true` while the load has not resolved and the caller must
 /// RETRY on a later step: at cold boot the fat32 provider isn't ready when
 /// `module_new` runs, and every open and read is non-blocking — an
-/// `EAGAIN` or a part-delivered slot is resumed where it stopped, never
+/// `RETRY` or a part-delivered slot is resumed where it stopped, never
 /// read as "no metadata" (a recovering node would restart fresh).
 /// Returns `false` once the load resolves (loaded, or the files genuinely
 /// don't exist = fresh deploy).
@@ -6227,9 +6220,9 @@ unsafe fn load_metadata(s: &mut Raft, sys: &SyscallTable) -> bool {
     // already voted in.
     while s.ml_phase == ML_SLOTS && (s.ml_slot as usize) < META_SLOTS {
         let slot = s.ml_slot;
-        if s.ml_fd < 0 {
+        if s.ml_file < 0 {
             let (mut path, plen) = build_meta_slot_path(s.partition_id, root, &s.meta_dir, slot);
-            let fd = (sys.provider_call)(
+            let file = (sys.provider_call)(
                 -1,
                 FS_OPEN,
                 path.as_mut_ptr(),
@@ -6237,20 +6230,20 @@ unsafe fn load_metadata(s: &mut Raft, sys: &SyscallTable) -> bool {
                 core::ptr::null_mut(),
                 0,
             );
-            if later(fd) {
+            if later(file) {
                 return true;
             }
-            if fd < 0 {
+            if file < 0 {
                 s.ml_slot += 1;
                 continue;
             }
-            s.ml_fd = fd;
+            s.ml_file = file;
             s.ml_got = 0;
         }
         let mut got = s.ml_got as usize;
         let io = fs_step::read_into(
             sys.provider_call,
-            s.ml_fd,
+            s.ml_file,
             s.ml_buf.as_mut_ptr(),
             META_SLOT_SIZE,
             &mut got,
@@ -6260,14 +6253,14 @@ unsafe fn load_metadata(s: &mut Raft, sys: &SyscallTable) -> bool {
             return true;
         }
         (sys.provider_call)(
-            s.ml_fd,
+            s.ml_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.ml_fd = -1;
+        s.ml_file = -1;
         s.ml_slot += 1;
         if io != Io::Done {
             continue;
@@ -6373,9 +6366,9 @@ enum FlatLoad {
 /// Caller must hold an exclusive `&mut Raft` and supply a valid
 /// `&SyscallTable` per the module ABI.
 unsafe fn load_flat_metadata(s: &mut Raft, sys: &SyscallTable, root: bool) -> FlatLoad {
-    if s.ml_fd < 0 {
+    if s.ml_file < 0 {
         let (mut path, plen) = build_meta_path_ex(s.partition_id, root, &s.meta_dir);
-        let fd = (sys.provider_call)(
+        let file = (sys.provider_call)(
             -1,
             FS_OPEN,
             path.as_mut_ptr(),
@@ -6383,19 +6376,19 @@ unsafe fn load_flat_metadata(s: &mut Raft, sys: &SyscallTable, root: bool) -> Fl
             core::ptr::null_mut(),
             0,
         );
-        if later(fd) {
+        if later(file) {
             return FlatLoad::Retry;
         }
-        if fd < 0 {
+        if file < 0 {
             return FlatLoad::None;
         }
-        s.ml_fd = fd;
+        s.ml_file = file;
         s.ml_got = 0;
     }
     let mut got = s.ml_got as usize;
     let io = fs_step::read_into(
         sys.provider_call,
-        s.ml_fd,
+        s.ml_file,
         s.ml_buf.as_mut_ptr(),
         META_FLAT_SIZE,
         &mut got,
@@ -6405,14 +6398,14 @@ unsafe fn load_flat_metadata(s: &mut Raft, sys: &SyscallTable, root: bool) -> Fl
         return FlatLoad::Retry;
     }
     (sys.provider_call)(
-        s.ml_fd,
+        s.ml_file,
         FS_CLOSE,
         core::ptr::null_mut(),
         0,
         core::ptr::null_mut(),
         0,
     );
-    s.ml_fd = -1;
+    s.ml_file = -1;
     // A failed read is not a record: every negative answer other than
     // "not yet" leaves nothing to interpret.
     let n = if matches!(io, Io::Fail(_)) { 0 } else { got };
@@ -6447,10 +6440,10 @@ unsafe fn load_flat_metadata(s: &mut Raft, sys: &SyscallTable, root: bool) -> Fl
 }
 
 /// Hard-failure accounting for a metadata persist: counter, one-shot
-/// log, fd invalidation (so the next attempt reopens), and the
+/// log, file invalidation (so the next attempt reopens), and the
 /// error-side backoff consulted by the throttled durable-hint save.
 ///
-/// Invalidating the fd also re-arms `materialize_meta_slots`, which
+/// Invalidating the file also re-arms `materialize_meta_slots`, which
 /// owns the only open path: the next attempt runs it again, reopens
 /// what was closed, finds the file already at full size and leaves its
 /// record untouched. Leaving the flag set would strand the persist on a
@@ -6463,16 +6456,16 @@ unsafe fn load_flat_metadata(s: &mut Raft, sys: &SyscallTable, root: bool) -> Fl
 /// `&SyscallTable` per the module ABI.
 unsafe fn mark_meta_failure(s: &mut Raft, sys: &SyscallTable, slot: u8) -> PersistOutcome {
     let idx = (slot & 1) as usize;
-    if s.meta_fds[idx] >= 0 {
+    if s.meta_files[idx] >= 0 {
         (sys.provider_call)(
-            s.meta_fds[idx],
+            s.meta_files[idx],
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.meta_fds[idx] = -1;
+        s.meta_files[idx] = -1;
     }
     s.meta_slots_materialized = false;
     s.mz_phase = MZ_START;
@@ -6488,7 +6481,7 @@ unsafe fn mark_meta_failure(s: &mut Raft, sys: &SyscallTable, slot: u8) -> Persi
 }
 
 /// Fill `name_fence_probe` from the provider's capability word (once
-/// per boot). `false` while the provider cannot answer yet (`EAGAIN`
+/// per boot). `false` while the provider cannot answer yet (`RETRY`
 /// while it mounts): that is never latched as "absent". A provider that
 /// answers with an error is latched as lacking the capability.
 ///
@@ -6659,7 +6652,7 @@ unsafe fn materialize_meta_slots(s: &mut Raft, sys: &SyscallTable) -> PersistOut
                         PersistOutcome::Failed => return mark_meta_failure(s, sys, slot),
                     }
                 }
-                s.mz_phase = if s.meta_fds[idx] < 0 {
+                s.mz_phase = if s.meta_files[idx] < 0 {
                     MZ_OPEN
                 } else {
                     MZ_SEEK
@@ -6688,7 +6681,7 @@ unsafe fn materialize_meta_slots(s: &mut Raft, sys: &SyscallTable) -> PersistOut
                     }
                     return mark_meta_failure(s, sys, slot);
                 }
-                s.meta_fds[idx] = opened;
+                s.meta_files[idx] = opened;
                 s.mz_phase = MZ_SEEK;
             }
             MZ_MKDIR_ROOT => {
@@ -6745,7 +6738,7 @@ unsafe fn materialize_meta_slots(s: &mut Raft, sys: &SyscallTable) -> PersistOut
                 // keeps whatever record it holds.
                 let mut zero = seek::encode(0);
                 let rc = (sys.provider_call)(
-                    s.meta_fds[idx],
+                    s.meta_files[idx],
                     FS_SEEK,
                     zero.as_mut_ptr(),
                     seek::ARG_LEN,
@@ -6765,7 +6758,7 @@ unsafe fn materialize_meta_slots(s: &mut Raft, sys: &SyscallTable) -> PersistOut
                 let mut got = s.mz_got as usize;
                 let io = fs_step::read_into(
                     sys.provider_call,
-                    s.meta_fds[idx],
+                    s.meta_files[idx],
                     s.mj_check.as_mut_ptr(),
                     META_SLOT_SIZE,
                     &mut got,
@@ -6780,7 +6773,7 @@ unsafe fn materialize_meta_slots(s: &mut Raft, sys: &SyscallTable) -> PersistOut
             MZ_REWIND => {
                 let mut zero = seek::encode(0);
                 let rc = (sys.provider_call)(
-                    s.meta_fds[idx],
+                    s.meta_files[idx],
                     FS_SEEK,
                     zero.as_mut_ptr(),
                     seek::ARG_LEN,
@@ -6802,7 +6795,7 @@ unsafe fn materialize_meta_slots(s: &mut Raft, sys: &SyscallTable) -> PersistOut
                 let io = fs_step::write_from(
                     sys.provider_call,
                     FS_WRITE,
-                    s.meta_fds[idx],
+                    s.meta_files[idx],
                     neutral.as_ptr(),
                     META_SLOT_SIZE,
                     &mut moved,
@@ -6816,7 +6809,7 @@ unsafe fn materialize_meta_slots(s: &mut Raft, sys: &SyscallTable) -> PersistOut
             }
             MZ_FSYNC => {
                 let rc = (sys.provider_call)(
-                    s.meta_fds[idx],
+                    s.meta_files[idx],
                     FS_FSYNC,
                     core::ptr::null_mut(),
                     0,
@@ -6977,7 +6970,7 @@ unsafe fn persist_record(
     }
     // Both names and both file sizes are settled before the first
     // adopted generation, so from here on the directory is never
-    // touched again — see `materialize_meta_slots`. The fds it opened
+    // touched again — see `materialize_meta_slots`. The files it opened
     // are cached, so each persist is just seek+write+fsync with no cold
     // dir-scan re-open.
     match materialize_meta_slots(s, sys) {
@@ -7012,8 +7005,8 @@ unsafe fn persist_record(
 unsafe fn continue_persist(s: &mut Raft, sys: &SyscallTable) -> PersistOutcome {
     let slot = s.mj_slot;
     let idx = (slot & 1) as usize;
-    let fd = s.meta_fds[idx];
-    if fd < 0 {
+    let file = s.meta_files[idx];
+    if file < 0 {
         return mark_meta_failure(s, sys, slot);
     }
     loop {
@@ -7022,7 +7015,7 @@ unsafe fn continue_persist(s: &mut Raft, sys: &SyscallTable) -> PersistOutcome {
                 // Seek to start (overwrite, then read back).
                 let mut zero = seek::encode(0);
                 let rc = (sys.provider_call)(
-                    fd,
+                    file,
                     FS_SEEK,
                     zero.as_mut_ptr(),
                     seek::ARG_LEN,
@@ -7046,7 +7039,7 @@ unsafe fn continue_persist(s: &mut Raft, sys: &SyscallTable) -> PersistOutcome {
                 let io = fs_step::write_from(
                     sys.provider_call,
                     FS_WRITE,
-                    fd,
+                    file,
                     s.mj_buf.as_ptr(),
                     META_SLOT_SIZE,
                     &mut moved,
@@ -7060,7 +7053,7 @@ unsafe fn continue_persist(s: &mut Raft, sys: &SyscallTable) -> PersistOutcome {
             }
             MJ_FSYNC => {
                 let rc = (sys.provider_call)(
-                    fd,
+                    file,
                     FS_FSYNC,
                     core::ptr::null_mut(),
                     0,
@@ -7088,7 +7081,7 @@ unsafe fn continue_persist(s: &mut Raft, sys: &SyscallTable) -> PersistOutcome {
                 let mut got = s.mj_got as usize;
                 let io = fs_step::read_into(
                     sys.provider_call,
-                    fd,
+                    file,
                     s.mj_check.as_mut_ptr(),
                     META_SLOT_SIZE,
                     &mut got,

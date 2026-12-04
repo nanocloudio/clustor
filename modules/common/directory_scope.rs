@@ -14,11 +14,6 @@
 //! Pure, `no_std`, allocation-free; `#[path]`-mounted by `session_directory`
 //! and the host tests.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-mounted helper; each consumer uses a subset"
-)]
-
 /// Both tiers in one group: a deployment confined to one region, which
 /// omits the global tier (the default).
 pub const SCOPE_ALL: u8 = 0;

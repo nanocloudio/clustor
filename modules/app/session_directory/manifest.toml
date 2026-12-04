@@ -159,6 +159,10 @@ name = "replies"
 index = 1
 direction = "output"
 content_type = "OctetStream"
+# Envelope (3) + the largest of a namespace reply with its 8-byte
+# request-id prefix (`REPLY_MAX`), a flow-token verdict and an arm-auth
+# verdict; the module states it too (`REPLIES_MAX_RECORD`).
+max_record = 283
 
 [[ports]]
 name = "metrics"

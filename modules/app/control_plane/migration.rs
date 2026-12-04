@@ -43,10 +43,10 @@
 use super::abi::SyscallTable;
 use super::{dev_log, wire, wire_channels};
 
-/// Migration slots. One is the enforceable form of MIG-SERIAL; a
-/// controller that wants concurrent migrations across disjoint PRGs
-/// needs a per-PRG lock first, which is a control-plane design step,
-/// not a bigger array here.
+/// Concurrent migrations: one, the enforceable form of MIG-SERIAL. The
+/// component holds a single `Migration`, and concurrent migrations across
+/// disjoint PRGs need a per-PRG lock first, which is a control-plane
+/// design step, not a larger number here.
 pub const MAX_ACTIVE: usize = 1;
 
 /// How long to wait before re-proposing a phase record that has been
@@ -145,6 +145,11 @@ pub fn is_active(m: &Migration) -> bool {
     m.migration_id != 0 && !wire::mig_is_terminal(m.phase)
 }
 
+/// Migrations in flight, against `MAX_ACTIVE`.
+fn active_count(m: &Migration) -> usize {
+    usize::from(is_active(m))
+}
+
 /// Current phase, for callers that gate on it.
 /// First shard of the batch being moved; the set is
 /// `[base_shard, base_shard + shard_count)`.
@@ -207,7 +212,7 @@ pub fn begin(m: &mut Migration, now: u64, plan: &MigrationPlan) -> bool {
         shard_count,
         base_shard,
     } = *plan;
-    if is_active(m) || migration_id == 0 {
+    if active_count(m) >= MAX_ACTIVE || migration_id == 0 {
         return false;
     }
     // The batch must fit the override table every node applies, or the
@@ -431,7 +436,7 @@ pub fn on_committed(m: &mut Migration, now: u64, body: &[u8]) {
     //
     // Only adopt into a free slot. A live migration is never displaced
     // by a record from a different one (MIG-SERIAL).
-    if is_active(m) {
+    if active_count(m) >= MAX_ACTIVE {
         return;
     }
     m.migration_id = migration_id;

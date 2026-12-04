@@ -19,11 +19,6 @@
 //! readable region; replay stops at the first bad frame and
 //! everything before it is the durable prefix.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface so single-module rustc invocations see unused items"
-)]
-
 /// Frame header size: `[entry_len: u32 LE][crc32c: u32 LE]`.
 pub const FRAME_HDR: usize = 8;
 

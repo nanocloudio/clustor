@@ -66,102 +66,116 @@ forbid_inline_tests = ["modules", "src"]
 mode = "strict"
 max_inline_lines = 80
 
-# Crate-root allows are permitted only where the cause is source a file
-# mounts rather than code it contains (standards/lints.md §4).
-[[ci.hygiene.allow_crate_root]]
-prefix = "modules/"
-reason = """PIC modules mount the fluxor SDK wholesale via include!, and modules/common/*.rs are #[path]-mounted into several modules; each compile sees the entire surface and uses a subset."""
-
-# Host tests that include! the SDK runtime at crate root to drive PIC
-# module sources against a mock SyscallTable. The include! expansion
-# cannot carry an item attribute, so the suppression sits at the root.
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/name_fence.rs"
-reason = """include!s the SDK runtime and compiles no_std PIC module sources verbatim into a host crate; each test uses a subset of that surface."""
+# A crate-root (or module-level) `#![allow(...)]` / `#![expect(...)]` is
+# banned. Each row below names the exact files and lints where one is
+# permitted, and why: a `(file, lint)` pair no row names fails, and so does a
+# named pair no file carries any more.
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "tests/raft_fault_matrix.rs"
-reason = """include!s the SDK runtime and compiles no_std PIC module sources verbatim into a host crate; each test uses a subset of that surface."""
+files = [
+    "tests/fs_async.rs",
+    "tests/gateway_namespaces.rs",
+    "tests/name_fence.rs",
+    "tests/operations_exchange.rs",
+    "tests/operations_tenant.rs",
+    "tests/raft_fault_matrix.rs",
+    "tests/raft_meta.rs",
+    "tests/rbac_identity.rs",
+    "tests/sealed_records.rs",
+    "tests/sealed_wal.rs",
+    "tests/snap_pointer.rs",
+    "tests/wal_scan.rs",
+    "tests/wal_truncate.rs",
+]
+lints = ["unsafe_code"]
+reason = """Each of these host tests include!s the SDK runtime at its crate root and \
+drives no_std PIC module sources through their unsafe entry points (or the \
+vault client's SyscallTable calls) against a mock SyscallTable; an include! \
+expansion cannot carry an item attribute, so the allow sits at the root."""
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "tests/raft_meta.rs"
-reason = """include!s the SDK runtime and compiles no_std PIC module sources verbatim into a host crate; each test uses a subset of that surface."""
+files = [
+    "tests/directory_front.rs",
+    "tests/failover_registry.rs",
+    "tests/flow_token.rs",
+    "tests/operation_registry.rs",
+    "tests/region_registry.rs",
+    "tests/session_registry.rs",
+    "tests/vip_owner_width.rs",
+    "tests/vip_registry.rs",
+    "tests/vip_token_reissue.rs",
+]
+lints = ["unsafe_code"]
+reason = """Each of these host tests mounts the staged SDK SHA-256 verbatim to seal or \
+derive the records and tokens it checks; the SDK's block copies are unsafe, \
+the test itself holds none."""
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "tests/snap_pointer.rs"
-reason = """include!s the SDK runtime and compiles no_std PIC module sources verbatim into a host crate; each test uses a subset of that surface."""
+files = [
+    "tests/directory_front.rs",
+    "tests/failover_registry.rs",
+    "tests/flow_token.rs",
+    "tests/fs_async.rs",
+    "tests/gateway_namespaces.rs",
+    "tests/name_fence.rs",
+    "tests/operation_registry.rs",
+    "tests/operations_exchange.rs",
+    "tests/operations_tenant.rs",
+    "tests/raft_fault_matrix.rs",
+    "tests/raft_meta.rs",
+    "tests/rbac_identity.rs",
+    "tests/region_registry.rs",
+    "tests/sealed_records.rs",
+    "tests/sealed_wal.rs",
+    "tests/session_registry.rs",
+    "tests/snap_pointer.rs",
+    "tests/vip_owner_width.rs",
+    "tests/vip_registry.rs",
+    "tests/vip_token_reissue.rs",
+    "tests/wal_scan.rs",
+    "tests/wal_truncate.rs",
+]
+lints = ["dead_code"]
+reason = """These host tests mount module and SDK sources whole into one test crate and \
+each drives a subset of that surface; the rest is the modules' and other \
+tests' to use."""
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "tests/wal_scan.rs"
-reason = """include!s the SDK runtime and compiles no_std PIC module sources verbatim into a host crate; each test uses a subset of that surface."""
+files = [
+    "tests/fs_async.rs",
+    "tests/gateway_namespaces.rs",
+    "tests/name_fence.rs",
+    "tests/operations_exchange.rs",
+    "tests/operations_tenant.rs",
+    "tests/raft_fault_matrix.rs",
+    "tests/raft_meta.rs",
+    "tests/rbac_identity.rs",
+    "tests/sealed_wal.rs",
+    "tests/snap_pointer.rs",
+    "tests/wal_scan.rs",
+    "tests/wal_truncate.rs",
+]
+lints = ["clippy::all", "clippy::pedantic"]
+reason = """These host tests compile no_std PIC module sources verbatim into a host crate; \
+those sources are linted as modules, against their own target, by the clippy \
+(modules) phase, and the host crate must not be a second, differently scoped \
+opinion about them."""
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "tests/wal_truncate.rs"
-reason = """include!s the SDK runtime and compiles no_std PIC module sources verbatim into a host crate; each test uses a subset of that surface."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/fs_async.rs"
-reason = """include!s the SDK runtime and compiles no_std PIC module sources verbatim into a host crate; each test uses a subset of that surface."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/sealed_wal.rs"
-reason = """include!s the SDK runtime and compiles no_std PIC module sources verbatim into a host crate; each test uses a subset of that surface."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/sealed_records.rs"
-reason = """mounts the SDK ABI and the no_std sealed-record codec verbatim into a host crate and drives the codec's vault client through the SyscallTable ABI; each test uses a subset of that surface."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/operations_exchange.rs"
-reason = """include!s the SDK runtime and compiles operations' no_std http component verbatim into a host crate against a mock SyscallTable; each test uses a subset of that surface."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/operations_tenant.rs"
-reason = """include!s the SDK runtime and compiles operations' no_std telemetry component verbatim into a host crate against a mock SyscallTable; each test uses a subset of that surface."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/rbac_identity.rs"
-reason = """include!s the SDK runtime and compiles the no_std rbac component verbatim into a host crate; each test uses a subset of that surface."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/session_registry.rs"
-reason = """mounts the staged SDK SHA-256 verbatim into a host crate for the key custody-context digest; the SDK's block copies are unsafe, the test holds none."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/vip_registry.rs"
-reason = """mounts the staged SDK SHA-256 verbatim into a host crate to derive and verify emission-token capabilities; the SDK's block copies are unsafe, the test holds none."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/failover_registry.rs"
-reason = """mounts the staged SDK SHA-256 verbatim into a host crate to seal and verify FailoverOperation records; the SDK's block copies are unsafe, the test holds none."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/flow_token.rs"
-reason = """mounts the staged SDK SHA-256 verbatim into a host crate to derive and verify per-flow emission tokens; the SDK's block copies are unsafe, the test holds none."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/vip_owner_width.rs"
-reason = """mounts the staged SDK SHA-256 verbatim into a host crate to derive and verify emission tokens of wide owner sets; the SDK's block copies are unsafe, the test holds none."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/region_registry.rs"
-reason = """mounts the staged SDK SHA-256 verbatim into a host crate to derive the region seed and verify region tokens; the SDK's block copies are unsafe, the test holds none."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/operation_registry.rs"
-reason = """mounts the staged SDK SHA-256 verbatim into a host crate to seal and verify operation records; the SDK's block copies are unsafe, the test holds none."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/directory_front.rs"
-reason = """mounts the staged SDK SHA-256 verbatim into a host crate to seal the operation records the front carries; the SDK's block copies are unsafe, the test holds none."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/vip_token_reissue.rs"
-reason = """mounts the staged SDK SHA-256 verbatim into a host crate to derive and verify reissued emission tokens; the SDK's block copies are unsafe, the test holds none."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/gateway_namespaces.rs"
-reason = """include!s the SDK runtime and compiles the gateway's no_std codec and surface verbatim into a host crate against a mock SyscallTable; each test uses a subset of that surface."""
+files = [
+    "tests/fs_async.rs",
+    "tests/name_fence.rs",
+    "tests/raft_fault_matrix.rs",
+    "tests/raft_meta.rs",
+    "tests/sealed_wal.rs",
+    "tests/snap_pointer.rs",
+    "tests/wal_scan.rs",
+    "tests/wal_truncate.rs",
+]
+lints = ["unexpected_cfgs"]
+reason = """The mounted module sources probe module features (`volatile` and others) that \
+this cargo package does not declare: they are the module build's features, not \
+the test crate's."""
 
 [ci.templates]
 dir = "configs"

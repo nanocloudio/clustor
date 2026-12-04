@@ -192,8 +192,12 @@ pub struct Report {
     /// The session generation the report names (0: the transport numbers
     /// none) — [`report_belongs`].
     pub generation: u16,
-    /// The chain reached an anchor and the peer proved its key.
+    /// The peer proved its key and the key was authenticated: its chain
+    /// reached an anchor, or it matched a configured pin.
     pub verified: bool,
+    /// The `wire::PEER_CHECK_*` bits the transport reported ran; what
+    /// `verified` rests on, carried so a re-keyed record can say the same.
+    pub checks: u32,
     pub fp: [u8; KEY_FP_LEN],
     pub fp_len: u8,
     /// End of the credential's validity, Unix seconds (0: none stated).

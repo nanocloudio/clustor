@@ -235,7 +235,7 @@ design, rather than inheriting a hidden bootstrap ceiling.
 | Inputs | `requests`, `admin_responses`, `readyz_data`, `why_data`, `metrics_data`, `applied`, `placement`, `proposal_assigned`, `leader_state`, `credit_supply`, `proposals`, `client_requests` |
 | Outputs | `raft_rpc`, `responses`, `admin_req`, `proposals_tagged`, `rejected`, `reads`, `metrics`, `client_responses` |
 | Params | `self_id`, `min_epoch`, `client_replies` |
-| Metrics | `requests_admitted`, `requests_rejected` |
+| Metrics | `requests_admitted`, `requests_rejected`, `responses_dropped`, `client_replies_discarded` |
 
 `proposals` is the external injection point for already-correlated
 traffic: bench drivers and the `operations` module's `/propose` and
@@ -313,7 +313,7 @@ HTTP diagnostic surface.
 
 | Component | Responsibility |
 |---|---|
-| `rbac` | Evaluates RBAC roles (Operator / TenantAdmin / Observer / BreakGlass) from the commanding connection's identity: key fingerprints pinned by `operator_keyN` / `observer_keyN` first, then a verified name as a prefix match against `admin_svid_prefix` / `observer_svid_prefix`. An operator match also grants BreakGlass. Writes the audit stream on `audit_events`. |
+| `rbac` | Evaluates RBAC roles (Operator / Observer / BreakGlass) from the commanding connection's identity: key fingerprints pinned by `operator_keyN` / `observer_keyN` first, then a verified name as a prefix match against `admin_svid_prefix` / `observer_svid_prefix`. An operator match also grants BreakGlass. Writes the audit stream on `audit_events`. |
 | `admin` | Idempotency-keyed admin envelope. Routes `FREEZE` / `THAW` / `DURABILITY_MODE` through the log, `TRANSFER_LEADER` / `SNAPSHOT` and the membership ops directly to `consensus`, and the migration / placement / tenant-quota / shard-map ops to the control-plane controller. Replies `ADMIN_STATUS_OK` / `ADMIN_STATUS_DUPLICATE`; the joint-consensus path is documented in [lifecycle.md](lifecycle.md#membership-changes-and-joint-consensus). |
 | `telemetry` | Metrics fan-in with fixed histogram buckets, incident correlation under a storm guard, feature-gate state, and the `/readyz` / `/why` / `/metrics` payloads. |
 | `http` | Owns what each request means: serves `/readyz`, `/why`, `/metrics`, `POST /admin/<op>` and `POST /propose` as the provider of wave `http`'s application-route exchanges (fluxor SDK exchange contract). HTTP mechanics live in wave's `http` module on a dedicated listener — by convention `LISTEN_PORT + 10000`. See [../net_http.md](../guides/net_http.md). |

@@ -716,8 +716,8 @@ LE; `[sid:16][epoch:4]` first unless noted):
 | `FENCE_REQUEST` (7) / `FENCE_CONFIRM` (8) | `[target_anchor:8]` (+ `[fence_gen:4]`) | fence state / generation |
 | `UNBIND` (9) | — | — |
 | `RECOVERY_MARK` (10) | `[recovery_epoch:4]` (no sid) | voided count / new epoch |
-| `ACTIVATE` (11) | `[new_anchor:8][fence_gen:4]` (`epoch` = new epoch) | generation consumed / — |
-| `MIRROR_MARK` (12) | `[mirror_epoch:8][mirror_generation:8]` | committed mirror epoch / generation |
+| `ACTIVATE` (11) | `[new_anchor:8][fence_gen:4]` (`epoch` = new epoch) | generation consumed / counter-0 high-water (the new emitter's floor). Refused `lease_lapsed` when the standby's last mark carried a lease that has run out. |
+| `MIRROR_MARK` (12) | `[mirror_epoch:8][mirror_generation:8][lease_ms:4]` | committed mirror epoch / generation; `lease_ms` (0: none) renews the standby's lease from this mark |
 | `KEY_PUT_BOUND` (13) | `[ttl_ms:4][ctx:32][blob_len:2][blob]` | blob len / ttl |
 | `GRANT_TRANSFER` (14) | `[dest_host:16][dest_anchor:8][target_epoch:4][ttl_ms:4]` | grant id / ttl |
 | `CONSUME_TRANSFER` (15) | `[grant_id:8][dest_host:16][dest_anchor:8][target_epoch:4][ctx:32]` | grant id / key len |

@@ -174,6 +174,7 @@ pub unsafe fn init(t: &mut Telemetry, sys: &SyscallTable) {
 
 /// True on exactly the steps the export tick emitted — the dispatch
 /// table refreshes the http caches on these steps.
+#[cfg(feature = "http")]
 pub fn emitted(t: &Telemetry) -> bool {
     t.emitted
 }
@@ -181,6 +182,7 @@ pub fn emitted(t: &Telemetry) -> bool {
 /// Snapshot of the current readiness verdict and export payload for
 /// cache refresh. Sibling components consume these values through the
 /// dispatch table — never the telemetry struct itself.
+#[cfg(feature = "http")]
 pub fn snapshot(t: &Telemetry) -> (bool, &[u8]) {
     (t.ready, &t.export_buf[..t.export_len as usize])
 }

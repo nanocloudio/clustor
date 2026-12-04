@@ -69,12 +69,6 @@
 //! §8 rule 8).
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other clustor modules and the \
-              host tests"
-)]
 
 use core::ffi::c_void;
 
@@ -84,30 +78,30 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/collections.rs"]
-mod collections;
+pub mod collections;
 #[path = "../../common/frame_inbox.rs"]
-mod inbox;
+pub mod inbox;
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 #[path = "../../common/wal_frame.rs"]
-mod wal_frame;
+pub mod wal_frame;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 #[path = "../../common/wire_channels.rs"]
-mod wire_channels;
+pub mod wire_channels;
 
 #[path = "../../common/step_accounting.rs"]
-mod step_accounting;
+pub mod step_accounting;
 // Shared by `wal` and `snapshot`: mounted once here so both see the
 // same `Io` and sealed-record types.
 #[path = "../../common/fs_step.rs"]
-mod fs_step;
+pub mod fs_step;
 #[path = "../../common/sealed_record.rs"]
-mod sealed;
+pub mod sealed;
 // The `wal_dir` param: one validated directory for segments and
 // snapshots, read by both `wal` and `snapshot`.
 #[path = "../../common/store_dir.rs"]
-mod store_dir;
+pub mod store_dir;
 
 mod keys;
 #[cfg(not(feature = "volatile"))]
@@ -356,10 +350,6 @@ struct ModuleState {
 const ARENA_BYTES: u32 = 256 * 1024;
 
 fluxor_rt::module_facts! { state: ModuleState, arena: ARENA_BYTES }
-
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block

@@ -293,6 +293,11 @@ pub fn replies_separable(su: &Surface, client_requests: i32) -> bool {
         || su.client_replies_unread
 }
 
+/// Responses dropped because the retry slot was still occupied.
+pub fn responses_dropped(su: &Surface) -> u32 {
+    su.responses_dropped
+}
+
 /// Replies discarded because their producers read none.
 pub fn client_replies_discarded(su: &Surface) -> u32 {
     su.client_replies_discarded

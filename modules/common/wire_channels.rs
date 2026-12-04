@@ -167,7 +167,7 @@ pub unsafe fn next_msg(
 /// channel is full) or is oversize — in which case NOTHING was written.
 ///
 /// Why one write, not two: a `channel_write` is one record, whole or not
-/// at all (`EAGAIN` when it does not fit now). Writing the header and
+/// at all (`RETRY` when it does not fit now). Writing the header and
 /// payload as two separate `channel_write` calls therefore tears a frame
 /// whenever the ring has room for the header but not the payload: the
 /// header commits, the payload write is refused, and every subsequent
@@ -204,12 +204,12 @@ unsafe fn write_framed(
     let w = (sys.channel_write)(chan, buf.as_ptr(), total);
     // `channel_write` returns `total` (whole frame landed), a short
     // non-negative count (partial — shouldn't happen for the all-or-nothing
-    // ring), or a NEGATIVE errno (CHAN_EAGAIN = -11 when the channel is full,
-    // CHAN_EINVAL, …). Compare SIGNED: an unsigned `(w as usize) < total`
-    // test wraps a negative errno to a huge usize, so a full-channel EAGAIN
+    // ring), or a NEGATIVE answer (`answer::RETRY` when the channel is full,
+    // `answer::INVALID`, …). Compare SIGNED: an unsigned `(w as usize) < total`
+    // test wraps a negative answer to a huge usize, so a full-channel RETRY
     // reads as ">= total" and the caller is told the write SUCCEEDED —
     // silently dropping the frame under backpressure.
-    // Anything that didn't fully land is a failure: pass a negative errno
+    // Anything that didn't fully land is a failure: pass a negative answer
     // through (so callers can distinguish full-vs-error) and collapse a short
     // count to 0.
     if w < total as i32 {

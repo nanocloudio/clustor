@@ -109,17 +109,6 @@ pub fn set_tenant_quota(c: &mut Cp, tenant_id: u32, max_rate: u32) {
     c.tenants_dropped = c.tenants_dropped.wrapping_add(1);
 }
 
-/// The quota held for `tenant_id`, for tests and callers that need to
-/// read back what was applied.
-pub fn tenant_quota(c: &Cp, tenant_id: u32) -> Option<u32> {
-    for i in 0..MAX_TENANTS {
-        if c.tenants[i].active == 1 && c.tenants[i].tenant_id == tenant_id {
-            return Some(c.tenants[i].max_rate);
-        }
-    }
-    None
-}
-
 /// Per-step bound: at most one proof + one tenant record + one
 /// capability manifest, on the refresh tick only.
 ///
