@@ -15,6 +15,7 @@ operations, and membership. The replication-loop algorithms are in
 6. [Admin operations](#admin-operations)
 7. [Snapshot lifecycle](#snapshot-lifecycle)
 8. [Membership changes and joint consensus](#membership-changes-and-joint-consensus)
+9. [Disk full](#disk-full)
 
 ---
 
@@ -26,7 +27,8 @@ Boot runs in two stages: snapshot restore, then WAL replay.
 **Snapshot restore** (`modules/app/durability/snapshot.rs`) reads the
 two CRC-protected pointer slots naming the durable local snapshot
 (`<p>SNAPPT<slot>.SNP` on FAT32, `<wal_dir>/p<NNNN>_snapptr<slot>.bin`
-otherwise, plus the flat 8-byte record as a last resort), loads and
+otherwise; classified as in [concepts.md](concepts.md), and a refusal
+holds boot), loads and
 CRC-validates the file the highest valid
 pointer names, replays the application body to the state machine (a
 reset followed by chunks), and signals `MSG_SNAPSHOT_INSTALLED` to
@@ -62,7 +64,7 @@ When replay finishes, the WAL freezes the recovered durable
 high-water, seeds the durability ledger with it (replay produces no
 fsync acks, and without the seed a recovered node's quorum tracking
 would sit at zero), and emits `MSG_WAL_REPLAY_COMPLETE` carrying the
-recovered `(term, index)`. This is the **boot handoff**: raft holds
+recovered `(term, index)` and a flags byte. This is the **boot handoff**: raft holds
 proposal intake closed and answers AppendEntries with `busy` until the
 signal lands, because appending at a stale persisted index hint would
 collide with the replayed index space. The signal is re-emitted on a
@@ -72,6 +74,35 @@ port is still coming up. The graphs wire it on a dedicated edge
 comment in the deployment graph records why it must never be
 multiplexed onto `wal.flushed`, which also fans out durability
 acknowledgements.
+
+Raft judges the handoff against the durable mark it persisted before
+the crash. Recovery **lost** entries when the WAL sets
+`REPLAY_FLAG_SKIPPED` (replay stopped at a mid-log fault and walked
+past non-empty segments it did not read) or when the recovered
+high-water is below the persisted mark (a segment file is missing).
+Either way this node may have acknowledged entries it no longer holds,
+and those entries may be committed on the strength of its acks. A node
+in that state enters **repairing** (`types::replay_lost`):
+
+- it grants no vote or pre-vote, starts no election, refuses
+  `TimeoutNow`, and answers read probes not-ready, because a ballot
+  that compares logs from here can elect a leader missing a committed
+  entry;
+- it still accepts AppendEntries, so the leader repairs it;
+- it leaves the posture once the current leader has verified its log,
+  and the WAL has fsynced it, up to the repair target: the pre-crash
+  mark, raised to the commit index of the first leader it hears (when
+  segments were skipped the mark understates what was acknowledged).
+
+It logs `[raft] repairing p=… lost=… target=…` on entry and
+`[raft] repaired p=… at=…` on exit. `/readyz` is 503 meanwhile, `/why`
+reports `RAFT_HOLD_REPAIRING`, and the gauges `RAFT_REPAIRING` and
+`RAFT_REPLAY_LOST_ENTRIES` (mark minus high-water) show it. A torn last
+segment is the ordinary crash outcome and does not repair. Under
+`durability_mode = relaxed` nothing was promised durable, so a short
+log is not a loss and the rule does not apply. If a majority is
+repairing at once the group is unavailable but safe: no repairing node
+can lead, and no local action clears the posture.
 
 A persisted snapshot that carries application state is the boot's
 base. Durability replays its body to the state machine first, then
@@ -90,9 +121,11 @@ its term) as two CRC-protected slot records in separate files:
 directory is created at first persist if absent). Each persist writes the slot that is NOT currently
 authoritative, fsyncs it, reads it back, and only then adopts its
 generation, so a torn or lost write damages a record nothing was
-relying on. Boot selects the highest generation whose magic, format id
-and CRC all check out, falling back to the flat 28-byte record (one
-unchecksummed record written in place) when neither slot validates.
+relying on. Boot classifies both slots (`Absent` / `Valid` / `Unknown`
+/ `Damaged`) and adopts the highest valid generation, unless a slot was
+written by another build, both are damaged, or only a legacy flat record
+exists. In those cases the node is `meta_refused` (see
+[concepts.md](concepts.md)).
 The two slots live in separate files deliberately: the provider's
 read-modify-write unit is per-file, so one torn sector reaches one
 slot. The persist gates the actions that must never outlive a crash
@@ -107,7 +140,8 @@ persist failure increments the `meta_write_errors` counter and logs
 once; a node whose metadata store is broken keeps following and
 serving but cannot grant votes or start elections until the store
 recovers. Graphs that opt out of durability entirely set
-`persist_meta: none`; see
+`persist_meta: none`, which consensus accepts only beside
+`durability_mode: relaxed` (any other mode refuses the module); see
 [replication.md](replication.md#agreement-without-durability).
 
 ---
@@ -188,8 +222,13 @@ Its effects while set:
 - The read-gate component stops emitting read permits, so linearizable
   reads time out and are rejected with `CLIENT_REJECT_FALLBACK`
   (see [replication.md](replication.md#read-gate-predicate)).
-- Raft drops incoming client proposals, counted separately from
-  freeze-driven drops so operators can tell the two gates apart.
+- Raft takes no client writes. A response-owed (tagged) write is
+  refused `CLIENT_REJECT_FALLBACK`; an untagged write, which has no
+  answer channel, is dropped and counted separately from freeze-driven
+  drops so operators can tell the two gates apart. A replicated admin
+  op that recovers the node (`THAW`, `REMOVE_VOTER`,
+  `TRANSFER_LEADER`) still reaches the log; any other is refused
+  `ADMIN_STATUS_FALLBACK`.
 
 The flag clears when a fresh control-plane proof returns the cache to
 Fresh or Cached. There are no named fallback sub-states, no demotion
@@ -241,16 +280,18 @@ Supported ops and their routes:
 | Op | Route | Effect |
 |---|---|---|
 | `FREEZE` / `THAW` | Replicated (admin-magic proposal, applied at commit) | Sets / clears the proposal-drop flag on every replica |
-| `DURABILITY_MODE` | Replicated | Records the requested mode (see [Durability modes](#durability-modes)) |
-| `TRANSFER_LEADER` | Local-only envelope to consensus | Leader sends `MSG_TIMEOUT_NOW` to the target and steps down; rejected on followers |
-| `SNAPSHOT` | Local-only | Acknowledged, currently a no-op: snapshots are driven by segment rotation and the external trigger port, not by this op |
+| `DURABILITY_MODE` | Replicated | Records the requested mode (see [Durability modes](#durability-modes)); a byte other than strict / group_fsync / relaxed is `REJECTED` |
+| `TRANSFER_LEADER` | Local-only envelope to consensus | Leader sends `MSG_TIMEOUT_NOW` to the target and steps down; a follower forwards it to the leader. The target must be a current voter other than the leader (replica 0 included), else `REJECTED` |
+| `SNAPSHOT` | Local-only; consensus sends `MSG_SNAPSHOT_TRIGGER` on the replicator's `snapshot_request` port | Durability captures this node's snapshot at its WAL high-water, as a rotation does. `OK` means the trigger is owed to durability, not that the snapshot has landed (one already in flight defers it). `UNSUPPORTED` where the graph does not wire `snapshot_request` |
 | `ADD_VOTER` / `REMOVE_VOTER` | Local-only envelope to consensus | Leader-only; queues a `CONFIG_CHANGE_OP_JOINT` entry so the transition itself travels through the log. A promotion must name an existing, caught-up learner, and only one transition may be in flight (see [membership](#membership-changes-and-joint-consensus)) |
 | `ADD_LEARNER` / `REMOVE_LEARNER` | Local-only envelope to consensus | Adds or drops a non-voting replica that receives the log but counts toward no quorum |
 | Migration / placement / tenant-quota / shard-map ops | Controller envelope on `admin.out_migration` | Handed to the control-plane controller, which owns the durable migration state machine; refused when no controller is wired |
 
 Application replies ride `MSG_ADMIN_APPLIED` back through the admin
 component, which answers the originating connection with
-`MSG_ADMIN_RESPONSE`.
+`MSG_ADMIN_RESPONSE`, or, for an HTTP-origin command, the waiting
+`POST /admin/<op>` exchange (see
+[errors.md](errors.md#http-status-behaviour)).
 
 ---
 
@@ -374,3 +415,47 @@ map a change whose new voters span fewer than `min_sites` sites is
 refused ([multi_site.md](multi_site.md)). There is no finalise window
 or rollback entry: the joint entry commits under both configurations
 and C_new follows it.
+
+---
+
+## Disk full
+
+Compaction needs a snapshot and a snapshot needs disk, so a WAL that
+fills its disk cannot free it alone. The WAL keeps a **reserve** for
+this (`modules/app/durability/wal_reserve.rs`): a preallocated file,
+`<wal_dir>/p<NNNN>_reserve` (`<p>RSRV.WAL` at the FS root), made at boot
+and kept at `max(disk_reserve_bytes, 1 MiB, 2 × last snapshot body)`.
+
+When a segment write or a fixed-segment preallocation answers
+`NO_SPACE` the WAL logs `[wal] disk full` once and keeps retrying, and
+the durability composite:
+
+1. unlinks the reserve (`[wal] reserve released`) and holds the WAL:
+   no segment is opened and no batch written, so the freed space goes to
+   the snapshot, not back to the log;
+2. triggers a snapshot each second until one lands (no rotation comes
+   to fire one while appends are held); the snapshot lets consensus
+   compact the WAL, and compaction requests are taken even with the
+   write pipeline stuck or the segment closed;
+3. makes the reserve again once a snapshot has landed, or after 10 s
+   with nothing new to snapshot, retrying each second while there is
+   no room for it;
+4. releases the hold only once the reserve is back. The held write
+   lands and the WAL logs `[wal] disk space back`.
+
+A truncation that arrives meanwhile is parked, with the control
+channel behind it, until space is back: it needs a quiet pipeline and
+an open segment, and space failures leave neither.
+
+Consensus hears the state as `MSG_WAL_NO_SPACE` on the `flushed` edge
+(on each change, and each second while full). A full **leader** refuses
+tagged writes `CLIENT_REJECT_NO_SPACE`, its own and forwarded ones
+(HTTP `/propose` answers 507), and leaves untagged proposals on their
+channels as backpressure. A full follower keeps forwarding; its leader's
+disk takes the write. A full leader does not step down: its own durable
+index gates commit, so the group stalls for writes until it recovers.
+
+A provider without `PREALLOCATE` keeps no reserve (`[wal] reserve
+unsupported`) and holds nothing; the snapshot re-trigger still runs.
+Gauges: `WAL_NO_SPACE`, `WAL_RESERVE_PRESENT`, `WAL_RESERVE_BYTES`,
+counter `WAL_RESERVE_RELEASES`, and `SNAP_LAST_BYTES`.

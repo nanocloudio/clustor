@@ -155,9 +155,31 @@ const SNAP_PATH_MAX: usize = STORE_DIR_MAX + 32;
 /// a publish rewrites the same 32 bytes in place, leaving the size and
 /// cluster chain unchanged and the directory sector untouched.
 const SNAP_PTR_SLOTS: usize = 2;
-/// Pointer candidates BOOT_LOAD may try: both slots plus the flat
-/// record.
-const SNAP_PTR_CANDIDATES: usize = SNAP_PTR_SLOTS + 1;
+/// Pointer candidates BOOT_LOAD may try: both slots.
+const SNAP_PTR_CANDIDATES: usize = SNAP_PTR_SLOTS;
+
+/// What one pointer slot holds, decided from its bytes alone, checked
+/// magic → CRC → format id and pad (as raft's metadata slots).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PtrSlot {
+    Absent,
+    Valid(u64, Index),
+    /// Intact, but another build's format id or non-zero pad/reserved.
+    Unknown,
+    /// Short, wrong magic, or failing its CRC.
+    Damaged,
+}
+
+/// Why boot refused to restore from this replica's snapshot pointer
+/// (`ptr_refused`); 0 = it did not. Boot then holds, as for a seal fault:
+/// booting from the WAL alone would silently drop the snapshot's prefix.
+pub const PTR_REFUSED_NONE: u8 = 0;
+/// A pointer slot holds an intact record another build wrote.
+pub const PTR_REFUSED_UNKNOWN: u8 = 1;
+/// Both pointer slots are damaged (one is written at a time).
+pub const PTR_REFUSED_DAMAGED: u8 = 2;
+/// No slot, but a legacy flat pointer: no decode path for it.
+pub const PTR_REFUSED_FLAT: u8 = 3;
 
 /// Pointer slot magic and format id.
 const MAGIC_SNAP_PTR: u32 = 0x5254_5053; // "SPTR" little-endian as bytes
@@ -171,14 +193,11 @@ const SNAP_PTR_FORMAT_ID: u16 = 1;
 ///
 /// The CRC covers bytes `0..28`. `pad` and `reserved` are written zero
 /// and covered by the CRC, so a decoder finding them non-zero under a
-/// known `format` id refuses the record; a future field claims them
-/// behind a new format id rather than by reinterpreting a zero.
+/// known `format` id refuses the record (`PtrSlot::Unknown`); a future
+/// field claims them behind a new format id rather than by reinterpreting
+/// a zero.
 const SNAP_PTR_SIZE: usize = 32;
 const SNAP_PTR_CRC_OFF: usize = 28;
-/// Flat pointer: a bare 8-byte index with no magic, generation or
-/// CRC. Tried last at boot, so a store holding this shape still
-/// resolves its snapshot.
-const SNAP_PTR_FLAT_SIZE: usize = 8;
 
 const MAGIC_SNAP: u32 = 0x534E_4150; // "SNAP" little-endian as bytes
 
@@ -240,6 +259,9 @@ pub struct Snapshot {
     // requests from `replicator`.
     last_snapshot_term: u64,
     last_snapshot_index: u64,
+    /// Body bytes of the last local snapshot made durable (0 until one
+    /// is). The WAL's disk reserve is sized from it.
+    last_snapshot_bytes: u32,
     last_snapshot_membership: wire::Membership,
 
     /// Seam ← wal (latest-wins, delivered by the dispatch table when it
@@ -616,15 +638,16 @@ pub struct Snapshot {
     /// chunk read.
     rs_seeked: bool,
     rs_got: u32,
-    /// Boot pointer collection: next slot (2 = the flat record), its
-    /// descriptor, bytes, buffer, and what was found.
+    /// Boot pointer collection: next slot (`SNAP_PTR_SLOTS` = the legacy
+    /// flat-pointer existence check), its descriptor, bytes, buffer, and
+    /// what each slot held.
     bp_slot: u8,
     bp_file: i32,
     bp_got: u8,
     bp_buf: [u8; SNAP_PTR_SIZE],
-    bp_found: [(u64, Index); SNAP_PTR_SLOTS],
-    bp_count: u8,
-    bp_flat: Option<Index>,
+    bp_slots: [PtrSlot; SNAP_PTR_SLOTS],
+    /// `PTR_REFUSED_*`: boot refused this replica's snapshot pointer.
+    pub ptr_refused: u8,
     /// Boot load of the candidate snapshot (`BL_*`).
     bl_phase: u8,
     bl_file: i32,
@@ -679,6 +702,7 @@ pub unsafe fn init(s: &mut Snapshot) {
     s.out_app_ctl = -1;
     s.last_snapshot_term = 0;
     s.last_snapshot_index = 0;
+    s.last_snapshot_bytes = 0;
     s.wal_fast_forward = (0, 0, wire::Membership::default());
     s.wal_membership = None;
     s.last_snapshot_membership = wire::Membership::default();
@@ -829,9 +853,8 @@ pub unsafe fn init(s: &mut Snapshot) {
     s.bp_file = -1;
     s.bp_got = 0;
     s.bp_buf = [0; SNAP_PTR_SIZE];
-    s.bp_found = [(0, 0); SNAP_PTR_SLOTS];
-    s.bp_count = 0;
-    s.bp_flat = None;
+    s.bp_slots = [PtrSlot::Absent; SNAP_PTR_SLOTS];
+    s.ptr_refused = PTR_REFUSED_NONE;
     s.bl_phase = BL_OPEN;
     s.bl_file = -1;
     s.bl_got = 0;
@@ -848,6 +871,12 @@ pub unsafe fn init(s: &mut Snapshot) {
 
 /// The wal position a transfer in flight (or just finished) still needs
 /// kept: the peer replays the log from the copy's position.
+/// `(index, body bytes)` of the last local snapshot made durable, or
+/// zeroes before the first.
+pub fn last_local(s: &Snapshot) -> (u64, u32) {
+    (s.last_snapshot_index, s.last_snapshot_bytes)
+}
+
 pub fn xfer_floor(s: &Snapshot, now_ms: u64) -> Option<u64> {
     if s.xfer_floor_index == 0 {
         return None;
@@ -1278,10 +1307,18 @@ pub unsafe fn step(s: &mut Snapshot, sys: &SyscallTable) -> bool {
     //     refetches forever.
     if s.in_install_request >= 0 {
         let mut demand_trigger = false;
+        let mut admin_trigger = false;
         for _ in 0..4 {
             let Some((msg_type, plen)) = s.inbox_install_req.next(sys, &mut s.msg_buf) else {
                 break;
             };
+            // An operator's `/admin/snapshot`, applied by raft and sent on
+            // the same port: a capture at the WAL high-water, as a
+            // rotation's is.
+            if msg_type == wire::MSG_SNAPSHOT_TRIGGER {
+                admin_trigger = true;
+                continue;
+            }
             if msg_type != wire::MSG_SNAPSHOT_INSTALL_REQUEST {
                 continue;
             }
@@ -1333,6 +1370,11 @@ pub unsafe fn step(s: &mut Snapshot, sys: &SyscallTable) -> bool {
             // request (re-raised when the follower's hold expires) is
             // served from `last_snapshot_index`. App-state graphs
             // finalise via the app-body path above.
+        } else if admin_trigger && hw_index > 0 {
+            dev_log(sys, 2, b"[snap] admin trigger".as_ptr(), 20);
+            if on_trigger(s, sys, hw_term, hw_index) {
+                cold_fs = true;
+            }
         }
     }
 
@@ -1604,6 +1646,24 @@ unsafe fn emit_metrics(s: &mut Snapshot, sys: &SyscallTable) {
     for &(metric_id, value) in scalars.iter() {
         emit_sample(s, sys, mid, pid, metric_id, kc, value);
     }
+    emit_sample(
+        s,
+        sys,
+        mid,
+        pid,
+        wire::metric_ids::SNAP_PTR_REFUSED,
+        wire::METRIC_KIND_GAUGE,
+        i64::from(s.ptr_refused),
+    );
+    emit_sample(
+        s,
+        sys,
+        mid,
+        pid,
+        wire::metric_ids::SNAP_LAST_BYTES,
+        wire::METRIC_KIND_GAUGE,
+        i64::from(s.last_snapshot_bytes),
+    );
     // Cumulative bucket counts per the wire contract (wire::hist): emit the
     // running prefix sum so bucket i = count of samples <= bound[i].
     let base = wire::hist::HIST_BASE;
@@ -1897,6 +1957,7 @@ unsafe fn capture_done(s: &mut Snapshot, sys: &SyscallTable, durable: bool, ptr_
     dev_log(sys, 3, b"[snap] manifest".as_ptr(), 15);
     s.last_snapshot_term = term;
     s.last_snapshot_index = index;
+    s.last_snapshot_bytes = blen;
     s.last_snapshot_membership = s.wmembership;
     // Tell raft the local snapshot is durable so it advances the WAL
     // compaction floor (the leader-local leg of
@@ -2685,18 +2746,13 @@ fn encode_snap_ptr(buf: &mut [u8; SNAP_PTR_SIZE], generation: u64, index: Index)
     buf[SNAP_PTR_CRC_OFF..SNAP_PTR_SIZE].copy_from_slice(&c.finalize().to_le_bytes());
 }
 
-/// Decode a pointer slot into `(generation, index)`. `None` for anything
-/// whose magic, format id, or CRC does not check out — a torn write, an
-/// unwritten slot, and a foreign file are all refused alike.
-fn decode_snap_ptr(buf: &[u8]) -> Option<(u64, Index)> {
-    if buf.len() < SNAP_PTR_SIZE {
-        return None;
+/// Classify a pointer slot's `len` bytes (see [`PtrSlot`]).
+fn classify_snap_ptr(buf: &[u8], len: usize) -> PtrSlot {
+    if len < SNAP_PTR_SIZE || buf.len() < SNAP_PTR_SIZE {
+        return PtrSlot::Damaged;
     }
     if u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) != MAGIC_SNAP_PTR {
-        return None;
-    }
-    if u16::from_le_bytes([buf[4], buf[5]]) != SNAP_PTR_FORMAT_ID {
-        return None;
+        return PtrSlot::Damaged;
     }
     let mut c = Crc32c::new();
     c.update(&buf[..SNAP_PTR_CRC_OFF]);
@@ -2707,16 +2763,31 @@ fn decode_snap_ptr(buf: &[u8]) -> Option<(u64, Index)> {
         buf[SNAP_PTR_CRC_OFF + 3],
     ]);
     if c.finalize() != want {
-        return None;
+        return PtrSlot::Damaged;
     }
-    Some((
+    let pad_zero = buf[6..8]
+        .iter()
+        .chain(&buf[24..SNAP_PTR_CRC_OFF])
+        .all(|&b| b == 0);
+    if u16::from_le_bytes([buf[4], buf[5]]) != SNAP_PTR_FORMAT_ID || !pad_zero {
+        return PtrSlot::Unknown;
+    }
+    PtrSlot::Valid(
         u64::from_le_bytes([
             buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
         ]),
         u64::from_le_bytes([
             buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
         ]),
-    ))
+    )
+}
+
+/// A pointer slot's `(generation, index)`, if it is one this build reads.
+fn decode_snap_ptr(buf: &[u8]) -> Option<(u64, Index)> {
+    match classify_snap_ptr(buf, buf.len()) {
+        PtrSlot::Valid(g, i) => Some((g, i)),
+        _ => None,
+    }
 }
 
 /// Fixed-name pointer sidecar naming the current durable local
@@ -3122,32 +3193,23 @@ unsafe fn persist_snap_pointer(s: &mut Snapshot, sys: &SyscallTable) -> Step {
     }
 }
 
-/// Collect the pointer candidates at boot, resumably: both slots, then
-/// the flat record, each opened and read until answered. Returns `true`
-/// while the collection has not resolved and the caller must retry on a
-/// later step; once it resolves, the slots are ordered by generation
-/// (newest first) and the flat record follows.
+/// Collect the pointer candidates at boot, resumably: each slot is
+/// opened and read until answered, then classified. Returns `true` while
+/// the collection has not resolved and the caller must retry on a later
+/// step. Once it resolves, either the valid slots are the candidates
+/// (newest generation first), or there are none, or `ptr_refused` is set:
+/// a slot another build wrote, both slots damaged, or only a legacy flat
+/// pointer on disk.
 ///
 /// # Safety
 ///
 /// Caller must hold an exclusive `&mut Snapshot` and supply a valid
 /// `&SyscallTable` per the module ABI.
 unsafe fn collect_snap_ptr_candidates(s: &mut Snapshot, sys: &SyscallTable) -> bool {
-    // Slots 0 and 1, then the single unchecksummed record (2) as the
-    // last resort.
-    while (s.bp_slot as usize) <= SNAP_PTR_SLOTS {
-        let flat = s.bp_slot as usize == SNAP_PTR_SLOTS;
-        let want = if flat {
-            SNAP_PTR_FLAT_SIZE
-        } else {
-            SNAP_PTR_SIZE
-        };
+    while (s.bp_slot as usize) < SNAP_PTR_SLOTS {
+        let slot = s.bp_slot;
         if s.bp_file < 0 {
-            let plen = if flat {
-                build_snap_pointer_path(s)
-            } else {
-                build_snap_ptr_slot_path(s, s.bp_slot)
-            };
+            let plen = build_snap_ptr_slot_path(s, slot);
             let file = (sys.provider_call)(
                 -1,
                 FS_OPEN,
@@ -3159,9 +3221,15 @@ unsafe fn collect_snap_ptr_candidates(s: &mut Snapshot, sys: &SyscallTable) -> b
             if later(file) {
                 return true;
             }
-            if file < 0 {
+            if file == answer::NOT_FOUND {
+                s.bp_slots[slot as usize] = PtrSlot::Absent;
                 s.bp_slot += 1;
                 continue;
+            }
+            if file < 0 {
+                // Neither a descriptor nor "absent": hold rather than
+                // restore without a pointer that may exist.
+                return true;
             }
             s.bp_file = file;
             s.bp_got = 0;
@@ -3171,7 +3239,7 @@ unsafe fn collect_snap_ptr_candidates(s: &mut Snapshot, sys: &SyscallTable) -> b
             sys.provider_call,
             s.bp_file,
             s.bp_buf.as_mut_ptr(),
-            want,
+            SNAP_PTR_SIZE,
             &mut got,
         );
         s.bp_got = got as u8;
@@ -3187,37 +3255,66 @@ unsafe fn collect_snap_ptr_candidates(s: &mut Snapshot, sys: &SyscallTable) -> b
             0,
         );
         s.bp_file = -1;
-        let slot = s.bp_slot;
-        s.bp_slot += 1;
-        if io != Io::Done {
-            if flat {
-                dev_log(sys, 3, b"[snap] boot ptr torn".as_ptr(), 20);
-            }
-            continue;
+        if matches!(io, Io::Fail(_)) {
+            // A failed read says nothing about the bytes: read again.
+            return true;
         }
-        if flat {
-            let mut val = [0u8; SNAP_PTR_FLAT_SIZE];
-            val.copy_from_slice(&s.bp_buf[..SNAP_PTR_FLAT_SIZE]);
-            let index = u64::from_le_bytes(val);
-            let n = s.bp_count as usize;
-            let dup = s.bp_found.iter().take(n).any(|c| c.1 == index);
-            if !dup {
-                s.bp_flat = Some(index);
-            }
-        } else if let Some((generation, index)) = decode_snap_ptr(&s.bp_buf) {
-            let n = s.bp_count as usize;
-            if n < SNAP_PTR_SLOTS {
-                s.bp_found[n] = (generation, index);
-                s.bp_count += 1;
-            }
+        let class = classify_snap_ptr(&s.bp_buf, got);
+        s.bp_slots[slot as usize] = class;
+        if let PtrSlot::Valid(generation, _) = class {
             if generation > s.snap_ptr_generation {
                 s.snap_ptr_generation = generation;
                 s.snap_ptr_slot = slot;
             }
         }
+        s.bp_slot += 1;
     }
-    let mut found = s.bp_found;
-    let count = s.bp_count as usize;
+
+    let slots = s.bp_slots;
+    if slots.iter().any(|p| matches!(p, PtrSlot::Unknown)) {
+        refuse_ptr(s, sys, PTR_REFUSED_UNKNOWN);
+        return false;
+    }
+    let mut found = [(0u64, 0 as Index); SNAP_PTR_SLOTS];
+    let mut count = 0usize;
+    for p in slots.iter() {
+        if let PtrSlot::Valid(g, i) = *p {
+            found[count] = (g, i);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        if slots.iter().all(|p| matches!(p, PtrSlot::Damaged)) {
+            refuse_ptr(s, sys, PTR_REFUSED_DAMAGED);
+            return false;
+        }
+        // No slot: a legacy flat pointer is a store this build cannot
+        // read; none at all is a fresh deployment.
+        let plen = build_snap_pointer_path(s);
+        let file = (sys.provider_call)(
+            -1,
+            FS_OPEN,
+            s.path_buf.as_mut_ptr(),
+            plen,
+            core::ptr::null_mut(),
+            0,
+        );
+        if later(file) || (file < 0 && file != answer::NOT_FOUND) {
+            return true;
+        }
+        if file >= 0 {
+            (sys.provider_call)(
+                file,
+                FS_CLOSE,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                0,
+            );
+            refuse_ptr(s, sys, PTR_REFUSED_FLAT);
+            return false;
+        }
+    }
     // Newest generation first (at most two entries).
     if count == SNAP_PTR_SLOTS && found[1].0 > found[0].0 {
         found.swap(0, 1);
@@ -3228,11 +3325,18 @@ unsafe fn collect_snap_ptr_candidates(s: &mut Snapshot, sys: &SyscallTable) -> b
         s.boot_ptr_candidates[s.boot_ptr_count as usize] = entry.1;
         s.boot_ptr_count += 1;
     }
-    if let Some(index) = s.bp_flat {
-        s.boot_ptr_candidates[s.boot_ptr_count as usize] = index;
-        s.boot_ptr_count += 1;
-    }
     false
+}
+
+/// Refuse snapshot-based boot with `reason`: one log line; boot holds.
+///
+/// # Safety
+/// `sys` must reach live kernel routines per the module ABI.
+unsafe fn refuse_ptr(s: &mut Snapshot, sys: &SyscallTable, reason: u8) {
+    s.ptr_refused = reason;
+    let mut m = *b"[snap] boot ptr refused reason=X";
+    m[31] = b'0' + reason;
+    dev_log(sys, 1, m.as_ptr(), m.len());
 }
 
 /// Advance to the next pointer candidate, or finish the boot restore
@@ -3266,7 +3370,7 @@ fn next_boot_candidate(s: &mut Snapshot) {
 /// Caller must hold an exclusive `&mut Snapshot` and supply a valid
 /// `&SyscallTable` per the module ABI.
 pub unsafe fn boot_restore(s: &mut Snapshot, sys: &SyscallTable) -> bool {
-    if s.seal_fault {
+    if s.seal_fault || s.ptr_refused != PTR_REFUSED_NONE {
         // A sealed snapshot failed authentication: nothing below it may
         // be rebuilt from this replica's media.
         return false;
@@ -3276,9 +3380,12 @@ pub unsafe fn boot_restore(s: &mut Snapshot, sys: &SyscallTable) -> bool {
             if collect_snap_ptr_candidates(s, sys) {
                 return false; // provider initialising — retry next step
             }
+            if s.ptr_refused != PTR_REFUSED_NONE {
+                return false; // refused: boot holds
+            }
             if s.boot_ptr_count == 0 {
-                // No pointer: fresh deployment, in-memory graph, or a
-                // pre-pointer layout. Nothing to restore.
+                // No pointer: a fresh deployment or an in-memory graph.
+                // Nothing to restore.
                 s.boot_phase = BOOT_DONE;
                 return false;
             }

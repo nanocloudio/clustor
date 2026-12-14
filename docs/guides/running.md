@@ -452,15 +452,15 @@ wiring:
 EOF
 ```
 
-Find the leader by proposing to each node:
+Propose through any node:
 
 ```sh
 for p in 19090 19091 19092; do
   curl -s -X POST --data "via-$p" -w " [$p: %{http_code}]\n" \
     http://127.0.0.1:$p/propose
 done
-# the leader answers 200 "committed"; followers answer
-# 503 "proposal timeout" after 10 s (there is no leader forwarding)
+# every node answers 200 "committed": a follower forwards the write to
+# the leader of its term and answers once it has applied there
 ```
 
 To watch a failover, kill the leader's pid (printed at startup) and
@@ -536,7 +536,7 @@ Each node's `operations` module serves, on `__HTTP_PORT__`:
 | Route              | Behaviour |
 |--------------------|-----------|
 | `GET /readyz`      | 200 when ready, 503 otherwise; one-byte body |
-| `GET /why`         | two bytes: version, timing-pause reason |
+| `GET /why`         | three bytes: version (2), timing-pause reason, raft hold reason |
 | `GET /metrics`     | binary metrics export (see [architecture/observability.md](../architecture/observability.md)) |
 | `POST /propose`    | submits the body (≤ 1 KiB) as a replicated entry; answers `committed` when applied, 503 on timeout or reject |
 | `POST /admin/<op>` | admin commands (`freeze`, `thaw`, …); see [architecture/modules.md](../architecture/modules.md) |

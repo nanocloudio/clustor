@@ -248,6 +248,30 @@ fn compute_ready(t: &Telemetry, now: u64) -> bool {
     saw_raft && raft_ok && (!saw_apply || apply_ok)
 }
 
+/// Highest `RAFT_HOLD_*` any raft instance reports (0 when none holds).
+pub fn raft_hold_reason(t: &Telemetry) -> u8 {
+    let mut reason = 0u8;
+    for slot in t.metrics.iter() {
+        if slot.module_id == wire::SOURCE_ID_RAFT
+            && slot.metric_id == wire::metric_ids::RAFT_HOLD_REASON
+            && slot.value as u8 > reason
+        {
+            reason = slot.value as u8;
+        }
+    }
+    reason
+}
+
+/// The `/why` body: `[wire::WHY_VERSION][timing_pause_reason]
+/// [raft_hold_reason]`.
+pub fn why_body(t: &Telemetry) -> [u8; wire::WHY_LEN] {
+    [
+        wire::WHY_VERSION,
+        timing_pause_reason(t),
+        raft_hold_reason(t),
+    ]
+}
+
 /// Latest reported deterministic-timing pause reason
 /// (`wire::TIMING_PAUSE_*`, from the deadline-enabled consumer's
 /// `TIMING_PAUSE_REASON` gauge). 0 when no timing source reports —
@@ -605,12 +629,10 @@ pub unsafe fn step(t: &mut Telemetry, sys: &SyscallTable, now: u64) {
             wire_channels::channel_write_msg(sys, t.out_readyz, wire::MSG_READYZ, &buf);
         }
 
-        // Why: `[version:u8 = 1][timing_pause_reason:u8]`. The reason
-        // vocabulary is `wire::TIMING_PAUSE_*`; 0 = nothing paused / not
-        // applicable. Extend with further blocking reasons as they gain
-        // reporters.
+        // Why: `why_body` — each reason byte is 0 when that subsystem
+        // holds nothing.
         if t.out_why >= 0 && wire_channels::writable(sys, t.out_why) {
-            let buf = [1u8, timing_pause_reason(t)];
+            let buf = why_body(t);
             wire_channels::channel_write_msg(sys, t.out_why, wire::MSG_WHY, &buf);
         }
 

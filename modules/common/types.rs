@@ -20,6 +20,56 @@ pub const DUR_STRICT: u8 = 0;
 pub const DUR_GROUP_FSYNC: u8 = 1;
 pub const DUR_RELAXED: u8 = 2;
 
+/// Whether a recovery boot lost entries this replica may have
+/// acknowledged (the `lost` rule behind raft's repairing posture).
+///
+/// `skipped` is the WAL's `REPLAY_FLAG_SKIPPED`: replay stopped at a
+/// mid-log fault with non-empty segments beyond it. `high_water <
+/// durable_hint` catches what replay cannot see as a fault, such as a
+/// missing segment file: the hint is a throttled copy of the fsynced
+/// watermark, so the log once held at least that much.
+///
+/// Under `DUR_RELAXED` nothing was promised durable, so a short log is
+/// the expected outcome of a power loss rather than evidence of lost
+/// acknowledgements; holding votes there would leave a cluster that
+/// lost power together with no electable node and nothing gained.
+pub const fn replay_lost(
+    skipped: bool,
+    high_water: u64,
+    durable_hint: u64,
+    durability_mode: u8,
+) -> bool {
+    durability_mode != DUR_RELAXED && (skipped || high_water < durable_hint)
+}
+
+/// Whether `persist_meta` and `durability_mode` form a posture this build
+/// runs. Not persisting election metadata is only sound when nothing is
+/// promised durable either: a node that forgets its vote but keeps an
+/// fsynced log can double-vote over entries a client was told were
+/// durable. So `persist_meta = 0` requires `durability_mode = relaxed`.
+pub const fn meta_posture_ok(persist_meta: u8, durability_mode: u8) -> bool {
+    persist_meta != 0 || durability_mode == DUR_RELAXED
+}
+
+/// Partition ids a root-layout store (`root_path = 1`) can name. Root
+/// names carry one hex digit of partition id, so ids 16 and above would
+/// collide with ids 0..15.
+pub const ROOT_LAYOUT_PARTITIONS: usize = 16;
+
+/// Whether a store in layout `root_path` can name `partition_id` without
+/// colliding with another partition's files.
+pub const fn layout_names_partition(root_path: u8, partition_id: u16) -> bool {
+    root_path == 0 || (partition_id as usize) < ROOT_LAYOUT_PARTITIONS
+}
+
+/// Whether a durability instance may skip boot replay. Skipping replay
+/// on a disk build discards the durable log, which only a benchmark may
+/// want, so it must say so with `bench_only`. A volatile build has no
+/// log to replay and always skips.
+pub const fn skip_replay_permitted(volatile: bool, skip_replay: u8, bench_only: u8) -> bool {
+    volatile || skip_replay == 0 || bench_only != 0
+}
+
 /// CP cache states.
 pub const CP_FRESH: u8 = 0;
 pub const CP_CACHED: u8 = 1;

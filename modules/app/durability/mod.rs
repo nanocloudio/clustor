@@ -187,9 +187,34 @@ fluxor_rt::define_params! {
             s.wal_dir.set(raw, WAL_DIR_DEFAULT);
         };
 
-    // 1 = skip boot replay (start fresh).
+    // 1 = skip boot replay (start fresh), discarding the durable log.
+    // A disk build refuses it unless `bench_only` is also set.
     10, skip_replay, u8, 0
         => |s, d, len| { s.slots[0].wal.skip_replay = p_u8(d, len, 0, 0); };
+
+    // 1 = this graph is a benchmark: permits `skip_replay` on a disk
+    // build. Nothing else reads it.
+    19, bench_only, u8, 0
+        => |s, d, len| { s.bench_only = p_u8(d, len, 0, 0); };
+
+    // Minimum size of the disk reserve (`wal_reserve`), the file
+    // released when the WAL fills the disk so a snapshot can be written
+    // and compaction can free space. 0 = the 1 MiB floor; the size made
+    // is never less than twice the last snapshot.
+    20, disk_reserve_bytes, u32, 0
+        => |s, d, len| { s.slots[0].wal.reserve.bytes = p_u32(d, len, 0, 0); };
+
+    // Retention-floor table slots in use (1..=64): distinct kpg floors
+    // a group can hold. A floor past them fails compaction closed until
+    // the table settles (`floor_republish_ms`).
+    21, floor_slots, u16, 32
+        => |s, d, len| { s.slots[0].wal.floor_slots = p_u16(d, len, 0, 32); };
+
+    // Period within which every floor publisher re-sends its current
+    // floor. An overflowed floor table clears once a whole period passes
+    // with no floor going unrecorded.
+    22, floor_republish_ms, u16, 5000
+        => |s, d, len| { s.slots[0].wal.floor_republish_ms = p_u16(d, len, 0, 5000); };
 
     // 1 = physically preallocated fixed-capacity segments.
     11, fixed_segment, u8, 0
@@ -299,6 +324,8 @@ struct ModuleState {
     /// stays shared rather than duplicated per slot.
     root_path: u8,
     name_fence: u8,
+    /// The `bench_only` param: permits `skip_replay` on a disk build.
+    bench_only: u8,
     /// The `wal_dir` param, fanned into every slot's `wal` and `snapshot`.
     wal_dir: store_dir::StoreDir,
 
@@ -394,6 +421,7 @@ pub unsafe extern "C" fn module_new(
         }
         s.root_path = 0;
         s.name_fence = 0;
+        s.bench_only = 0;
         s.wal_dir = store_dir::StoreDir::named(WAL_DIR_DEFAULT);
         // EVERY slot, not just the hosted ones: `init` runs before the
         // params that say how many groups this instance hosts, and an
@@ -465,6 +493,19 @@ pub unsafe extern "C" fn module_new(
             dev_log(sys, 1, m.as_ptr(), m.len());
             return -22;
         }
+        if !types::skip_replay_permitted(wal::VOLATILE, s.slots[0].wal.skip_replay, s.bench_only) {
+            let m = b"[wal] skip_replay refused on a disk build without bench_only=1";
+            dev_log(sys, 1, m.as_ptr(), m.len());
+            return -22;
+        }
+        // Root names hold one hex digit of partition id; refuse a hosted
+        // range that would reach past it rather than collide.
+        let last_partition = s.slots[0].partition_id as u32 + s.active_slots as u32 - 1;
+        if s.root_path != 0 && last_partition >= types::ROOT_LAYOUT_PARTITIONS as u32 {
+            let m = b"[wal] root_path=1 names partitions 0..15 only; partition range refused";
+            dev_log(sys, 1, m.as_ptr(), m.len());
+            return -22;
+        }
         // Slots 1..K-1 mirror slot 0's channel handles — every hosted
         // group shares this instance's ports. They differ only in
         // identity: `partition_id = base + i`, which is what puts each
@@ -499,8 +540,8 @@ pub unsafe extern "C" fn module_new(
 const CARRY_MAX: usize = wal_frame::MAX_ENTRY_BODY + 64;
 
 /// A frame consumed from a shared channel but not yet placed, because
-/// its owning slot's inbox was full. See `consensus`'s twin for why a
-/// hold beats a peek here (`channel_peek` is PIPE-only in the kernel).
+/// its owning slot's inbox was full. Same discipline as `consensus`'s
+/// twin.
 #[repr(C)]
 struct Carry {
     active: bool,
@@ -564,6 +605,12 @@ unsafe fn drain_slot_activate(s: &mut ModuleState, sys: &SyscallTable) {
         let idx = s.active_slots as usize;
         if idx == 0 || idx >= K_MAX {
             s.slot_activations_refused = s.slot_activations_refused.wrapping_add(1);
+            continue;
+        }
+        if !types::layout_names_partition(s.root_path, partition_id) {
+            s.slot_activations_refused = s.slot_activations_refused.wrapping_add(1);
+            let m = b"[dur] slot refused: root_path=1 names partitions 0..15 only";
+            dev_log(sys, 1, m.as_ptr(), m.len());
             continue;
         }
         clone_slot_from_zero(s, idx, partition_id, self_id, voter_count);
@@ -755,12 +802,29 @@ fn clone_slot_from_zero(
     dst.wal.fixed_segment = src.wal.fixed_segment;
     dst.wal.preallocate_settle_ms = src.wal.preallocate_settle_ms;
     dst.wal.fence_depth = src.wal.fence_depth;
+    dst.wal.reserve.bytes = src.wal.reserve.bytes;
+    dst.wal.floor_slots = src.wal.floor_slots;
+    dst.wal.floor_republish_ms = src.wal.floor_republish_ms;
     dst.wal.seal.suite = src.wal.seal.suite;
     dst.wal.seal.cluster = src.wal.seal.cluster;
 
     dst.self_id = self_id;
     dst.voter_count = voter_count;
     dst.partition_id = partition_id;
+}
+
+/// One step of disk-full recovery for a slot: the WAL's reserve state
+/// machine (`wal_reserve::space_step`), plus the snapshot re-trigger it
+/// asks for.
+///
+/// # Safety
+/// `sys` must reach live kernel routines per the module ABI.
+unsafe fn space_step(slot: &mut DurSlot, sys: &SyscallTable, now: u64) {
+    let (snap_index, snap_bytes) = snapshot::last_local(&slot.snapshot);
+    if wal::wal_reserve::space_step(&mut slot.wal, sys, now, snap_index, snap_bytes) {
+        let (hw_term, hw_index) = wal::high_water(&slot.wal);
+        snapshot::on_trigger(&mut slot.snapshot, sys, hw_term, hw_index);
+    }
 }
 
 /// Fan a slot's identity and shared params into its components.
@@ -952,6 +1016,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 s.slots[i].snapshot.wal_fast_forward_dirty = false;
                 let (ff_term, ff_index, ff_membership) = s.slots[i].snapshot.wal_fast_forward;
                 wal::on_snapshot_installed(&mut s.slots[i].wal, ff_term, ff_index, ff_membership);
+            }
+            // 4d. Disk-full recovery: reserve, release, snapshot, compact,
+            //     re-reserve, resume.
+            if !wal::VOLATILE {
+                space_step(&mut s.slots[i], sys, now);
             }
             s.comp_step[3].record(dev_micros(sys).wrapping_sub(t0));
 

@@ -206,14 +206,15 @@ diagnostic listener (see [../guides/net_http.md](../guides/net_http.md)):
 | Route | Behaviour |
 |---|---|
 | `GET /readyz` | One-byte body (0 or 1); status 200 when ready, 503 otherwise. Answered from a cached byte. |
-| `GET /why` | Two-byte body: format version (1) followed by `timing_pause_reason` (`wire::TIMING_PAUSE_*`), stating why deterministic time production is paused on this node, 0 when producing. |
+| `GET /why` | Three-byte body (`wire::WHY_LEN`): format version (`wire::WHY_VERSION` = 2); `timing_pause_reason` (`wire::TIMING_PAUSE_*`), why deterministic time production is paused on this node, 0 when producing; `raft_hold_reason` (`wire::RAFT_HOLD_*`, the highest any raft instance reports in its `RAFT_HOLD_REASON` gauge), why raft holds the node not ready, 0 when it does not. `RAFT_HOLD_META` (1) means raft refused to boot on its metadata ([concepts.md](concepts.md)); `RAFT_HOLD_REPAIRING` (2) means recovery lost entries this node may have acknowledged and it is waiting for the leader to repair it ([lifecycle.md](lifecycle.md)). |
 | `GET /metrics` | The cached binary export described above. |
 | `POST /propose` | Synchronous write bridge; the response is deferred until apply acknowledges the assigned WAL index. |
-| `POST /admin/<op>` | Staged through rbac to the admin component; 202 on delivery. Recognised ops (`modules/common/http_admin.rs`): `freeze`, `thaw`, `transfer-leader`, `durability-mode`, `snapshot`. |
+| `POST /admin/<op>` | Staged through rbac to the admin component and answered with the op's outcome (200 / 409 / 421 / 501 / 503, 504 past 5 s; 202 where `admin_applied` is not wired; see [errors.md](errors.md#http-status-behaviour)). Recognised ops (`modules/common/http_admin.rs`): `freeze`, `thaw`, `transfer-leader`, `durability-mode`, `snapshot`. |
 
 Readiness is computed by the telemetry component from readiness
 sub-signals in the metric table: raft must report `RAFT_READY = 1`
-(boot replay complete, metadata loaded, consensus established) and
+(boot replay complete, metadata loaded, not repairing, consensus
+established) and
 every apply instance present must report `APPLY_CAUGHT_UP = 1`. A
 minimum boot delay stops the node flipping ready before its first
 full scrape, and a staleness watchdog drops `/readyz` back to 503 if

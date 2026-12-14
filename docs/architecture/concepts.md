@@ -214,7 +214,7 @@ format id rejects the record; a future field claims them behind a new
 `format` id rather than by reinterpreting a zero. A persist writes the
 inactive slot,
 fsyncs, re-reads and validates it, and only then adopts the new
-generation; boot takes the highest generation that validates. Separate
+generation. Separate
 files, not separate offsets in one file: two records sharing a 512-byte
 read-modify-write sector are one failure unit, not redundancy.
 
@@ -225,11 +225,34 @@ volatile tip and can name a newer term than anything on disk — a record
 pairing the two would over-state how up to date the recovered log is,
 and that claim decides elections.
 
-A store holding the flat record — a single unchecksummed 28-byte
-record written in place — still boots: it is read once, when neither
-slot validates, and yields term and vote rather than nothing. Its
-index and term describe different entries, so both are carried
-forward unchecked and the WAL replay high-water supersedes them.
+Boot classifies each slot from its bytes, checking magic, then CRC,
+then format id and pad:
+
+| Slot | Meaning |
+|---|---|
+| `Absent` | `FS_OPEN` answered NOT_FOUND |
+| `Valid` | magic, CRC, format id and pad all check out |
+| `Unknown` | magic and CRC check out, but the format id is not this build's or the pad is not zero: an intact record another build wrote |
+| `Damaged` | present but short, the wrong magic, or a failing CRC |
+
+and decides on the pair. Any `Unknown` refuses the boot: a downgraded
+build must not reinterpret a newer store. Otherwise the highest `Valid`
+generation is adopted. Two `Damaged` slots refuse too, because one slot
+is written at a time, so both bad is media damage, not a crash. One
+`Damaged` beside one `Absent` is a torn first write, which no vote ever
+depended on, so it boots fresh, as two `Absent` slots do. A store that
+holds only the legacy flat record (`RAFT<pppp>.MET` /
+`<meta_dir>/meta`) and no slot is refused: there is no decode path for
+it. Any other open or read failure is inconclusive and holds the load.
+
+A refused node is `meta_refused`. It grants no vote, starts no election,
+adopts no term and writes nothing. `/readyz` reports not ready and
+`/why` reports `RAFT_HOLD_META`. It logs `[raft] meta refused p=…
+reason=…` once (1/2 = slot 0/1 holds another build's record, 3 = both
+slots damaged, 4 = a flat record only). It keeps draining its inputs:
+tagged writes are refused `NOT_LEADER`, admin ops `ADMIN_STATUS_NOT_LEADER`.
+There is no reset knob. No local action can recover the term the node
+voted in, so the recovery is to replace the node.
 
 Persistence on the durable-ack path is rate-limited; a crash loses at
 most the configured advance window of durable-index bookkeeping, never
@@ -290,10 +313,15 @@ separate files (`<p>SNAPPT<slot>.SNP` on FAT32,
 [index:u64][reserved:u32][crc32c:u32]
 ```
 
-The CRC covers bytes 0..28. Publication follows the same discipline as
-the metadata slots: write the inactive slot, fsync, re-read, validate,
-then adopt. Boot tries the slots highest-generation first and believes
-a pointer only once the snapshot it names opens and validates.
+The CRC covers bytes 0..28; `pad` and `reserved` are written zero.
+Publication follows the same discipline as the metadata slots: write the
+inactive slot, fsync, re-read, validate, then adopt. Boot classifies the
+slots the same four ways. A slot another build wrote, two damaged slots,
+or a legacy flat pointer with no slot refuses snapshot-based boot
+(`SNAP_PTR_REFUSED`, `[snap] boot ptr refused reason=…`), and boot holds
+rather than replay the WAL without the snapshot's prefix. Otherwise boot
+tries the valid slots highest-generation first and believes a pointer
+only once the snapshot it names opens and validates.
 
 ### 7) Timing entries
 

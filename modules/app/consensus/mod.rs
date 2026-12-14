@@ -206,8 +206,9 @@ fluxor_rt::define_params! {
     // 0 = no metadata persistence: the declared volatile posture. No
     // load or saves; instead a boot vote hold-off (one election
     // timeout) plus a heard-term floor mitigate the restarted-node
-    // double-vote hazard. Pair with the durability module's `volatile`
-    // variant and `durability_mode: relaxed`. Default 1 persists via
+    // double-vote hazard. Requires `durability_mode: relaxed` (any
+    // other mode refuses the module) and pairs with the durability
+    // module's `volatile` variant. Default 1 persists via
     // the FS contract (`root_path` selects the layout, `meta_dir` the
     // directory).
     12, persist_meta, u8, 1, enum { none=0, fs=1 }
@@ -569,6 +570,14 @@ pub unsafe extern "C" fn module_new(
                 return -22;
             }
         }
+        if !types::meta_posture_ok(
+            s.slots[0].raft.persist_meta,
+            s.slots[0].commit.durability_mode,
+        ) {
+            let m = b"[raft] persist_meta=0 refused: requires durability_mode=relaxed";
+            dev_log(sys, 1, m.as_ptr(), m.len());
+            return -22;
+        }
         // A declared multi-site group: refused if no quorum can ever form
         // across its voters' sites, reported if one site's loss stops it.
         let sites = types::SiteMap::new(s.site_map, s.min_sites);
@@ -615,6 +624,7 @@ pub unsafe extern "C" fn module_new(
         // Post-param boot logic (each component emits its own init log).
         for i in 0..s.active_slots as usize {
             raft::arm(&mut s.slots[i].raft, sys);
+            s.slots[i].raft.snapshot_port_wired = s.slots[i].repl.out_snapshot_request >= 0;
             replicator::arm(&mut s.slots[i].repl, sys);
             commit::arm(&mut s.slots[i].commit, sys);
             apply::arm(&mut s.slots[i].apply, sys);
@@ -646,12 +656,9 @@ const CARRY_MAX: usize = wal_frame::MAX_ENTRY_BODY + 64;
 /// One frame consumed from a shared channel but not yet placed, because
 /// its owning slot's inbox was full.
 ///
-/// A shared FIFO cannot deliver a later frame without consuming the
-/// earlier one, and `channel_peek` cannot help: the kernel restricts it
-/// to PIPE channels and returns `INVALID` on ordinary FIFOs
-/// (`fluxor/src/kernel/ipc/channel.rs`). So the demux reads first and
-/// HOLDS the frame when its owner has no room, rather than dropping it.
-/// The channel stops being read until the carry places, which
+/// The demux reads a frame and HOLDS it when its owner has no room,
+/// rather than dropping it. The channel stops being read until the
+/// carry places, which
 /// backpressures the producer, while every other slot keeps draining
 /// what is already in its inbox.
 #[repr(C)]
@@ -864,6 +871,7 @@ unsafe fn activate_slot(
     fan_slot_identity(s, idx);
     let sl = &mut s.slots[idx];
     raft::arm(&mut sl.raft, sys);
+    sl.raft.snapshot_port_wired = sl.repl.out_snapshot_request >= 0;
     replicator::arm(&mut sl.repl, sys);
     commit::arm(&mut sl.commit, sys);
     apply::arm(&mut sl.apply, sys);
@@ -1312,6 +1320,27 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             );
             if timed {
                 s.comp_step[0].record(dev_micros(sys).wrapping_sub(t0));
+            }
+
+            // 1a. An applied ADMIN_OP_SNAPSHOT → durability, on the
+            //     replicator's `snapshot_request` port, multiplexed by
+            //     message type beside its install requests.
+            if let Some((term, commit)) = raft::take_snapshot_owed(&mut s.slots[i].raft) {
+                let port = s.slots[i].repl.out_snapshot_request;
+                let mut trig = [0u8; 16];
+                wire::encode_term_index(&mut trig, term, commit);
+                let sent = port >= 0
+                    && wire_channels::writable(sys, port)
+                    && wire_channels::channel_write_partitioned(
+                        sys,
+                        port,
+                        s.slots[i].raft.partition_id,
+                        wire::MSG_SNAPSHOT_TRIGGER,
+                        &trig,
+                    ) > 0;
+                if !sent {
+                    raft::restore_snapshot_owed(&mut s.slots[i].raft);
+                }
             }
 
             // 1b. E11 leader-state hint → replicator. AppendEntries is a

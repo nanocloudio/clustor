@@ -227,8 +227,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         #[cfg(feature = "http")]
         if telemetry::emitted(&s.telemetry) {
             let (ready, export) = telemetry::snapshot(&s.telemetry);
-            let timing_pause = telemetry::timing_pause_reason(&s.telemetry);
-            http::cache_export(&mut s.http, ready, timing_pause, export);
+            let why = telemetry::why_body(&s.telemetry);
+            http::cache_export(&mut s.http, ready, &why, export);
         }
 
         let t1 = dev_micros(sys);
@@ -279,6 +279,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     http::Feedback::Empty => break,
                     http::Feedback::Handled => {}
                 }
+            }
+            while http::ready_to_answer(&mut s.http, sys) {
+                let Some((seq, status)) = admin::take_http_answer(&mut s.admin) else {
+                    break;
+                };
+                http::on_admin_answer(&mut s.http, sys, seq, status);
             }
             if http::ready_to_answer(&mut s.http, sys) {
                 http::expire_step(&mut s.http, sys, now);
@@ -368,6 +374,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
 }
 
+/// Where the admin component answers a command from `origin`.
+fn admin_origin(origin: rbac::Origin) -> u8 {
+    match origin {
+        rbac::Origin::Wire => admin::ORIGIN_CLIENT,
+        #[cfg(feature = "http")]
+        rbac::Origin::Http => admin::ORIGIN_HTTP,
+    }
+}
+
 /// Route one admin envelope through the single admission point:
 /// rbac judges, authorized envelopes deliver to `admin`, and the
 /// telemetry envelope counter ticks — cross-component order owned
@@ -387,7 +402,7 @@ unsafe fn route_admin(
 ) -> bool {
     let authorized = rbac::evaluate(&mut s.rbac, sys, origin, &env[..len]);
     if authorized {
-        admin::on_command(&mut s.admin, sys, now, &env[..len], false);
+        admin::on_command(&mut s.admin, sys, now, &env[..len], admin_origin(origin));
     }
     telemetry::on_legacy_envelope(&mut s.telemetry);
     authorized
@@ -432,7 +447,12 @@ unsafe fn route_http_request(
             let src = http::admin_env(&s.http, len);
             env[..src.len()].copy_from_slice(src);
             let authorized = route_admin(s, sys, now, rbac::Origin::Http, len as usize, &env);
-            http::finish_admin(&mut s.http, sys, id, op_code, authorized);
+            let admission = http::AdminAdmission {
+                op_code,
+                authorized,
+                observable: admin::outcomes_observable(&s.admin),
+            };
+            http::finish_admin(&mut s.http, sys, id, admission, now);
         }
     }
 }

@@ -150,7 +150,10 @@ grants and election starts until the store recovers. Setting
 the agreement-only posture described in
 [replication.md](replication.md#agreement-without-durability),
 paired with the durability module's `volatile` variant and
-`durability_mode = relaxed`.
+`durability_mode = relaxed`. Consensus refuses `persist_meta = none`
+beside any other durability mode (`[raft] persist_meta=0 refused`): a
+replica that forgets its vote but keeps a durable log could vote twice
+over entries a client was told were durable.
 
 ### `durability`
 
@@ -174,7 +177,7 @@ themselves rather than behind channel capacity.
 |---|---|
 | Inputs | `entries`, `entry_request`, `compact_before`, `ack`, `import_chunks`, `trigger`, `install_request`, `retention_floor`, `app_snapshot_body` |
 | Outputs | `flushed`, `replay_complete`, `entry_reply`, `compaction_signal`, `metrics`, `quorum_durable`, `export_chunks`, `manifest_auth`, `installed_local`, `app_snapshot_ctl`, `cert_refresh` |
-| Params | `encoding`, `segment_bytes`, `aead`, `cluster`, `partition_id`, `self_id`, `fsync_mode`, `group_window_ms`, `group_max_pending`, `root_path`, `wal_dir`, `skip_replay`, `fixed_segment`, `preallocate_settle_ms`, `fence_depth`, `voter_count`, `name_fence` |
+| Params | `encoding`, `segment_bytes`, `aead`, `cluster`, `partition_id`, `self_id`, `fsync_mode`, `group_window_ms`, `group_max_pending`, `root_path`, `wal_dir`, `skip_replay`, `bench_only`, `fixed_segment`, `preallocate_settle_ms`, `fence_depth`, `voter_count`, `name_fence`, `disk_reserve_bytes`, `floor_slots`, `floor_republish_ms` |
 | Variants | `disk` (default), `volatile` |
 
 `disk` is the durable composition: FS-backed segments and
@@ -211,6 +214,33 @@ its last component is created at first open and its name fenced, its
 parents must exist. A value it refuses (too long, a `..`, a NUL, `/`
 alone, or any value beside `root_path = 1`) fails construction
 (`[wal] wal_dir refused`) rather than writing elsewhere.
+
+`root_path = 1` names files by one hex digit of partition id, so it
+hosts partition ids 0..15 only (`ROOT_LAYOUT_PARTITIONS`,
+`modules/common/types.rs`). A hosted range reaching past 15 fails
+construction, and a runtime `MSG_SLOT_ACTIVATE` past it is refused,
+logged and counted in `slot_activations_refused`; two partitions never
+share a file name.
+
+`skip_replay = 1` starts the log fresh, discarding what is on disk. A
+`disk` build refuses it unless the graph also sets `bench_only = 1`,
+which marks the graph as a benchmark (`[wal] skip_replay refused`).
+The `volatile` variant has nothing to replay and always skips.
+
+`disk_reserve_bytes` is the minimum size of the disk reserve the WAL
+releases when the disk fills ([lifecycle.md](lifecycle.md#disk-full));
+0 (the default) means the 1 MiB floor, and the size made is never less
+than twice the last snapshot body.
+
+Application retention floors (`MSG_COMPACTION_FLOOR`, one per kpg)
+bound segment retirement. The table holds `floor_slots` of them
+(default 32, at most 64). A publisher re-sends each floor at least every
+`floor_republish_ms` (default 5000) and releases it with `u64::MAX` when
+the kpg goes away. A floor that finds the table full fails compaction
+closed (`[wal] floor full`, gauge `WAL_FLOOR_OVERFLOW`); the latch clears
+itself once a whole republish period passes with no floor going
+unrecorded, because by then every live floor has been re-sent into the
+table (`[wal] floor overflow cleared`). Floors never expire.
 
 ### `gateway`
 

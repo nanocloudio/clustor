@@ -87,12 +87,17 @@ Wave derives `Content-Length` from the record.
 every other admin command. HTTP carries no peer identity, so it
 evaluates as `default_role` and is denied with 403 when that role is
 insufficient — a property of the module's dispatch table, not of the
-graph wiring. An authorised command answers 202 immediately: 202
-means the envelope reached the admin component, and the command's
-real outcome still answers on the module's `responses` port rather
-than over HTTP. An unknown op name answers 400; a body exceeding the
-1 KiB admin envelope answers 503 (or 413 past the request body bound
-below).
+graph wiring. An authorised command waits for its outcome, which the
+admin component routes back to the exchange: 200 when it applied, 409,
+421, 501 or 503 when it was refused, and 504 when no outcome arrived
+within 5 s (the op may still apply). A graph that does not wire
+consensus' `admin_applied` to operations has no outcome to wait for, and
+answers 202 at admission. Eight admin exchanges wait at once; a ninth
+is answered 503 `admin busy` before its command runs. An unknown op
+name answers 400; a body exceeding the 1 KiB admin envelope answers 503
+(or 413 past the request body bound below). See
+[errors.md](../architecture/errors.md#http-status-behaviour) for the
+full table.
 
 ## POST /propose — the write bridge
 

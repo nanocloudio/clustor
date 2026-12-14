@@ -18,8 +18,8 @@
 //! for gap refetch and acknowledged immediately — the ack IS the
 //! durability point, and the composite structurally cannot emit a
 //! quorum durability proof (the ledger component is compiled out).
-//! In the `disk` variant the same in-memory path remains the
-//! fallback for graphs with no FS provider.
+//! The `disk` variant never falls back to memory: with no FS provider
+//! it holds entry intake until a segment opens.
 
 use super::abi::SyscallTable;
 use super::collections::Crc32c;
@@ -28,6 +28,8 @@ use super::wal_frame;
 use fluxor_rt::StepReturn;
 
 use super::{fs_step, sealed};
+#[path = "wal_reserve.rs"]
+pub mod wal_reserve;
 #[path = "wal_seal.rs"]
 pub mod wal_seal;
 use super::store_dir::{StoreDir, STORE_DIR_MAX};
@@ -412,6 +414,9 @@ const SV_REPLY: u8 = 3;
 /// Derived from `STORE_DIR_MAX`, so a builder never truncates a name.
 const WAL_PATH_MAX: usize = STORE_DIR_MAX + 32;
 
+/// Re-send cadence of `MSG_WAL_NO_SPACE` while the WAL is out of space.
+const NO_SPACE_RESEND_MS: u64 = 1000;
+
 // Module phases
 const PHASE_REPLAY: u8 = 0;
 const PHASE_NORMAL: u8 = 1;
@@ -438,14 +443,24 @@ const REPLAY_FRAMES_PER_STEP: usize = 4;
 /// the whole droppable range inside one step.
 const COMPACT_UNLINKS_PER_STEP: usize = 4;
 
-/// Per-kpg retention-floor table capacity. A downstream consumer emits
-/// one `MSG_COMPACTION_FLOOR` per active kpg it cares about, however it
-/// arrives at that floor. 32 slots covers any realistic per-partition
-/// kpg count; on overflow the engine fails closed (see
-/// `retention_floor_overflow`) — evicting a slot would silently widen
-/// the compaction window past a live floor, and fail-open would do the
-/// same for the unrecorded one.
-const RETENTION_FLOOR_SLOTS: usize = 32;
+/// Compile-time ceiling of the per-kpg retention-floor table; the
+/// `floor_slots` param (default `FLOOR_SLOTS_DEFAULT`) picks how many are
+/// used. A downstream consumer emits one `MSG_COMPACTION_FLOOR` per
+/// active kpg it cares about, however it arrives at that floor. On
+/// overflow the engine fails closed (see `retention_floor_overflow`) —
+/// evicting a slot would silently widen the compaction window past a
+/// live floor, and fail-open would do the same for the unrecorded one.
+const RETENTION_FLOOR_SLOTS: usize = 64;
+
+/// Default of the `floor_slots` param.
+pub const FLOOR_SLOTS_DEFAULT: u16 = 32;
+
+/// Default of the `floor_republish_ms` param: the period within which
+/// every floor publisher re-sends its current floor.
+pub const FLOOR_REPUBLISH_MS_DEFAULT: u16 = 5_000;
+
+/// `MSG_COMPACTION_FLOOR` value that releases a kpg's floor.
+pub const FLOOR_RELEASE: u64 = u64::MAX;
 
 /// Empty-slot sentinel for the retention-floor table. `0xFFFF` is
 /// wire-reserved as "never a real kpg id" so this value can mark vacant
@@ -496,11 +511,19 @@ pub struct Wal {
     /// may still read from disk. Linear scans — small enough that the
     /// scan fits in one tick.
     retention_floors: [RetentionFloorSlot; RETENTION_FLOOR_SLOTS],
-    /// Sticky bit set when a floor arrived for a kpg the table could not
-    /// hold. Compaction fails closed (retires nothing) while set: the
-    /// picture of what is still needed is incomplete. Recovery is an
-    /// operator restart with a larger `RETENTION_FLOOR_SLOTS`.
+    /// Set when a floor arrived for a kpg the table could not hold.
+    /// Compaction fails closed (retires nothing) while set: the picture
+    /// of what is still needed is incomplete. It clears itself once a
+    /// whole `floor_republish_ms` passes with no floor going unrecorded:
+    /// every publisher re-sends within that period, so every live floor
+    /// is then in the table (`settle_floor_overflow`).
     retention_floor_overflow: bool,
+    /// When a floor last went unrecorded (overflow), dev_millis.
+    floor_unrecorded_ms: u64,
+    /// `floor_slots` param: table slots in use, `1..=RETENTION_FLOOR_SLOTS`.
+    pub floor_slots: u16,
+    /// `floor_republish_ms` param.
+    pub floor_republish_ms: u16,
     /// Consensus's own floor: the slowest voter's match index, carried
     /// as `MSG_COMPACTION_FLOOR` on `compact_before`. Retiring below it
     /// would strand a follower that still needs those entries. Latest
@@ -743,6 +766,11 @@ pub struct Wal {
     /// entry is acked or recorded — so a durable high-water can never
     /// be asserted across a hole (the pre-fault prefix is the log).
     replay_tainted: bool,
+    /// Non-empty segments walked past after the taint latched. Nonzero
+    /// means entries this replica once held (and may have acked) sit
+    /// beyond the hole: raft must treat its log as lost, not merely
+    /// torn at the tail (`wire::REPLAY_FLAG_SKIPPED`).
+    replay_skipped: u16,
 
     // Group-fsync batching (active iff fsync_mode == 1).
     pub fsync_mode: u8,
@@ -980,6 +1008,28 @@ pub struct Wal {
     /// Sealed frames, the nonce-domain allocator and key
     /// epochs. Inert when the `aead` parameter is 0.
     pub seal: wal_seal::WalSeal,
+
+    // ── Disk-full recovery (`wal_reserve`) ──────────────────────────
+    /// A segment preallocation or a batch write answered `NO_SPACE`.
+    /// Cleared when a write lands, or a fixed segment is admitted.
+    pub no_space: bool,
+    /// Held by the durability composite: no segment is opened and no
+    /// batch written until the reserve is back. Set when it releases the
+    /// reserve, so the space freed goes to the snapshot, not the log.
+    pub space_hold: bool,
+    /// The disk reserve.
+    pub reserve: wal_reserve::Reserve,
+    /// Last `MSG_WAL_NO_SPACE` value consensus took (0xFF = none yet),
+    /// and when it was sent (re-sent each second while full).
+    no_space_sent: u8,
+    no_space_sent_ms: u64,
+    /// A truncation that arrived while the WAL was out of space. Space
+    /// failures leave the pipeline unquiesced or the segment closed, and
+    /// a truncation needs both; it waits here, and the control channel
+    /// behind it waits too, until space is back. Compaction requests
+    /// ahead of it are not held: they are what frees the space.
+    parked_trunc: [u8; wire::WAL_TRUNCATE_AFTER_LEN],
+    parked_trunc_type: u8,
     /// The group's configuration, followed from the config entries this
     /// log takes, and whether it moved since the dispatch table last
     /// handed it to the snapshot component.
@@ -1121,6 +1171,9 @@ pub unsafe fn init(s: &mut Wal) {
     s.in_retention_floor = -1;
     s.retention_floors = [RetentionFloorSlot::empty(); RETENTION_FLOOR_SLOTS];
     s.retention_floor_overflow = false;
+    s.floor_unrecorded_ms = 0;
+    s.floor_slots = FLOOR_SLOTS_DEFAULT;
+    s.floor_republish_ms = FLOOR_REPUBLISH_MS_DEFAULT;
     s.match_floor = None;
     s.xfer_floor = None;
     s.compact_floored = 0;
@@ -1276,6 +1329,7 @@ pub unsafe fn init(s: &mut Wal) {
     s.replay_last_found = 0;
     s.replay_floor_checked = false;
     s.replay_tainted = false;
+    s.replay_skipped = 0;
     s.compact_pending_to = 0;
     s.floor_persisted = 0;
     s.replay_start_persisted = 0;
@@ -1291,6 +1345,13 @@ pub unsafe fn init(s: &mut Wal) {
     s.snap_trigger = (0, 0);
     s.snap_trigger_dirty = false;
     wal_seal::init(&mut s.seal);
+    s.no_space = false;
+    s.space_hold = false;
+    wal_reserve::init(&mut s.reserve);
+    s.no_space_sent = 0xFF;
+    s.no_space_sent_ms = 0;
+    s.parked_trunc = [0; wire::WAL_TRUNCATE_AFTER_LEN];
+    s.parked_trunc_type = 0;
     s.cfg = wire::NO_CFG_TRACK;
     s.cfg_dirty = false;
     s.seal_frame = [0; SEALED_FRAME_MAX];
@@ -1438,6 +1499,12 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
     if s.file < 0 && !s.no_fs {
         ensure_segment_open(s, sys);
         if s.file < 0 && !s.no_fs {
+            // Out of space with no segment open: compaction is what frees
+            // the disk, so it keeps running (`drain_compact_before`).
+            if s.no_space || s.space_hold {
+                drain_compact_before(s, sys);
+                emit_no_space(s, sys);
+            }
             emit_metrics(s, sys);
             return StepReturn::Continue;
         }
@@ -1463,6 +1530,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
     // replay, only after the write side is ready. Until this lands a
     // recovering/fresh fixed graph holds proposal intake.
     maybe_emit_replay_complete(s, sys);
+    emit_no_space(s, sys);
 
     // Time-based group flush: a quiescent writer drains its tail
     // batch within group_window_ms even when no new entries arrive.
@@ -1607,8 +1675,11 @@ unsafe fn maybe_emit_replay_complete(s: &mut Wal, sys: &SyscallTable) {
     if !wire_channels::writable(sys, s.out_replay_complete) {
         return;
     }
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; wire::REPLAY_COMPLETE_LEN];
     wire::encode_term_index(&mut buf, s.current_term, s.current_index);
+    if s.replay_skipped > 0 {
+        buf[16] |= wire::REPLAY_FLAG_SKIPPED;
+    }
     let w = write_part(
         s,
         sys,
@@ -3503,7 +3574,8 @@ unsafe fn drain_compact_before(s: &mut Wal, sys: &SyscallTable) -> bool {
     // Control work rewinds or retires segments, so it waits for the live
     // segment to be admitted: an admission still in flight holds its own
     // descriptor that a truncation could not see.
-    if s.file < 0 && !s.no_fs {
+    let space_short = s.no_space || s.space_hold;
+    if s.file < 0 && !s.no_fs && !space_short {
         return continue_compaction(s, sys);
     }
     // A truncation parked on the segment walk owns the control channel:
@@ -3533,7 +3605,16 @@ unsafe fn drain_compact_before(s: &mut Wal, sys: &SyscallTable) -> bool {
     // async write/fence is still in flight: a fence completing after a
     // truncation would ack the discarded suffix, and the in-flight write
     // races the rewound region. Wait until the pipeline is empty.
-    if wire_channels::readable(sys, s.in_compact_before) && (!quiescent(s) || s.rotating) {
+    // Out of space the pipeline cannot quiesce (its write is what fails)
+    // and the segment may be closed: compaction requests are taken
+    // anyway, and a truncation is parked below until space is back.
+    if space_short {
+        if s.parked_trunc_type != 0 {
+            return retired;
+        }
+    } else if (wire_channels::readable(sys, s.in_compact_before) || s.parked_trunc_type != 0)
+        && (!quiescent(s) || s.rotating)
+    {
         flush_batch(s, sys);
         if !quiescent(s) || s.rotating {
             return retired;
@@ -3541,13 +3622,31 @@ unsafe fn drain_compact_before(s: &mut Wal, sys: &SyscallTable) -> bool {
     }
 
     for _ in 0..4 {
-        let Some((msg_type, plen)) =
+        // A truncation parked while space was short goes first, in the
+        // order it arrived (nothing behind it was drained).
+        let pulled = if s.parked_trunc_type != 0 {
+            let n = wire::WAL_TRUNCATE_AFTER_LEN;
+            s.msg_buf[..n].copy_from_slice(&s.parked_trunc);
+            let mt = s.parked_trunc_type;
+            s.parked_trunc_type = 0;
+            Some((mt, n as u16))
+        } else {
             wire_channels::next_msg(sys, s.in_compact_before, &mut s.msg_buf)
-        else {
+        };
+        let Some((msg_type, plen)) = pulled else {
             break;
         };
         if (plen as usize) < 8 {
             continue;
+        }
+        if msg_type == wire::MSG_WAL_TRUNCATE_AFTER
+            && space_short
+            && plen as usize == wire::WAL_TRUNCATE_AFTER_LEN
+        {
+            let n = wire::WAL_TRUNCATE_AFTER_LEN;
+            s.parked_trunc.copy_from_slice(&s.msg_buf[..n]);
+            s.parked_trunc_type = msg_type;
+            break;
         }
         let index = u64::from_le_bytes([
             s.msg_buf[0],
@@ -4828,8 +4927,67 @@ pub unsafe fn drain_retention_floors(s: &mut Wal, sys: &SyscallTable) {
             s.msg_buf[8],
             s.msg_buf[9],
         ]);
-        upsert_retention_floor(s, sys, kpg_id, floor_revision);
+        if floor_revision == FLOOR_RELEASE {
+            release_retention_floor(s, sys, kpg_id);
+        } else {
+            upsert_retention_floor(s, sys, kpg_id, floor_revision);
+        }
     }
+    settle_floor_overflow(s, sys);
+}
+
+/// The table slots in use (`floor_slots`).
+fn floor_table(s: &mut Wal) -> &mut [RetentionFloorSlot] {
+    let n = (s.floor_slots as usize).clamp(1, RETENTION_FLOOR_SLOTS);
+    &mut s.retention_floors[..n]
+}
+
+/// Free `kpg_id`'s slot: its publisher tore the kpg down.
+///
+/// # Safety
+/// Caller must supply a valid `&SyscallTable` per the module ABI.
+unsafe fn release_retention_floor(s: &mut Wal, sys: &SyscallTable, kpg_id: u16) {
+    for slot in floor_table(s) {
+        if slot.kpg_id == kpg_id {
+            *slot = RetentionFloorSlot::empty();
+            let mut line = [0u8; 48];
+            let pos = emit_field(
+                line.as_mut_ptr(),
+                0,
+                b"[wal] floor released kpg=",
+                u32::from(kpg_id),
+            );
+            dev_log(sys, 3, line.as_ptr(), pos);
+            return;
+        }
+    }
+}
+
+/// Clear the overflow latch once a whole republish period has passed
+/// with no floor going unrecorded: every publisher re-sends its floor
+/// within the period, so every live floor is in the table again. No
+/// floor ever expires, so this never widens compaction past a live one.
+///
+/// # Safety
+/// Caller must supply a valid `&SyscallTable` per the module ABI.
+unsafe fn settle_floor_overflow(s: &mut Wal, sys: &SyscallTable) {
+    if !s.retention_floor_overflow {
+        return;
+    }
+    let now = dev_millis(sys);
+    if now.wrapping_sub(s.floor_unrecorded_ms) >= u64::from(s.floor_republish_ms) {
+        s.retention_floor_overflow = false;
+        dev_log(sys, 2, b"[wal] floor overflow cleared".as_ptr(), 28);
+    }
+}
+
+/// Table slots holding a floor.
+fn floor_slots_used(s: &Wal) -> usize {
+    let n = (s.floor_slots as usize).clamp(1, RETENTION_FLOOR_SLOTS);
+    s.retention_floors[..n]
+        .iter()
+        .filter(|slot| slot.kpg_id != FLOOR_SLOT_EMPTY)
+        .count()
 }
 
 /// Insert or update the floor for `kpg_id`. Table full → latch the
@@ -4845,13 +5003,14 @@ unsafe fn upsert_retention_floor(
     kpg_id: u16,
     floor_revision: u64,
 ) {
-    for slot in &mut s.retention_floors {
+    let partition_id = s.partition_id;
+    for slot in floor_table(s).iter_mut() {
         if slot.kpg_id == kpg_id {
             slot.floor_revision = floor_revision;
             return;
         }
     }
-    for slot in &mut s.retention_floors {
+    for slot in floor_table(s).iter_mut() {
         if slot.kpg_id == FLOOR_SLOT_EMPTY {
             slot.kpg_id = kpg_id;
             slot.floor_revision = floor_revision;
@@ -4865,7 +5024,7 @@ unsafe fn upsert_retention_floor(
                 line.as_mut_ptr(),
                 0,
                 b"[wal] floor p=",
-                u32::from(s.partition_id),
+                u32::from(partition_id),
             );
             pos += emit_field(line.as_mut_ptr(), pos, b" kpg=", u32::from(kpg_id));
             pos += emit_field(
@@ -4878,15 +5037,18 @@ unsafe fn upsert_retention_floor(
             return;
         }
     }
+    if !s.retention_floor_overflow {
+        dev_log(sys, 1, b"[wal] floor full".as_ptr(), 16);
+    }
     s.retention_floor_overflow = true;
-    dev_log(sys, 3, b"[wal] floor full".as_ptr(), 16);
+    s.floor_unrecorded_ms = dev_millis(sys);
 }
 
 /// The lowest index any floor still wants kept, or `None` when no
 /// floor has been declared (nothing bounds compaction but the
 /// snapshot). An overflowed table answers 0: nothing may be retired
 /// when the set of floors is known to be incomplete.
-fn retention_floor_index(s: &Wal) -> Option<u64> {
+pub fn retention_floor_index(s: &Wal) -> Option<u64> {
     if s.retention_floor_overflow {
         return Some(0);
     }
@@ -4894,7 +5056,8 @@ fn retention_floor_index(s: &Wal) -> Option<u64> {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    for slot in &s.retention_floors {
+    let n = (s.floor_slots as usize).clamp(1, RETENTION_FLOOR_SLOTS);
+    for slot in &s.retention_floors[..n] {
         if slot.kpg_id == FLOOR_SLOT_EMPTY {
             continue;
         }
@@ -5294,6 +5457,7 @@ unsafe fn step_replay(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
             // `segment_seq` lands past every existing file (fresh appends
             // must never land in a stale segment) — their entries are
             // never read, acked, or recorded.
+            s.replay_skipped = s.replay_skipped.saturating_add(1);
             close_replay_file(s, sys);
             s.replay_seg = s.replay_seg.saturating_add(1);
             return StepReturn::Burst;
@@ -6720,6 +6884,53 @@ unsafe fn flush_batch(s: &mut Wal, sys: &SyscallTable) {
     s.batch_start_ms = 0;
 }
 
+/// The disk answered `NO_SPACE`. Logged and counted on the transition
+/// only: the failing write or open is retried every step.
+///
+/// # Safety
+/// `sys` must reach live kernel routines per the module ABI.
+unsafe fn note_no_space(s: &mut Wal, sys: &SyscallTable) {
+    if !s.no_space {
+        s.no_space = true;
+        s.write_errors = s.write_errors.saturating_add(1);
+        dev_log(sys, 1, b"[wal] disk full".as_ptr(), 15);
+    }
+}
+
+/// A write landed, or a fixed segment was admitted: space is back.
+///
+/// # Safety
+/// `sys` must reach live kernel routines per the module ABI.
+unsafe fn note_space_back(s: &mut Wal, sys: &SyscallTable) {
+    if s.no_space {
+        s.no_space = false;
+        dev_log(sys, 2, b"[wal] disk space back".as_ptr(), 21);
+    }
+}
+
+/// Tell consensus whether the WAL is out of space (`MSG_WAL_NO_SPACE`)
+/// on every change, and again each second while it is, since a lone
+/// frame can be lost across the bridge. Held appends count as full.
+///
+/// # Safety
+/// `sys` must reach live kernel routines per the module ABI.
+unsafe fn emit_no_space(s: &mut Wal, sys: &SyscallTable) {
+    if s.out_flushed < 0 {
+        return;
+    }
+    let full = u8::from(s.no_space || s.space_hold);
+    let now = dev_millis(sys);
+    let due = full != s.no_space_sent
+        || (full == 1 && now.wrapping_sub(s.no_space_sent_ms) >= NO_SPACE_RESEND_MS);
+    if !due || !wire_channels::writable(sys, s.out_flushed) {
+        return;
+    }
+    if write_part(s, sys, s.out_flushed, wire::MSG_WAL_NO_SPACE, &[full]) > 0 {
+        s.no_space_sent = full;
+        s.no_space_sent_ms = now;
+    }
+}
+
 /// Open or create the current WAL segment file. Replay (read-only)
 /// still uses `FS_OPEN` so it can detect "no more segments" via
 /// NO_DEVICE; the write side needs the create tier.
@@ -6748,10 +6959,17 @@ unsafe fn ensure_segment_open(s: &mut Wal, sys: &SyscallTable) {
         return;
     }
     if s.open_phase == OPEN_IDLE {
+        if s.space_hold {
+            return;
+        }
         build_segment_path(s, s.segment_seq);
         s.open_phase = OPEN_CREATE;
     }
     let outcome = open_segment_attempt(s, sys);
+    // A fixed segment's admission proved its capacity is on disk.
+    if matches!(outcome, OpenOutcome::Admitted) && s.fixed_segment_active {
+        note_space_back(s, sys);
+    }
     // DIAG: surface the create rc (answer::RETRY=-11 = fat32 not ready, retry;
     // a hard negative = no/failed FS provider; >=0 = disk-backed).
     let shown = if s.file >= 0 { s.file } else { s.open_rc };
@@ -6960,8 +7178,14 @@ unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> OpenOutcome {
                     // surface the answer.
                     s.preallocate_errno = prc;
                     s.preallocate_failures = s.preallocate_failures.saturating_add(1);
-                    s.write_errors = s.write_errors.saturating_add(1);
-                    dev_log(sys, 1, b"[wal] prealloc FAIL".as_ptr(), 19);
+                    if prc == answer::NO_SPACE {
+                        // Retried every step until space is back: counted
+                        // and logged once, as the transition.
+                        note_no_space(s, sys);
+                    } else {
+                        s.write_errors = s.write_errors.saturating_add(1);
+                        dev_log(sys, 1, b"[wal] prealloc FAIL".as_ptr(), 19);
+                    }
                     return refuse_open(s, sys);
                 }
             }
@@ -7130,6 +7354,11 @@ fn segment_mode(s: &Wal) -> i64 {
 /// snapshot component so a demand-triggered snapshot (install request
 /// with no snapshot taken yet) captures at the same point a rotation
 /// capture would.
+/// Boot replay is over: the WAL is in service.
+pub fn in_service(s: &Wal) -> bool {
+    s.phase != PHASE_REPLAY
+}
+
 pub fn high_water(s: &Wal) -> (Term, Index) {
     (s.current_term, s.current_index)
 }
@@ -7203,6 +7432,9 @@ pub fn on_snapshot_installed(s: &mut Wal, term: Term, index: Index, m: wire::Mem
 /// # Safety
 /// Exclusive `&mut Wal`; `sys` must reach live kernel routines.
 unsafe fn write_staged(s: &mut Wal, sys: &SyscallTable, op: u32) -> Step {
+    if s.space_hold {
+        return Step::Later;
+    }
     let staged_len = s.write_pos as usize;
     let terminator_len = if s.staged_terminator { 4usize } else { 0usize };
     let logical_len = staged_len.saturating_sub(terminator_len);
@@ -7241,6 +7473,12 @@ unsafe fn write_staged(s: &mut Wal, sys: &SyscallTable, op: u32) -> Step {
             // after it on a later step. No error count, no durability
             // impact — nothing was acked.
             Io::Later => return Step::Later,
+            Io::Fail(rc) if rc == answer::NO_SPACE => {
+                // Out of disk: what moved stays moved and the flush is
+                // retried until space is back. Counted and logged once.
+                note_no_space(s, sys);
+                return Step::Fail;
+            }
             Io::Fail(_) | Io::End => {
                 // A genuine write error: count and surface it. What moved
                 // stays moved; a later flush resumes after it.
@@ -7251,6 +7489,7 @@ unsafe fn write_staged(s: &mut Wal, sys: &SyscallTable, op: u32) -> Step {
             Io::Done => {}
         }
     }
+    note_space_back(s, sys);
     s.write_pos = 0;
     s.flush_moved = 0;
     s.staged_terminator = false;
@@ -7427,7 +7666,7 @@ unsafe fn emit_metrics(s: &mut Wal, sys: &SyscallTable) {
     let kc = wire::METRIC_KIND_COUNTER;
     let kg = wire::METRIC_KIND_GAUGE;
     let kh = wire::METRIC_KIND_HISTOGRAM;
-    let scalars: [(u16, u8, i64); 28] = [
+    let scalars: [(u16, u8, i64); 34] = [
         (
             wire::metric_ids::WAL_ENTRIES_WRITTEN,
             kc,
@@ -7553,6 +7792,32 @@ unsafe fn emit_metrics(s: &mut Wal, sys: &SyscallTable) {
             wire::metric_ids::WAL_COMPACT_FLOORED,
             kc,
             i64::from(s.compact_floored),
+        ),
+        (wire::metric_ids::WAL_NO_SPACE, kg, i64::from(s.no_space)),
+        (
+            wire::metric_ids::WAL_RESERVE_PRESENT,
+            kg,
+            i64::from(s.reserve.present),
+        ),
+        (
+            wire::metric_ids::WAL_RESERVE_BYTES,
+            kg,
+            i64::from(s.reserve.size),
+        ),
+        (
+            wire::metric_ids::WAL_RESERVE_RELEASES,
+            kc,
+            i64::from(s.reserve.releases),
+        ),
+        (
+            wire::metric_ids::WAL_FLOOR_SLOTS_USED,
+            kg,
+            floor_slots_used(s) as i64,
+        ),
+        (
+            wire::metric_ids::WAL_FLOOR_OVERFLOW,
+            kg,
+            i64::from(s.retention_floor_overflow),
         ),
     ];
     for &(metric_id, kind, value) in scalars.iter() {

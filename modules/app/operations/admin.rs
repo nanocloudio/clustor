@@ -59,13 +59,21 @@ const ENV_BUF: usize = 1024;
 /// overrun the envelope buffer.
 const CMD_MAX: usize = ENV_BUF - 12;
 
+/// Where a command came from, and so where its answer goes.
+/// A client envelope through rbac: answered on `responses`.
+pub const ORIGIN_CLIENT: u8 = 0;
+/// The `admin_requests` port: answered on `admin_answers` when wired.
+pub const ORIGIN_LOCAL: u8 = 1;
+/// The module's own HTTP surface: answered in memory, to the waiting
+/// exchange (`take_http_answer`).
+pub const ORIGIN_HTTP: u8 = 2;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct CmdEntry {
     command_id: u32,
     conn_id: u16,
-    /// Arrived on `admin_requests`: answered on `admin_answers`.
-    local: bool,
+    origin: u8,
 }
 
 /// Answers owed and not yet written (the port had no room), oldest
@@ -78,8 +86,12 @@ const OWED_ANSWERS: usize = 16;
 struct OwedAnswer {
     conn_id: u16,
     status: u8,
-    local: bool,
+    origin: u8,
 }
+
+/// HTTP-origin answers held for the composite to hand to the waiting
+/// exchanges.
+const HTTP_ANSWERS: usize = 16;
 
 #[repr(C)]
 pub struct Admin {
@@ -96,6 +108,8 @@ pub struct Admin {
     pub out_answers: i32,
     owed: [OwedAnswer; OWED_ANSWERS],
     owed_len: u8,
+    http_answers: [(u16, u8); HTTP_ANSWERS],
+    http_answers_len: u8,
 
     /// Raft group an admin command targets. One consensus engine hosts
     /// K groups, and every interesting admin op (FREEZE,
@@ -134,6 +148,8 @@ pub unsafe fn init(a: &mut Admin) {
     a.out_migration = -1;
     a.out_answers = -1;
     a.owed_len = 0;
+    a.http_answers = [(0, 0); HTTP_ANSWERS];
+    a.http_answers_len = 0;
     // In-flight retransmit window: a duplicate is only collapsed if
     // it lands within this gap of an identical predecessor. Long
     // enough to swallow a client TCP retransmit, short enough that a
@@ -150,7 +166,7 @@ pub unsafe fn init(a: &mut Admin) {
         *slot = CmdEntry {
             command_id: 0,
             conn_id: 0,
-            local: false,
+            origin: ORIGIN_CLIENT,
         };
     }
 }
@@ -192,8 +208,8 @@ unsafe fn drain_applied(a: &mut Admin, sys: &SyscallTable) {
         let command_id =
             u32::from_le_bytes([a.msg_buf[0], a.msg_buf[1], a.msg_buf[2], a.msg_buf[3]]);
         let status = a.msg_buf[4];
-        if let Some((conn_id, local)) = take_cmd(a, command_id) {
-            emit_admin_response(a, sys, conn_id, status, local);
+        if let Some((conn_id, origin)) = take_cmd(a, command_id) {
+            emit_admin_response(a, sys, conn_id, status, origin);
         }
     }
 }
@@ -224,7 +240,7 @@ unsafe fn drain_requests(a: &mut Admin, sys: &SyscallTable, now: u64) {
         let pl = plen as usize;
         let mut local = [0u8; ENV_BUF];
         local[..pl].copy_from_slice(&a.msg_buf[..pl]);
-        on_command(a, sys, now, &local[..pl], true);
+        on_command(a, sys, now, &local[..pl], ORIGIN_LOCAL);
     }
 }
 
@@ -238,7 +254,7 @@ unsafe fn drain_requests(a: &mut Admin, sys: &SyscallTable, now: u64) {
 ///
 /// Caller must hold an exclusive `&mut Admin` and supply a valid
 /// `&SyscallTable` per the module ABI.
-pub unsafe fn on_command(a: &mut Admin, sys: &SyscallTable, now: u64, payload: &[u8], local: bool) {
+pub unsafe fn on_command(a: &mut Admin, sys: &SyscallTable, now: u64, payload: &[u8], origin: u8) {
     let pl = payload.len();
     if pl < 3 {
         return; // need conn_id + op_code at minimum
@@ -283,7 +299,7 @@ pub unsafe fn on_command(a: &mut Admin, sys: &SyscallTable, now: u64, payload: &
     // command past `CMD_MAX` cannot be staged — refuse it outright
     // rather than overrun (a panic here kills the whole module).
     if cmd_len > CMD_MAX {
-        emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_REJECTED, local);
+        emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_REJECTED, origin);
         return;
     }
 
@@ -298,7 +314,7 @@ pub unsafe fn on_command(a: &mut Admin, sys: &SyscallTable, now: u64, payload: &
         && a.last_cmd[..cmd_len] == cmd[..cmd_len]
         && now.wrapping_sub(a.last_cmd_ms) < a.idemp_ttl_ms;
     if dup {
-        emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_DUPLICATE, local);
+        emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_DUPLICATE, origin);
         return;
     }
 
@@ -357,7 +373,7 @@ pub unsafe fn on_command(a: &mut Admin, sys: &SyscallTable, now: u64, payload: &
             | wire::ADMIN_OP_SHARD_MAP
     );
     if !supported {
-        emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_UNSUPPORTED, local);
+        emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_UNSUPPORTED, origin);
         return;
     }
 
@@ -374,7 +390,7 @@ pub unsafe fn on_command(a: &mut Admin, sys: &SyscallTable, now: u64, payload: &
     if a.next_command_id == 0 {
         a.next_command_id = 1;
     }
-    put_cmd(a, command_id, conn_id, local);
+    put_cmd(a, command_id, conn_id, origin);
 
     // Two paths:
     //   FREEZE / THAW / DURABILITY_MODE — replicate through Raft so
@@ -404,7 +420,7 @@ pub unsafe fn on_command(a: &mut Admin, sys: &SyscallTable, now: u64, payload: &
             // No controller wired: nothing can own the migration, so
             // refusing is the honest answer rather than accepting a
             // command that will never run.
-            emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_UNSUPPORTED, local);
+            emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_UNSUPPORTED, origin);
             return;
         }
         if wire_channels::writable(sys, a.out_migration) {
@@ -414,12 +430,12 @@ pub unsafe fn on_command(a: &mut Admin, sys: &SyscallTable, now: u64, payload: &
                 wire::MSG_MIGRATION_COMMAND,
                 &cmd[..cmd_len],
             );
-            emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_OK, local);
+            emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_OK, origin);
         } else {
             // Back-pressure. The controller decides migrations one at a
             // time; dropping silently would leave the operator believing
             // a migration started.
-            emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_UNSUPPORTED, local);
+            emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_UNSUPPORTED, origin);
         }
         a.commands_processed += 1;
         return;
@@ -446,7 +462,7 @@ pub unsafe fn on_command(a: &mut Admin, sys: &SyscallTable, now: u64, payload: &
             // Never staged: answer now rather than leave the command
             // waiting on an apply that cannot come.
             let _ = take_cmd(a, command_id);
-            emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_REJECTED, local);
+            emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_REJECTED, origin);
             return;
         }
     } else {
@@ -479,7 +495,7 @@ pub unsafe fn on_command(a: &mut Admin, sys: &SyscallTable, now: u64, payload: &
             ) > 0;
             if !sent {
                 let _ = take_cmd(a, command_id);
-                emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_REJECTED, local);
+                emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_REJECTED, origin);
                 return;
             }
         }
@@ -496,10 +512,10 @@ unsafe fn emit_admin_response(
     sys: &SyscallTable,
     conn_id: u16,
     status: u8,
-    local: bool,
+    origin: u8,
 ) {
     // peer_router's learner asks carry conn 0xFFFF: no one waits on them.
-    if local && conn_id == 0xFFFF {
+    if origin == ORIGIN_LOCAL && conn_id == 0xFFFF {
         return;
     }
     let n = a.owed_len as usize;
@@ -507,7 +523,7 @@ unsafe fn emit_admin_response(
         a.owed[n] = OwedAnswer {
             conn_id,
             status,
-            local,
+            origin,
         };
         a.owed_len += 1;
     }
@@ -525,7 +541,17 @@ unsafe fn flush_owed(a: &mut Admin, sys: &SyscallTable) {
     let n = a.owed_len as usize;
     while sent < n {
         let r = a.owed[sent];
-        let port = if r.local && a.out_answers >= 0 {
+        if r.origin == ORIGIN_HTTP {
+            let k = a.http_answers_len as usize;
+            if k >= HTTP_ANSWERS {
+                break;
+            }
+            a.http_answers[k] = (r.conn_id, r.status);
+            a.http_answers_len += 1;
+            sent += 1;
+            continue;
+        }
+        let port = if r.origin == ORIGIN_LOCAL && a.out_answers >= 0 {
             a.out_answers
         } else {
             a.out_responses
@@ -545,20 +571,41 @@ unsafe fn flush_owed(a: &mut Admin, sys: &SyscallTable) {
     }
 }
 
-fn put_cmd(a: &mut Admin, command_id: u32, conn_id: u16, local: bool) {
+fn put_cmd(a: &mut Admin, command_id: u32, conn_id: u16, origin: u8) {
     let slot = (a.cmd_head as usize) % CMD_RING;
     a.cmd_ring[slot] = CmdEntry {
         command_id,
         conn_id,
-        local,
+        origin,
     };
     a.cmd_head = a.cmd_head.wrapping_add(1);
 }
 
-fn take_cmd(a: &mut Admin, command_id: u32) -> Option<(u16, bool)> {
+/// The oldest HTTP-origin answer, `(conn_id, ADMIN_STATUS_*)`.
+#[cfg(feature = "http")]
+pub fn take_http_answer(a: &mut Admin) -> Option<(u16, u8)> {
+    let n = a.http_answers_len as usize;
+    if n == 0 {
+        return None;
+    }
+    let first = a.http_answers[0];
+    a.http_answers.copy_within(1..n, 0);
+    a.http_answers_len -= 1;
+    Some(first)
+}
+
+/// Whether a command's outcome can reach its asker: consensus's
+/// `admin_applied` is wired back here. Without it a replicated op's
+/// status never arrives.
+#[cfg(feature = "http")]
+pub fn outcomes_observable(a: &Admin) -> bool {
+    a.in_applied >= 0
+}
+
+fn take_cmd(a: &mut Admin, command_id: u32) -> Option<(u16, u8)> {
     for slot in a.cmd_ring.iter_mut() {
         if slot.command_id == command_id {
-            let c = (slot.conn_id, slot.local);
+            let c = (slot.conn_id, slot.origin);
             slot.command_id = 0;
             return Some(c);
         }

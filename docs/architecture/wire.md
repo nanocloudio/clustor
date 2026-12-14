@@ -165,7 +165,7 @@ under its own ids; there is no `high_rtt` field.
 | 0x29 / 0x2A | `MSG_WAL_ENTRY_REQUEST` / `_REPLY` | random-access read-back; request `[request_id:u32][wal_index:u64]`, reply header `[request_id:u32][term:u64][index:u64][prev_term:u64]` (28 B) + body; an empty body means not found |
 | 0x2B | `MSG_APPLY_PIPELINE_RESET` | `[term:u64][index:u64]` after a snapshot install fast-forwards commit |
 | 0x2C | `MSG_WAL_COMPACT_BEFORE` | `[before_index:u64]` — drop segments below the floor |
-| 0x2D | `MSG_WAL_REPLAY_COMPLETE` | `[term:u64][high_water_index:u64]` — boot replay finished; raft resumes its index here |
+| 0x2D | `MSG_WAL_REPLAY_COMPLETE` | `[term:u64][high_water_index:u64][flags:u8]` (`REPLAY_COMPLETE_LEN` = 17) — boot replay finished; raft resumes its index here. `flags` bit 0 `REPLAY_FLAG_SKIPPED`: replay stopped at a mid-log fault with non-empty segments beyond it |
 | 0x2E | `MSG_WAL_TRUNCATE_AFTER` | `[keep_through_index:u64][request_id:u32]` (12 B) — Raft §5.3 conflict repair; never crosses `commit_index`. The request id correlates the `MSG_WAL_TRUNCATE_ACK` that releases the tip |
 | 0x2F | `MSG_WAL_REJECT` | `[expected_index:u64]` — continuity rejection, see [errors.md](errors.md) |
 
@@ -173,6 +173,10 @@ under its own ids; there is no `high_rtt` field.
 
 `MSG_CP_PROOF` (0x30), `MSG_CACHE_STATE` (0x31, one `CP_*` state
 byte), `MSG_FALLBACK_SIGNAL` (0x32), `MSG_READ_PERMIT` (0x33).
+
+`MSG_WAL_NO_SPACE` (0x35, `[full:u8]`) is the WAL telling consensus,
+on the `flushed` edge, whether it is out of disk space
+([lifecycle.md](lifecycle.md#disk-full)).
 
 ### Flow control (0x40–0x43)
 
@@ -185,7 +189,7 @@ byte), `MSG_FALLBACK_SIGNAL` (0x32), `MSG_READ_PERMIT` (0x33).
 
 | Id | Message | Notes |
 |---|---|---|
-| 0x50–0x52 | `MSG_SNAPSHOT_CHUNK` / `_MANIFEST` / `_TRIGGER` | snapshot plumbing |
+| 0x50–0x52 | `MSG_SNAPSHOT_CHUNK` / `_MANIFEST` / `_TRIGGER` | snapshot plumbing. `_TRIGGER` is `[term:u64][index:u64]` (16 B): on durability's trigger port, a capture at that point; on consensus' `snapshot_request` port, beside install requests, an applied `/admin/snapshot`, captured at the WAL high-water |
 | 0x53 | `MSG_INSTALL_SNAPSHOT` | 36-byte header `[term:u64][last_included_index:u64][last_included_term:u64][offset:u64][done:u8][membership:3]` + data |
 | 0x54 | `MSG_INSTALL_SNAPSHOT_RESP` | `[term:u64][success:u8]` |
 | 0x55 | `MSG_SNAPSHOT_INSTALLED` | `[term:u64][last_included_index:u64][last_included_term:u64][membership:3][state:u8]` (28 B). `state` = 1 when the snapshot carries application state now held, 0 for a manifest alone; see below |
@@ -257,7 +261,9 @@ LE][command body]` / `[request_id:u64 LE][reply]`, see
 before it is proposed — by a directory of the other tier, or by a
 `directory_front` — and sent at once; `MSG_PLACEMENT_EPOCH_EVENT`
 (0xD5, `[kpg_id:u16][new_epoch:u32][reason:u8]`);
-`MSG_COMPACTION_FLOOR` (0xE1, `[kpg_id:u16][floor_revision:u64]`);
+`MSG_COMPACTION_FLOOR` (0xE1, `[kpg_id:u16][floor_revision:u64]`;
+`u64::MAX` releases the kpg's floor, and a publisher re-sends each floor
+every `floor_republish_ms`, see [modules.md](modules.md));
 `MSG_CLIENT_FRAME` (0xEA, `[conn_id:u16 LE][raw client bytes]`, the
 multiplexed cleartext client lane — the conn id is peer_router's
 slot index, `wire::ConnId`); `MSG_CONN_CLOSED` (0xEB,

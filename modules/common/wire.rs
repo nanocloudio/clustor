@@ -479,6 +479,10 @@ pub const ADMIN_STATUS_DUPLICATE: u8 = 0x01;
 pub const ADMIN_STATUS_UNSUPPORTED: u8 = 0x80;
 pub const ADMIN_STATUS_REJECTED: u8 = 0x81;
 pub const ADMIN_STATUS_NOT_LEADER: u8 = 0x82;
+/// The node is frozen or in strict fallback and the op is not one that
+/// recovers from it (`THAW`, `REMOVE_VOTER`, `TRANSFER_LEADER`). Refused
+/// before it reached the log; retry once the node recovers.
+pub const ADMIN_STATUS_FALLBACK: u8 = 0x83;
 
 /// Admin op codes (first body byte of an admin command). FREEZE / THAW /
 /// DURABILITY_MODE replicate through the log; TRANSFER_LEADER / SNAPSHOT
@@ -1046,6 +1050,10 @@ pub const CLIENT_REJECT_TOO_LARGE: u8 = 0x06;
 /// the forward's term could say before its deadline — every other
 /// refusal means "not appended" and is safe to retry.
 pub const CLIENT_REJECT_OUTCOME_UNKNOWN: u8 = 0x07;
+/// The leader's WAL is out of disk space: the write was not appended.
+/// Retry after backoff; the leader frees space by snapshot and
+/// compaction on its own (see `MSG_WAL_NO_SPACE`).
+pub const CLIENT_REJECT_NO_SPACE: u8 = 0x08;
 
 /// Inner reject body, independent of envelope variant: 10 bytes
 /// `[status:u8][reserved:u8=0][retry_after_ms:u16 LE][entry_credits:i16 LE][byte_credits:i32 LE]`.
@@ -1177,9 +1185,12 @@ pub const MSG_APPLY_PIPELINE_RESET: u8 = 0x2B;
 pub const MSG_WAL_COMPACT_BEFORE: u8 = 0x2C;
 /// WAL → consensus boot-time replay-complete signal. Emitted exactly once
 /// after the WAL finishes its replay scan (PHASE_REPLAY → NORMAL), carrying
-/// the EXACT on-disk high-water it reconstructed. Payload (16 bytes):
-/// `[term:u64 LE][high_water_index:u64 LE]` (encoded via
-/// `encode_term_index`). On a crash-recovery boot raft loads only a
+/// the EXACT on-disk high-water it reconstructed. Payload
+/// (`REPLAY_COMPLETE_LEN` = 17 bytes): `[term:u64 LE][high_water_index:u64
+/// LE][flags:u8]` (the first 16 via `encode_term_index`). `flags` bit 0
+/// (`REPLAY_FLAG_SKIPPED`) says replay stopped at a mid-log fault with
+/// non-empty segments beyond it — entries past the high-water were lost,
+/// not merely torn off the tail; raft then enters its repairing posture. On a crash-recovery boot raft loads only a
 /// THROTTLED durable hint from its metadata slots (`META_PERSIST_STRIDE`),
 /// which lags the WAL's true replayed high-water; resuming at the stale hint
 /// makes new post-recovery appends collide with the replayed index space.
@@ -1189,6 +1200,11 @@ pub const MSG_WAL_COMPACT_BEFORE: u8 = 0x2C;
 /// (which also feeds durability; a one-shot signal there is consumed by the
 /// wrong consumer and the boot deadlocks).
 pub const MSG_WAL_REPLAY_COMPLETE: u8 = 0x2D;
+/// `MSG_WAL_REPLAY_COMPLETE` payload length.
+pub const REPLAY_COMPLETE_LEN: usize = 17;
+/// `MSG_WAL_REPLAY_COMPLETE` flags bit: replay skipped non-empty segments
+/// past a mid-log fault.
+pub const REPLAY_FLAG_SKIPPED: u8 = 0x01;
 /// consensus → WAL log-suffix truncation (Raft §5.3 conflict repair).
 /// Emitted by a follower when an AppendEntries reveals a divergent suffix:
 /// every entry strictly AFTER `keep_through_index` must be discarded before
@@ -1285,6 +1301,16 @@ pub fn decode_wal_truncate_ack(buf: &[u8]) -> Option<(u64, u32, bool)> {
 /// the node silently.
 pub const MSG_WAL_REJECT: u8 = 0x2F;
 
+/// WAL → consensus, on the `flushed` edge: whether the WAL is out of disk
+/// space. Payload `[full:u8]` (`WAL_NO_SPACE_LEN`), 1 = full, 0 = space
+/// again. Sent on every change and re-sent each second while full, since
+/// one frame can be lost across the bridge. A full leader refuses tagged
+/// writes `CLIENT_REJECT_NO_SPACE` and leaves untagged ones on their
+/// channel (backpressure).
+pub const MSG_WAL_NO_SPACE: u8 = 0x35;
+/// `MSG_WAL_NO_SPACE` payload length.
+pub const WAL_NO_SPACE_LEN: usize = 1;
+
 /// Encode / decode the 8-byte `MSG_WAL_REJECT` payload.
 #[inline]
 pub fn encode_wal_reject(buf: &mut [u8; 8], expected_index: u64) {
@@ -1348,7 +1374,9 @@ pub fn decode_wal_entry_reply(buf: &[u8]) -> Option<(u32, u64, u64, u64, usize)>
     Some((request_id, term, index, prev_term, WAL_ENTRY_REPLY_HDR))
 }
 /// Per-entry committed envelope emitted on `consensus.committed_entries`.
-/// Payload: `[term:u64 LE][index:u64 LE][body...]`. Same body bytes the
+/// Payload: the [`COMMITTED_ENTRY_HDR`]-byte prefix
+/// `[partition_id:u16 LE][term:u64 LE][index:u64 LE]`, then the body
+/// (use [`decode_committed_entry_hdr`]). Same body bytes the
 /// proposer originally submitted via `MSG_CLIENT_PROPOSAL` (or, for
 /// tagged proposals, after the 8-byte correlation_id is stripped). The
 /// stream is in strict commit-index order and only contains entries
@@ -1373,6 +1401,11 @@ pub const MSG_THROTTLE_REFILL: u8 = 0x43;
 // Snapshot
 pub const MSG_SNAPSHOT_CHUNK: u8 = 0x50;
 pub const MSG_SNAPSHOT_MANIFEST: u8 = 0x51;
+/// `[term:u64][index:u64]`. On durability's trigger port: capture at
+/// that point. On consensus' `snapshot_request` port (beside
+/// `MSG_SNAPSHOT_INSTALL_REQUEST`): an applied `ADMIN_OP_SNAPSHOT`,
+/// carrying raft's `(term, commit)`; durability captures at its WAL
+/// high-water, as a rotation does.
 pub const MSG_SNAPSHOT_TRIGGER: u8 = 0x52;
 /// InstallSnapshot RPC (leader → follower). Payload header (33 bytes):
 /// `[term:u64][last_included_index:u64][last_included_term:u64][offset:u64][done:u8][data...]`
@@ -2091,6 +2124,16 @@ pub mod metric_ids {
     /// on a node that just restarted means its WAL replay acks are not
     /// reaching raft.
     pub const RAFT_AE_UNVERIFIED: u16 = 0x001B;
+    /// Gauge: why raft holds this node not ready (`RAFT_HOLD_*`), 0 when
+    /// it does not. Served in `GET /why`.
+    pub const RAFT_HOLD_REASON: u16 = 0x001C;
+    /// Gauge: 1 while raft is in its repairing posture (replay lost
+    /// entries; no votes, no campaigns, no reads), else 0.
+    pub const RAFT_REPAIRING: u16 = 0x001D;
+    /// Gauge: entries recovery found missing below the persisted durable
+    /// mark (`durable_hint - replay_high_water`, 0 when replay skipped
+    /// segments it could not count). Stays at the boot value.
+    pub const RAFT_REPLAY_LOST_ENTRIES: u16 = 0x001E;
 
     // wal (module_id = 0x02)
     pub const WAL_ENTRIES_WRITTEN: u16 = 0x0001;
@@ -2187,6 +2230,20 @@ pub mod metric_ids {
     /// below the snapshot index. Rising means the floor, not the
     /// snapshot cadence, bounds disk.
     pub const WAL_COMPACT_FLOORED: u16 = 0x001C;
+    /// Gauge: 1 while the WAL is out of disk space (a write or a segment
+    /// preallocation answered `NO_SPACE`), else 0.
+    pub const WAL_NO_SPACE: u16 = 0x001D;
+    /// Gauge: 1 while the disk reserve file is in place, else 0.
+    pub const WAL_RESERVE_PRESENT: u16 = 0x001E;
+    /// Gauge: size in bytes of the reserve in place (0 when absent).
+    pub const WAL_RESERVE_BYTES: u16 = 0x001F;
+    /// Counter: reserve releases (each one a disk-full recovery).
+    pub const WAL_RESERVE_RELEASES: u16 = 0x0020;
+    /// Gauge: retention-floor table slots holding a floor.
+    pub const WAL_FLOOR_SLOTS_USED: u16 = 0x0021;
+    /// Gauge: 1 while the retention-floor table has overflowed (compaction
+    /// retires nothing until it settles), else 0.
+    pub const WAL_FLOOR_OVERFLOW: u16 = 0x0022;
 
     // replicator (module_id = 0x03)
     pub const REPL_RPCS_SENT: u16 = 0x0001;
@@ -2238,6 +2295,13 @@ pub mod metric_ids {
     /// on the provider's own flushing policy; the strict posture
     /// refuses the publication instead and leaves this at 0.
     pub const SNAP_NAME_UNFENCED: u16 = 0x0009;
+    /// Gauge: boot refused this replica's snapshot pointer
+    /// (`snapshot::PTR_REFUSED_*`: 1 another build's record, 2 both slots
+    /// damaged, 3 a legacy flat pointer only); boot holds while non-zero.
+    pub const SNAP_PTR_REFUSED: u16 = 0x000A;
+    /// Gauge: body bytes of the last local snapshot made durable (0 until
+    /// one is). The disk reserve is sized from it.
+    pub const SNAP_LAST_BYTES: u16 = 0x000B;
 
     // consensus — apply component (source_id = 0x06)
     pub const APPLY_ENTRIES_APPLIED: u16 = 0x0001;
@@ -2394,6 +2458,23 @@ pub mod metric_ids {
     /// (`TIMING_PAUSE_*`), 0 = producing / not applicable.
     pub const TIMING_PAUSE_REASON: u16 = 0x0009;
 }
+
+/// `RAFT_HOLD_REASON` gauge values.
+pub const RAFT_HOLD_NONE: u8 = 0;
+/// Raft refused to boot on its metadata: a slot written by another
+/// build, both slots damaged, or a legacy flat record. Recovery is
+/// replace-node.
+pub const RAFT_HOLD_META: u8 = 1;
+/// Raft is repairing: replay lost entries this replica may have
+/// acknowledged, so it neither votes nor campaigns until the current
+/// leader has verified its log up to the pre-crash mark.
+pub const RAFT_HOLD_REPAIRING: u8 = 2;
+
+/// `/why` body format version: `[version][timing_pause_reason]
+/// [raft_hold_reason]`.
+pub const WHY_VERSION: u8 = 2;
+/// `/why` body length.
+pub const WHY_LEN: usize = 3;
 
 /// `TIMING_PAUSE_REASON` gauge values.
 pub const TIMING_PAUSE_NONE: u8 = 0;
@@ -2990,6 +3071,17 @@ pub const MSG_PLACEMENT_EPOCH_EVENT: u8 = 0xD5;
 /// first — is the consumer's business and deliberately invisible here:
 /// this port would mean the same thing with a different consumer on the
 /// other end of it.
+///
+/// The protocol a publisher owes (WP-A8):
+/// - re-send each kpg's current floor at least every `floor_republish_ms`
+///   (a durability param, default 5000), moved or not;
+/// - send `floor_revision = u64::MAX` (`wal::FLOOR_RELEASE`) when the kpg
+///   is torn down, which frees its slot.
+///
+/// A floor that finds the table full (`floor_slots`) fails compaction
+/// closed until a whole republish period passes with no floor going
+/// unrecorded. No floor ever expires: expiring a slow consumer's floor
+/// would retire entries it still reads.
 pub const MSG_COMPACTION_FLOOR: u8 = 0xE1;
 
 /// Envelope header size (1 byte type + 2 bytes length).

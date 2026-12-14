@@ -90,15 +90,7 @@ e2e:
 	# durability-root composition with its plaintext control. Each
 	# launches single-node clusters on fixed ports: one at a time.
 	CLUSTOR_REQUIRE_E2E=1 cargo test --test sealed_e2e --test encrypted_root -- --test-threads=1
-	# wal_group_fsync's 4 tests all launch single-node clusters through
-	# `Cluster::launch`, which wipes and recreates one hardcoded, shared
-	# `<workspace>/wal/` directory per launch (the WAL module resolves
-	# `wal/p...` relative to the spawned process's cwd, with no per-node
-	# override). Concurrent launches within this binary race on that one
-	# directory and cross-contaminate deterministically, so it runs
-	# single-threaded until the harness gives each node its own WAL
-	# directory.
-	CLUSTOR_REQUIRE_E2E=1 cargo test --test wal_group_fsync -- --test-threads=1
+	CLUSTOR_REQUIRE_E2E=1 cargo test --test wal_group_fsync -- --test-threads=$(E2E_THREADS)
 	CLUSTOR_REQUIRE_E2E=1 cargo test --test partition -- --test-threads=$(E2E_THREADS)
 	CLUSTOR_REQUIRE_E2E=1 cargo test --test chaos -- --test-threads=$(E2E_THREADS)
 	CLUSTOR_REQUIRE_E2E=1 cargo test --test cluster -- --test-threads=$(E2E_THREADS)

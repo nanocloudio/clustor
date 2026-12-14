@@ -30,6 +30,7 @@
 use super::abi::SyscallTable;
 use super::collections::Crc32c;
 use super::inbox;
+use fluxor_abi::answer;
 #[path = "../../common/fs_step.rs"]
 pub mod fs_step;
 // The `meta_dir` param's validated directory (shared with durability's
@@ -256,6 +257,10 @@ const FWD_DEADLINE_MS: u64 = 4_000;
 /// leader appears, and refused before the proposers' own reclaim windows
 /// (the directory's 10 s) give up on it silently.
 const NO_LEADER_HOLD_MS: u64 = 8_000;
+
+/// `pending_transfer_to` when no leadership transfer is pending. Replica
+/// ids are `0..MAX_NODES`, so `0xFF` is never a target.
+const NO_TRANSFER: u8 = 0xFF;
 /// Terms this node led since boot whose forward record it can still
 /// answer from, newest first.
 const LED_TERMS: usize = 4;
@@ -450,30 +455,54 @@ const META_FORMAT_ID: u16 = 1;
 ///    [voted_for:i8][current_voters:u8][joint_voters:u8][joint_active:u8]
 ///    [durable_index:u64][durable_term:u64][reserved:16][crc32c:u32]`
 ///
-/// The CRC covers bytes `0..60`. A record is accepted only with the
-/// right magic, the right format id, and a matching CRC.
+/// The CRC covers bytes `0..60`. The pad (`6..8`) and the reserved bytes
+/// (`44..60`) are zero in every record this build writes; a record that
+/// carries anything there was written by another build.
 const META_SLOT_SIZE: usize = 64;
 const META_CRC_OFF: usize = 60;
 
-/// Flat record: one unchecksummed record written in place, with no
-/// magic, generation or CRC. Read once at boot when neither slot
-/// validates, so a node whose store holds this shape still recovers
-/// its term and vote rather than restarting at term 0.
-///
-/// Layout (28 bytes):
-///   `[current_term:u64][voted_for:i8][last_log_index:u64]
-///    [last_log_term:u64][current_voters:u8][joint_voters:u8]
-///    [joint_active:u8]`
-///
-/// Only the election-safety fields are read out of it — the term, the
-/// vote, and the voter set when the record carries one. Its two log
-/// bytes pair a durable index with the tip term, which describe
-/// different entries, so nothing seeds the log tip from them.
-const META_FLAT_SIZE: usize = 28;
-/// Shortest accepted flat record: enough bytes to be the shape above
-/// rather than a fragment of something else. The three voter-set bytes
-/// are optional.
-const META_FLAT_MIN: usize = 25;
+/// What one metadata slot holds, decided from its bytes alone. The checks
+/// run magic → CRC → format id and pad, so an intact record from another
+/// build (`Unknown`) is told apart from a torn or foreign file
+/// (`Damaged`).
+#[derive(Clone, Copy)]
+enum SlotState {
+    /// `FS_OPEN` answered NOT_FOUND.
+    Absent,
+    /// Magic, CRC, format id and pad all check out.
+    Valid(MetaRecord),
+    /// Magic and CRC check out, but the format id is not this build's or
+    /// the pad is not zero: an intact record another build wrote.
+    Unknown,
+    /// Present but short, with the wrong magic, or failing its CRC.
+    Damaged,
+}
+
+/// How the boot load resolves from the two slots.
+enum MetaDecision {
+    /// Adopt this slot's record: the highest valid generation.
+    Adopt(u8, MetaRecord),
+    /// Nothing to adopt and nothing refused: fresh, unless a legacy flat
+    /// record is present (the caller checks).
+    Fresh,
+    /// Refuse to boot (`META_REFUSED_*`).
+    Refuse(u8),
+}
+
+/// Why raft refused to boot on its metadata (`meta_refused`); 0 = it did
+/// not. Recovery is replace-node: no local action can recover the term
+/// and vote the record held.
+pub const META_REFUSED_NONE: u8 = 0;
+/// Slot 0 holds an intact record of another format (slot 1: `+1`).
+pub const META_REFUSED_UNKNOWN_SLOT0: u8 = 1;
+pub const META_REFUSED_UNKNOWN_SLOT1: u8 = 2;
+/// Both slots are damaged. The two-slot scheme writes one at a time, so
+/// this is media damage, not a crash.
+pub const META_REFUSED_DAMAGED: u8 = 3;
+/// No slot, but a legacy flat record (`RAFT<pppp>.MET` / `<dir>/meta`):
+/// a store this build has no decode path for.
+pub const META_REFUSED_FLAT: u8 = 4;
+
 /// Longest metadata path: the `meta_dir` directory and the longest name
 /// built under it (`/p<NNNN>/meta<slot>`, 12 bytes). Derived from
 /// `STORE_DIR_MAX`, so a builder never truncates a name.
@@ -718,6 +747,11 @@ pub struct Raft {
     /// election on a tip it has agreed to discard, and must not let a
     /// repeated or newer AppendEntries overtake the request.
     truncate_pending: bool,
+    /// The WAL is out of disk space (`MSG_WAL_NO_SPACE`). A leader in
+    /// this state refuses tagged writes `CLIENT_REJECT_NO_SPACE` and
+    /// leaves untagged ones on their channel; a follower forwards as
+    /// usual, since its leader's disk is the one that takes the write.
+    wal_no_space: bool,
     /// Keep-through index of the pending request.
     truncate_keep: Index,
     /// Correlation id of the pending request. Only an ack carrying this
@@ -749,6 +783,14 @@ pub struct Raft {
     /// while it is set, which is what keeps the seam's own retention
     /// from being undone by a lost status.
     admin_ack_pending: bool,
+    /// `ADMIN_OP_SNAPSHOT` was applied and the trigger not yet handed
+    /// on: the consensus composite emits `MSG_SNAPSHOT_TRIGGER` on the
+    /// replicator's `snapshot_request` port (`take_snapshot_owed`).
+    snapshot_owed: bool,
+    /// The composite set this at arm: `snapshot_request` is wired, so an
+    /// `ADMIN_OP_SNAPSHOT` can reach durability. Unwired, the op answers
+    /// UNSUPPORTED rather than acknowledging a snapshot nobody takes.
+    pub snapshot_port_wired: bool,
     admin_ack_id: u32,
     admin_ack_status: u8,
     /// The pending request reached the WAL's control channel at least
@@ -913,6 +955,21 @@ pub struct Raft {
     /// Diagnostic: the log index raft loaded from RAFT0000.MET at boot
     /// (0 = none / fresh). Exposes whether the persisted hint is present.
     meta_hint_loaded: Index,
+    /// Repairing posture (`types::replay_lost`): recovery lost entries
+    /// this replica may have acknowledged. While set the node neither
+    /// grants votes nor campaigns nor serves reads (`replay_hold`), but
+    /// still accepts AppendEntries so the leader can repair it. Cleared
+    /// by `check_repaired`.
+    repairing: bool,
+    /// Index the current leader must have verified on this node, and the
+    /// WAL fsynced, before repairing ends: the pre-crash durable mark,
+    /// raised to the first leader's commit index heard while repairing.
+    repair_target: Index,
+    /// The first AppendEntries of a leader while repairing has raised
+    /// `repair_target` to that leader's commit index.
+    repair_leader_seen: bool,
+    /// Entries recovery found missing below the durable mark (gauge).
+    replay_lost_entries: Index,
 
     // ── Non-blocking fs: metadata I/O in flight ─────────────
     //
@@ -927,6 +984,17 @@ pub struct Raft {
     ml_got: u8,
     ml_buf: [u8; META_SLOT_SIZE],
     ml_best: Option<(u8, MetaRecord)>,
+    /// What each slot held, once read (`SlotState`).
+    ml_slots: [SlotState; META_SLOTS],
+    /// An inconclusive open or read was logged this boot.
+    ml_held_logged: bool,
+    /// `META_REFUSED_*`: raft refused to boot on its metadata. Held for
+    /// the life of the process: no votes, no campaigns, no persists, not
+    /// ready.
+    pub meta_refused: u8,
+    /// Frames a refused slot drained and discarded so they do not hold
+    /// shared channels its sibling slots read.
+    meta_refused_drops: u32,
     /// Slot materialisation: phase (`MZ_*`), slot, bytes read/written.
     mz_phase: u8,
     mz_slot: u8,
@@ -1063,9 +1131,10 @@ pub struct Raft {
     /// signal `durability` already produces: the ledger's version exists
     /// only on the leader.
     pub out_durable_horizon: i32,
-    /// When non-zero, target of a pending `TimeoutNow` leadership
-    /// transfer. The leader emits MSG_TIMEOUT_NOW once it next reaches
-    /// the heartbeat path, then clears this slot.
+    /// Target of a pending `TimeoutNow` leadership transfer, or
+    /// [`NO_TRANSFER`]. The leader emits MSG_TIMEOUT_NOW once it next
+    /// reaches the heartbeat path, then clears this slot. Replica 0 is a
+    /// real replica, so "none" cannot be 0.
     pending_transfer_to: u8,
 
     // ── Metrics ─────────────────────────────────────────────
@@ -1220,6 +1289,7 @@ pub fn init(s: &mut Raft) {
     s.tail_terms = [TailTerm { index: 0, term: 0 }; TAIL_TERM_RING];
     s.log_truncations = 0;
     s.truncate_pending = false;
+    s.wal_no_space = false;
     s.truncate_keep = 0;
     s.truncate_req_id = 0;
     s.truncate_req_seq = 0;
@@ -1227,6 +1297,8 @@ pub fn init(s: &mut Raft) {
     s.truncate_emit_pending = false;
     s.compact_before_pending = 0;
     s.admin_ack_pending = false;
+    s.snapshot_owed = false;
+    s.snapshot_port_wired = false;
     s.admin_ack_id = 0;
     s.admin_ack_status = 0;
     s.truncate_delivered = false;
@@ -1267,6 +1339,10 @@ pub fn init(s: &mut Raft) {
     s.awaiting_replay = false;
     s.replay_hw_received = 0;
     s.meta_hint_loaded = 0;
+    s.repairing = false;
+    s.repair_target = 0;
+    s.repair_leader_seen = false;
+    s.replay_lost_entries = 0;
     s.proposal_batch = [0u8; PROPOSAL_BATCH_CAP];
     s.proposal_batch_len = 0;
     s.proposal_batch_count = 0;
@@ -1287,6 +1363,10 @@ pub fn init(s: &mut Raft) {
     s.ml_got = 0;
     s.ml_buf = [0; META_SLOT_SIZE];
     s.ml_best = None;
+    s.ml_slots = [SlotState::Absent; META_SLOTS];
+    s.ml_held_logged = false;
+    s.meta_refused = META_REFUSED_NONE;
+    s.meta_refused_drops = 0;
     s.mz_phase = MZ_START;
     s.mz_slot = 0;
     s.mz_got = 0;
@@ -1318,7 +1398,7 @@ pub fn init(s: &mut Raft) {
     s.cand_wait_term = 0;
     s.durability_mode = 0;
     s.out_durable_horizon = -1;
-    s.pending_transfer_to = 0;
+    s.pending_transfer_to = NO_TRANSFER;
     s.proposals_received = 0;
     s.entries_appended = 0;
     s.elections_started = 0;
@@ -1450,6 +1530,22 @@ pub unsafe fn arm(s: &mut Raft, sys: &SyscallTable) {
 /// Current leadership state, for the dispatch table's E11 delivery
 /// to the replicator (the in-module form of the `leader_state` hint
 /// raft already publishes externally).
+/// Take an owed `ADMIN_OP_SNAPSHOT` trigger as `(term, commit_index)`,
+/// for the composite to send as `MSG_SNAPSHOT_TRIGGER` once the port has
+/// room (`restore_snapshot_owed` puts it back when it has not).
+pub fn take_snapshot_owed(s: &mut Raft) -> Option<(u64, u64)> {
+    if !s.snapshot_owed {
+        return None;
+    }
+    s.snapshot_owed = false;
+    Some((s.current_term, s.commit_index))
+}
+
+/// The trigger could not be sent this step; keep it owed.
+pub fn restore_snapshot_owed(s: &mut Raft) {
+    s.snapshot_owed = true;
+}
+
 pub fn is_leader(s: &Raft) -> bool {
     s.role == ROLE_LEADER
 }
@@ -1491,6 +1587,12 @@ pub fn on_match(s: &mut Raft, replica: u8, index: Index) {
 /// Caller must hold an exclusive `&mut Raft` and supply a valid
 /// `&SyscallTable` per the module ABI.
 pub unsafe fn on_peer_term(s: &mut Raft, sys: &SyscallTable, term: Term) {
+    // Until the metadata load resolves (or after it refused) there is no
+    // term to compare against, and adopting one would persist it over the
+    // records still being read.
+    if s.meta_load_pending || s.meta_refused != META_REFUSED_NONE {
+        return;
+    }
     if term > s.current_term {
         log_p(
             sys,
@@ -1542,6 +1644,11 @@ pub unsafe fn step(
             return;
         }
     }
+    // 0a'. A slot that refused its metadata takes no part in the group.
+    if s.meta_refused != META_REFUSED_NONE {
+        step_meta_refused(s, sys, now);
+        return;
+    }
 
     // 0b. An owed quorum configuration goes out now, not only ahead of
     //     the next entry: durability proves nothing until it has one.
@@ -1582,6 +1689,7 @@ pub unsafe fn step(
         // Horizon is seeded — now it is safe to accept new proposals.
         s.awaiting_replay = false;
     }
+    check_repaired(s, sys);
 
     // 0a'. Metadata I/O in flight: the persist, and the grant, candidacy
     //      or save waiting on it.
@@ -2054,7 +2162,9 @@ unsafe fn drain_read_probes(
 /// `&SyscallTable` whose function pointers reach live kernel
 /// routines per the module ABI in `fluxor_abi`.
 unsafe fn start_probe(s: &mut Raft, sys: &SyscallTable, correlation_id: u64, now: u64) {
-    if s.role == ROLE_LEADER {
+    if s.repairing {
+        emit_read_probe_reply(s, sys, correlation_id, 0, false);
+    } else if s.role == ROLE_LEADER {
         open_probe(s, sys, ORIGIN_LOCAL, correlation_id, now);
     } else if s.role == ROLE_FOLLOWER && s.leader_id >= 0 && s.leader_id as u8 != s.self_id {
         forward_read(s, sys, correlation_id, now);
@@ -2924,6 +3034,20 @@ unsafe fn drain_wal_flushed(s: &mut Raft, sys: &SyscallTable) {
         let Some((msg_type, plen)) = s.inbox_flushed.next(sys, &mut s.msg_buf) else {
             break;
         };
+        if msg_type == wire::MSG_WAL_NO_SPACE {
+            if (plen as usize) >= wire::WAL_NO_SPACE_LEN {
+                let full = s.msg_buf[0] != 0;
+                if full != s.wal_no_space {
+                    s.wal_no_space = full;
+                    if full {
+                        dev_log(sys, 1, b"[raft] wal full".as_ptr(), 15);
+                    } else {
+                        dev_log(sys, 2, b"[raft] wal space back".as_ptr(), 21);
+                    }
+                }
+            }
+            continue;
+        }
         if msg_type == wire::MSG_WAL_REJECT {
             // The WAL refused our append as discontinuous: our log claims
             // entries it never persisted. A successful `channel_write_msg`
@@ -3022,7 +3146,8 @@ unsafe fn drain_wal_replay_complete(s: &mut Raft, sys: &SyscallTable) {
         let Some((msg_type, plen)) = s.inbox_replay.next(sys, &mut s.msg_buf) else {
             break;
         };
-        if msg_type != wire::MSG_WAL_REPLAY_COMPLETE {
+        if msg_type != wire::MSG_WAL_REPLAY_COMPLETE || (plen as usize) < wire::REPLAY_COMPLETE_LEN
+        {
             continue;
         }
         // Slice to the declared payload — see `handle_vote_request`.
@@ -3030,11 +3155,18 @@ unsafe fn drain_wal_replay_complete(s: &mut Raft, sys: &SyscallTable) {
         else {
             continue;
         };
+        let skipped = s.msg_buf[16] & wire::REPLAY_FLAG_SKIPPED != 0;
         // Only a genuine recovery boot acts on the high-water. A
         // non-recovery graph (fresh WAL emitting hw=0) must not rewind a
         // log raft is legitimately growing — so we gate on `awaiting_replay`,
         // which `load_metadata` set iff we loaded a persisted durable index.
         if s.awaiting_replay {
+            // Judged against the pre-crash durable mark, before the
+            // resume below overwrites it with the high-water.
+            let hint = s.meta_persisted_durable;
+            if replay_lost(skipped, high_water, hint, s.durability_mode) {
+                enter_repairing(s, sys, high_water, hint);
+            }
             s.last_log_index = high_water;
             s.last_log_term = hw_term;
             record_tail_term(s, high_water, hw_term);
@@ -3516,7 +3648,13 @@ unsafe fn apply_admin_op(s: &mut Raft, op_code: u8, buf_ptr: *const u8, plen: us
                 return wire::ADMIN_STATUS_NOT_LEADER;
             }
             let target = buf[5];
-            if target == s.self_id || target as i8 == -1 {
+            // Only a current voter other than this leader can take over:
+            // a learner or an unknown id would accept TimeoutNow and
+            // campaign for nothing, leaving the group leaderless.
+            if target == s.self_id
+                || (target as usize) >= MAX_NODES
+                || !s.current_voters.contains(target)
+            {
                 return wire::ADMIN_STATUS_REJECTED;
             }
             s.pending_transfer_to = target;
@@ -3524,6 +3662,9 @@ unsafe fn apply_admin_op(s: &mut Raft, op_code: u8, buf_ptr: *const u8, plen: us
         }
         wire::ADMIN_OP_DURABILITY_MODE => {
             if plen < 6 {
+                return wire::ADMIN_STATUS_REJECTED;
+            }
+            if !matches!(buf[5], DUR_STRICT | DUR_GROUP_FSYNC | DUR_RELAXED) {
                 return wire::ADMIN_STATUS_REJECTED;
             }
             s.durability_mode = buf[5];
@@ -3656,10 +3797,15 @@ unsafe fn apply_admin_op(s: &mut Raft, op_code: u8, buf_ptr: *const u8, plen: us
             wire::ADMIN_STATUS_OK
         }
         wire::ADMIN_OP_SNAPSHOT => {
-            // We don't directly trigger the snapshot component here — the
-            // existing wal.compaction_signal path already drives it on
-            // segment rollover. This op is a no-op acknowledgement
-            // until the explicit-snapshot wire is added.
+            // A snapshot of this node's state, taken by durability at its
+            // WAL high-water like a rotation's. OK means the trigger is
+            // owed to durability, not that the snapshot has landed: a
+            // snapshot already in flight defers it, as it defers a
+            // rotation's.
+            if !s.snapshot_port_wired {
+                return wire::ADMIN_STATUS_UNSUPPORTED;
+            }
+            s.snapshot_owed = true;
             wire::ADMIN_STATUS_OK
         }
         _ => wire::ADMIN_STATUS_UNSUPPORTED,
@@ -3717,11 +3863,11 @@ unsafe fn flush_admin_applied(s: &mut Raft, sys: &SyscallTable) -> bool {
 /// `&SyscallTable` whose function pointers reach live kernel
 /// routines per the module ABI in `fluxor_abi`.
 unsafe fn emit_timeout_now_if_pending(s: &mut Raft, sys: &SyscallTable) {
-    if s.pending_transfer_to == 0 {
+    if s.pending_transfer_to == NO_TRANSFER {
         return;
     }
     if s.role != ROLE_LEADER {
-        s.pending_transfer_to = 0;
+        s.pending_transfer_to = NO_TRANSFER;
         return;
     }
     if s.out_rpc < 0 {
@@ -3739,7 +3885,7 @@ unsafe fn emit_timeout_now_if_pending(s: &mut Raft, sys: &SyscallTable) {
     // The transfer attempt is fire-and-forget; if the target doesn't
     // actually take over we keep being leader. The op_response was
     // already acked OK as soon as the local intent was recorded.
-    s.pending_transfer_to = 0;
+    s.pending_transfer_to = NO_TRANSFER;
     // Help the transfer succeed by stepping down to follower right
     // after the fire. This makes our re-election delay long enough
     // for the target to start its election first.
@@ -3773,8 +3919,59 @@ unsafe fn emit_timeout_now_if_pending(s: &mut Raft, sys: &SyscallTable) {
 /// The hold is only as long as the WAL takes to hand over its
 /// high-water — milliseconds — and is armed only where the recovery
 /// edge is wired (see `s.awaiting_replay`).
+///
+/// The repairing posture holds the same paths for a longer time: there
+/// the tip is known, but entries below the pre-crash durable mark that
+/// this node may have acknowledged are gone, so a ballot comparing logs
+/// from here can elect a leader missing a committed entry.
 fn replay_hold(s: &Raft) -> bool {
-    s.awaiting_replay
+    s.awaiting_replay || s.repairing
+}
+
+/// Enter the repairing posture after a recovery that lost entries.
+///
+/// # Safety
+///
+/// `sys` must reach live kernel routines per the module ABI.
+unsafe fn enter_repairing(s: &mut Raft, sys: &SyscallTable, high_water: Index, hint: Index) {
+    s.repairing = true;
+    s.repair_target = high_water.max(hint);
+    s.repair_leader_seen = false;
+    s.replay_lost_entries = hint.saturating_sub(high_water);
+    log_p(
+        sys,
+        1,
+        b"[raft] repairing p=",
+        s.partition_id,
+        (b" lost=", s.replay_lost_entries.min(u32::MAX as u64) as u32),
+        (b" target=", s.repair_target.min(u32::MAX as u64) as u32),
+    );
+}
+
+/// Leave the repairing posture once the current leader has verified this
+/// node's log up to `repair_target` and the WAL has fsynced it: from then
+/// on the log holds every entry this node acknowledged before the crash,
+/// as the leader's copy, so its ballots compare the log it promised.
+///
+/// # Safety
+///
+/// `sys` must reach live kernel routines per the module ABI.
+unsafe fn check_repaired(s: &mut Raft, sys: &SyscallTable) {
+    if !s.repairing || !s.repair_leader_seen || s.role != ROLE_FOLLOWER || s.leader_id < 0 {
+        return;
+    }
+    if s.local_durable_index.min(s.matched_index) < s.repair_target {
+        return;
+    }
+    s.repairing = false;
+    log_p(
+        sys,
+        2,
+        b"[raft] repaired p=",
+        s.partition_id,
+        (b" at=", s.repair_target.min(u32::MAX as u64) as u32),
+        (b"", 0),
+    );
 }
 
 /// # Safety
@@ -4067,6 +4264,13 @@ unsafe fn handle_append_entries(s: &mut Raft, sys: &SyscallTable, plen: u16, now
     s.leader_id = leader as i8;
     s.last_ae_ms = now;
     reset_election_deadline(s, now);
+    // A repairing node owes the first leader it hears everything that
+    // leader had committed: entries this node acknowledged before the
+    // crash may lie past its durable mark when replay skipped segments.
+    if s.repairing && !s.repair_leader_seen {
+        s.repair_leader_seen = true;
+        s.repair_target = s.repair_target.max(leader_commit);
+    }
 
     // Boot handshake gate — the follower half of the rule `step_leader`
     // already enforces (`!s.awaiting_replay`). Until the WAL hands us its
@@ -4981,8 +5185,12 @@ unsafe fn forward_tagged_proposals(s: &mut Raft, sys: &SyscallTable, now: u64) {
         return;
     }
     let target = forward_target(s);
-    let refuse = if s.frozen || s.strict_fallback {
+    let refuse = if s.meta_refused != META_REFUSED_NONE {
+        Some(wire::CLIENT_REJECT_NOT_LEADER)
+    } else if s.frozen || s.strict_fallback {
         Some(wire::CLIENT_REJECT_FALLBACK)
+    } else if s.wal_no_space && is_leader(s) {
+        Some(wire::CLIENT_REJECT_NO_SPACE)
     } else if target.is_none() {
         if s.no_leader_since_ms == 0 {
             s.no_leader_since_ms = now.max(1);
@@ -5285,6 +5493,8 @@ unsafe fn handle_proposal_forward_tagged(s: &mut Raft, sys: &SyscallTable, plen:
         wire::CLIENT_REJECT_NOT_LEADER
     } else if s.frozen || s.strict_fallback {
         wire::CLIENT_REJECT_FALLBACK
+    } else if s.wal_no_space {
+        wire::CLIENT_REJECT_NO_SPACE
     } else if body_len > PROPOSAL_BATCH_CAP {
         wire::CLIENT_REJECT_TOO_LARGE
     } else if s.flush_deferred
@@ -5376,57 +5586,102 @@ unsafe fn handle_proposal_forward(s: &mut Raft, sys: &SyscallTable, plen: u16, n
     }
 }
 
-unsafe fn drain_proposals(s: &mut Raft, sys: &SyscallTable, now: u64) {
-    // Admin freeze OR strict-fallback: drop every incoming proposal
-    // silently. The client path (codec → throttle) will
-    // not see any feedback, but the codec correlation rings time
-    // out on their own and the client eventually retries / surfaces an
-    // error. THAW (or a CP-proof recovery for strict_fallback)
-    // restores. The two counters are kept distinct in metrics so
-    // operators can tell admin-driven from CP-driven gating apart.
-    if s.frozen || s.strict_fallback {
-        let frozen = s.frozen;
-        for chan in [
-            s.in_proposals,
-            s.in_proposals_tagged,
-            s.in_proposals_partitioned,
-            s.in_proposals_partitioned_tagged,
-        ] {
-            if chan < 0 {
-                continue;
+/// Whether a replicated admin envelope (`ADMIN_MAGIC` + `[command_id]
+/// [op_code]...`) may still reach the log on a frozen or strict-fallback
+/// node. Freeze alone exempts every admin op: freeze gates client
+/// writes, and the THAW that lifts it rides this path. Strict fallback
+/// exempts only the ops that recover from it: THAW, dropping the voter
+/// that cannot be reached, and moving leadership elsewhere.
+fn admin_envelope_exempt(op_code: u8, strict_fallback: bool) -> bool {
+    !strict_fallback
+        || matches!(
+            op_code,
+            wire::ADMIN_OP_THAW | wire::ADMIN_OP_REMOVE_VOTER | wire::ADMIN_OP_TRANSFER_LEADER
+        )
+}
+
+/// The proposal drain on a frozen or strict-fallback leader. Nothing
+/// owed an answer goes unanswered:
+///
+/// - Tagged writes are refused `FALLBACK` through the forward ledger,
+///   exactly as a follower in the same state refuses them
+///   (`forward_tagged_proposals`).
+/// - Replicated admin envelopes that recover the node are appended
+///   (subject to the durability backpressure gates); the rest are
+///   refused `ADMIN_STATUS_FALLBACK` on `admin_applied`.
+/// - Untagged writes have no answer channel; they are dropped and
+///   counted, admin-driven (`proposals_dropped_frozen`) apart from
+///   CP-driven (`proposals_dropped_strict`).
+///
+/// Partitioned frames come from this slot's demuxed inboxes, never the
+/// shared channel, which carries sibling slots' frames too.
+///
+/// # Safety
+///
+/// Caller must hold an exclusive `&mut Raft` and supply a valid
+/// `&SyscallTable` per the module ABI.
+unsafe fn drain_proposals_gated(s: &mut Raft, sys: &SyscallTable, now: u64) {
+    forward_tagged_proposals(s, sys, now);
+    for partitioned in [false, true] {
+        for _ in 0..16 {
+            // A refusal is announced on `admin_applied` one at a time;
+            // with one still unannounced, leave the rest queued.
+            if !flush_admin_applied(s, sys) {
+                return;
             }
-            for _ in 0..16 {
-                let Some((msg_type, plen)) = wire_channels::next_msg(sys, chan, &mut s.msg_buf)
-                else {
-                    break;
-                };
-                // Replicable admin envelopes (ADMIN_MAGIC-prefixed) are
-                // exempt from the FREEZE gate: freeze blocks client
-                // writes, and the THAW that lifts it rides this
-                // very path — dropping it would make freeze permanent by
-                // construction. They arrive untagged only, and remain
-                // subject to the durability backpressure gates. The
-                // strict-fallback gate is not exempted: its recovery is a
-                // CP-proof refresh, not an admin entry.
-                if frozen
-                    && !s.strict_fallback
-                    && chan == s.in_proposals
-                    && msg_type == wire::MSG_CLIENT_PROPOSAL
-                    && plen >= 8
-                    && wire::has_admin_magic(&s.msg_buf[..plen as usize])
-                    && !s.flush_deferred
+            let pulled = if partitioned {
+                if s.in_proposals_partitioned < 0 {
+                    None
+                } else {
+                    s.inbox_prop_p.next(sys, &mut s.msg_buf)
+                }
+            } else if s.in_proposals < 0 {
+                None
+            } else {
+                wire_channels::next_msg(sys, s.in_proposals, &mut s.msg_buf)
+            };
+            let Some((msg_type, plen)) = pulled else {
+                break;
+            };
+            let pl = plen as usize;
+            // Admin envelopes arrive untagged on the direct channel only.
+            if !partitioned
+                && msg_type == wire::MSG_CLIENT_PROPOSAL
+                && pl >= 8 + 5
+                && wire::has_admin_magic(&s.msg_buf[..pl])
+            {
+                let command_id =
+                    u32::from_le_bytes([s.msg_buf[8], s.msg_buf[9], s.msg_buf[10], s.msg_buf[11]]);
+                let op_code = s.msg_buf[12];
+                if !admin_envelope_exempt(op_code, s.strict_fallback) {
+                    emit_admin_applied(s, sys, command_id, wire::ADMIN_STATUS_FALLBACK);
+                    continue;
+                }
+                if !s.flush_deferred
                     && s.last_log_index.saturating_sub(s.commit_index) < MAX_UNCOMMITTED_INFLIGHT
-                    && append_to_batch(s, sys, 0, plen as usize, 0, ORIGIN_LOCAL, now)
+                    && append_to_batch(s, sys, 0, pl, 0, ORIGIN_LOCAL, now)
                 {
                     continue;
                 }
-                if frozen {
-                    s.proposals_dropped_frozen = s.proposals_dropped_frozen.saturating_add(1);
-                } else {
-                    s.proposals_dropped_strict = s.proposals_dropped_strict.saturating_add(1);
-                }
+            }
+            if s.frozen {
+                s.proposals_dropped_frozen = s.proposals_dropped_frozen.saturating_add(1);
+            } else {
+                s.proposals_dropped_strict = s.proposals_dropped_strict.saturating_add(1);
             }
         }
+    }
+}
+
+unsafe fn drain_proposals(s: &mut Raft, sys: &SyscallTable, now: u64) {
+    if s.frozen || s.strict_fallback {
+        drain_proposals_gated(s, sys, now);
+        return;
+    }
+    // Out of disk: tagged writes are answered NO_SPACE; untagged ones,
+    // which cannot be answered, stay on their channels (backpressure).
+    if s.wal_no_space {
+        forward_tagged_proposals(s, sys, now);
         return;
     }
 
@@ -6056,18 +6311,13 @@ fn encode_meta_slot(buf: &mut [u8; META_SLOT_SIZE], rec: &MetaRecord) {
     buf[META_CRC_OFF..META_SLOT_SIZE].copy_from_slice(&sum.to_le_bytes());
 }
 
-/// Decode a slot record. `None` for anything that is not a complete,
-/// current-format, CRC-intact record — a torn write, a never-written
-/// slot, and a foreign file are all indistinguishable and all refused.
-fn decode_meta_slot(buf: &[u8]) -> Option<MetaRecord> {
-    if buf.len() < META_SLOT_SIZE {
-        return None;
+/// Classify a slot's `len` bytes (see [`SlotState`]).
+fn classify_meta_slot(buf: &[u8], len: usize) -> SlotState {
+    if len < META_SLOT_SIZE || buf.len() < META_SLOT_SIZE {
+        return SlotState::Damaged;
     }
     if u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) != META_MAGIC {
-        return None;
-    }
-    if u16::from_le_bytes([buf[4], buf[5]]) != META_FORMAT_ID {
-        return None;
+        return SlotState::Damaged;
     }
     let mut crc = Crc32c::new();
     crc.update(&buf[..META_CRC_OFF]);
@@ -6078,9 +6328,16 @@ fn decode_meta_slot(buf: &[u8]) -> Option<MetaRecord> {
         buf[META_CRC_OFF + 3],
     ]);
     if crc.finalize() != want {
-        return None;
+        return SlotState::Damaged;
     }
-    Some(MetaRecord {
+    let pad_zero = buf[6..8]
+        .iter()
+        .chain(&buf[44..META_CRC_OFF])
+        .all(|&b| b == 0);
+    if u16::from_le_bytes([buf[4], buf[5]]) != META_FORMAT_ID || !pad_zero {
+        return SlotState::Unknown;
+    }
+    SlotState::Valid(MetaRecord {
         generation: u64::from_le_bytes([
             buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
         ]),
@@ -6098,6 +6355,37 @@ fn decode_meta_slot(buf: &[u8]) -> Option<MetaRecord> {
             buf[36], buf[37], buf[38], buf[39], buf[40], buf[41], buf[42], buf[43],
         ]),
     })
+}
+
+/// Decide the boot load from both slots:
+/// - any `Unknown` refuses: the store was written by another build;
+/// - otherwise the highest valid generation is adopted;
+/// - two `Damaged` slots refuse: one slot is written at a time, so both
+///   bad is media damage, not a crash;
+/// - anything else (both absent, or one torn and one absent — a torn
+///   FIRST write, before which no vote was announced) is fresh.
+fn decide_meta(slots: &[SlotState; META_SLOTS]) -> MetaDecision {
+    if matches!(slots[0], SlotState::Unknown) {
+        return MetaDecision::Refuse(META_REFUSED_UNKNOWN_SLOT0);
+    }
+    if matches!(slots[1], SlotState::Unknown) {
+        return MetaDecision::Refuse(META_REFUSED_UNKNOWN_SLOT1);
+    }
+    let mut best: Option<(u8, MetaRecord)> = None;
+    for (i, st) in slots.iter().enumerate() {
+        if let SlotState::Valid(rec) = st {
+            if best.is_none_or(|(_, b)| rec.generation > b.generation) {
+                best = Some((i as u8, *rec));
+            }
+        }
+    }
+    if let Some((slot, rec)) = best {
+        return MetaDecision::Adopt(slot, rec);
+    }
+    if slots.iter().all(|st| matches!(st, SlotState::Damaged)) {
+        return MetaDecision::Refuse(META_REFUSED_DAMAGED);
+    }
+    MetaDecision::Fresh
 }
 
 /// Build the metadata path. When `root` is set, emit a ROOT-level 8.3
@@ -6233,9 +6521,17 @@ unsafe fn load_metadata(s: &mut Raft, sys: &SyscallTable) -> bool {
             if later(file) {
                 return true;
             }
-            if file < 0 {
+            if file == answer::NOT_FOUND {
+                s.ml_slots[slot as usize] = SlotState::Absent;
                 s.ml_slot += 1;
                 continue;
+            }
+            if file < 0 {
+                // Neither a descriptor nor "absent": nothing is known
+                // about this slot, so the load holds rather than boot
+                // fresh over a record it could not open.
+                meta_load_held(s, sys, b"[raft] meta open held rc=", file);
+                return true;
             }
             s.ml_file = file;
             s.ml_got = 0;
@@ -6261,32 +6557,38 @@ unsafe fn load_metadata(s: &mut Raft, sys: &SyscallTable) -> bool {
             0,
         );
         s.ml_file = -1;
+        if let Io::Fail(rc) = io {
+            // A failed read says nothing about the bytes: reopen and read
+            // this slot again on a later step.
+            meta_load_held(s, sys, b"[raft] meta read held rc=", rc);
+            return true;
+        }
+        s.ml_slots[slot as usize] = classify_meta_slot(&s.ml_buf, got);
         s.ml_slot += 1;
-        if io != Io::Done {
-            continue;
-        }
-        if let Some(rec) = decode_meta_slot(&s.ml_buf) {
-            let best_gen = s.ml_best.map_or(0, |(_, r)| r.generation);
-            if rec.generation > best_gen {
-                s.ml_best = Some((slot, rec));
-            }
-        }
     }
 
-    let rec = match s.ml_best {
-        Some((slot, rec)) => {
+    let rec = match decide_meta(&s.ml_slots) {
+        MetaDecision::Adopt(slot, rec) => {
+            s.ml_best = Some((slot, rec));
             s.meta_slot = slot;
             s.meta_generation = rec.generation;
             s.meta_last = Some(rec);
             rec
         }
-        None => {
+        MetaDecision::Refuse(reason) => {
+            refuse_meta(s, sys, reason);
+            return false;
+        }
+        MetaDecision::Fresh => {
             s.ml_phase = ML_FLAT;
-            match load_flat_metadata(s, sys, root) {
-                FlatLoad::Retry => return true,
-                FlatLoad::None => return false,
-                FlatLoad::Record(rec) => rec,
-            }
+            return match legacy_flat_present(s, sys, root) {
+                None => true,
+                Some(true) => {
+                    refuse_meta(s, sys, META_REFUSED_FLAT);
+                    false
+                }
+                Some(false) => false,
+            };
         }
     };
 
@@ -6341,102 +6643,140 @@ unsafe fn load_metadata(s: &mut Raft, sys: &SyscallTable) -> bool {
     false // resolved (loaded or empty) — no retry needed
 }
 
-/// Outcome of the flat-record read.
-enum FlatLoad {
-    /// Not answered yet — the caller retries on a later step.
-    Retry,
-    /// No flat record: a fresh deploy, or a store already holding
-    /// slot records.
-    None,
-    Record(MetaRecord),
-}
-
-/// Read a flat record, resumably (the open and the read are re-asked
-/// until answered). Called only when neither slot validates, so a store
-/// holding this shape yields its term and vote instead of the node
-/// starting fresh.
-///
-/// The record's log fields pair a durable index with the volatile tip
-/// term, so they do not describe one entry and no claim about the log
-/// can rest on them: the returned record carries a zero log position and
-/// the WAL's replayed high-water is the only thing that resumes the tip.
+/// Whether a legacy flat record (`RAFT<pppp>.MET` / `<meta_dir>/meta`)
+/// exists beside no slot: `Some(true)` present, `Some(false)` absent,
+/// `None` not answered yet (the caller retries). Only its existence is
+/// asked; this build has no decode path for it.
 ///
 /// # Safety
 ///
 /// Caller must hold an exclusive `&mut Raft` and supply a valid
 /// `&SyscallTable` per the module ABI.
-unsafe fn load_flat_metadata(s: &mut Raft, sys: &SyscallTable, root: bool) -> FlatLoad {
-    if s.ml_file < 0 {
-        let (mut path, plen) = build_meta_path_ex(s.partition_id, root, &s.meta_dir);
-        let file = (sys.provider_call)(
-            -1,
-            FS_OPEN,
-            path.as_mut_ptr(),
-            plen,
-            core::ptr::null_mut(),
-            0,
-        );
-        if later(file) {
-            return FlatLoad::Retry;
-        }
-        if file < 0 {
-            return FlatLoad::None;
-        }
-        s.ml_file = file;
-        s.ml_got = 0;
-    }
-    let mut got = s.ml_got as usize;
-    let io = fs_step::read_into(
-        sys.provider_call,
-        s.ml_file,
-        s.ml_buf.as_mut_ptr(),
-        META_FLAT_SIZE,
-        &mut got,
+unsafe fn legacy_flat_present(s: &mut Raft, sys: &SyscallTable, root: bool) -> Option<bool> {
+    let (mut path, plen) = build_meta_path_ex(s.partition_id, root, &s.meta_dir);
+    let file = (sys.provider_call)(
+        -1,
+        FS_OPEN,
+        path.as_mut_ptr(),
+        plen,
+        core::ptr::null_mut(),
+        0,
     );
-    s.ml_got = got as u8;
-    if io == Io::Later {
-        return FlatLoad::Retry;
+    if later(file) {
+        return None;
+    }
+    if file == answer::NOT_FOUND {
+        return Some(false);
+    }
+    if file < 0 {
+        meta_load_held(s, sys, b"[raft] meta open held rc=", file);
+        return None;
     }
     (sys.provider_call)(
-        s.ml_file,
+        file,
         FS_CLOSE,
         core::ptr::null_mut(),
         0,
         core::ptr::null_mut(),
         0,
     );
-    s.ml_file = -1;
-    // A failed read is not a record: every negative answer other than
-    // "not yet" leaves nothing to interpret.
-    let n = if matches!(io, Io::Fail(_)) { 0 } else { got };
-    let buf = s.ml_buf;
-    // The flat shape has exactly two defined lengths: 25 bytes without
-    // the voter-set trailer, or the full 28 with it. Nothing checksums
-    // this record, so a length the format never writes is not a record
-    // to interpret — it is the residue of a write that failed partway,
-    // and its term and vote may be ones the writer went on to refuse.
-    // Refuse the whole thing rather than adopt fields that happen to
-    // look complete.
-    if n != META_FLAT_MIN && n != META_FLAT_SIZE {
-        if n > 0 {
-            dev_log(sys, 2, b"[raft] meta flat partial".as_ptr(), 24);
-        }
-        return FlatLoad::None;
+    Some(true)
+}
+
+/// Log, once per boot, that the load is holding on an inconclusive
+/// answer `rc`.
+///
+/// # Safety
+///
+/// `sys` must reach live kernel routines per the module ABI.
+unsafe fn meta_load_held(s: &mut Raft, sys: &SyscallTable, msg: &[u8], rc: i32) {
+    if s.ml_held_logged {
+        return;
     }
-    let has_voters = n == META_FLAT_SIZE && buf[25] != 0;
-    dev_log(sys, 3, b"[raft] meta flat".as_ptr(), 16);
-    FlatLoad::Record(MetaRecord {
-        generation: 0,
-        term: u64::from_le_bytes([
-            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-        ]),
-        voted_for: buf[8] as i8,
-        durable_index: 0,
-        durable_term: 0,
-        current_voters: if has_voters { buf[25] } else { 0 },
-        joint_voters: if has_voters { buf[26] } else { 0 },
-        joint_active: has_voters && buf[27] != 0,
-    })
+    s.ml_held_logged = true;
+    log_p(
+        sys,
+        2,
+        msg,
+        s.partition_id,
+        (b" rc=", rc.unsigned_abs()),
+        (b"", 0),
+    );
+}
+
+/// Enter `meta_refused` with `reason`: one log line naming it. Nothing
+/// is adopted and nothing will be written.
+///
+/// # Safety
+///
+/// `sys` must reach live kernel routines per the module ABI.
+unsafe fn refuse_meta(s: &mut Raft, sys: &SyscallTable, reason: u8) {
+    s.meta_refused = reason;
+    s.ml_best = None;
+    log_p(
+        sys,
+        1,
+        b"[raft] meta refused p=",
+        s.partition_id,
+        (b" reason=", reason as u32),
+        (b"", 0),
+    );
+}
+
+/// One step of a slot that refused to boot on its metadata. It takes no
+/// part in the group: no votes, no campaigns, no appends, no persists.
+/// It keeps draining its inboxes so it holds no shared channel its
+/// sibling slots read, and answers what is owed an answer: a tagged
+/// write `NOT_LEADER` (another node can take it), an admin op
+/// `ADMIN_STATUS_NOT_LEADER`. Everything else is discarded and counted.
+///
+/// # Safety
+///
+/// Caller must hold an exclusive `&mut Raft` and supply a valid
+/// `&SyscallTable` per the module ABI.
+unsafe fn step_meta_refused(s: &mut Raft, sys: &SyscallTable, now: u64) {
+    forward_tagged_proposals(s, sys, now);
+    for _ in 0..inbox::INBOX_DEPTH {
+        if !flush_admin_applied(s, sys) {
+            break;
+        }
+        let Some((msg_type, plen)) = s.inbox_admin.next(sys, &mut s.msg_buf) else {
+            break;
+        };
+        if msg_type == wire::MSG_ADMIN_COMMAND && plen as usize >= 5 {
+            let command_id =
+                u32::from_le_bytes([s.msg_buf[0], s.msg_buf[1], s.msg_buf[2], s.msg_buf[3]]);
+            emit_admin_applied(s, sys, command_id, wire::ADMIN_STATUS_NOT_LEADER);
+        }
+    }
+    let mut dropped = 0u32;
+    for _ in 0..inbox::INBOX_DEPTH {
+        let mut any = false;
+        for ib in [
+            &mut s.inbox_rpc,
+            &mut s.inbox_fwd,
+            &mut s.inbox_prop_p,
+            &mut s.inbox_flushed,
+            &mut s.inbox_replay,
+            &mut s.inbox_snap,
+        ] {
+            if ib.next(sys, &mut s.msg_buf).is_some() {
+                any = true;
+                dropped += 1;
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    if s.in_proposals >= 0 {
+        while dropped < 64 && wire_channels::next_msg(sys, s.in_proposals, &mut s.msg_buf).is_some()
+        {
+            dropped += 1;
+        }
+    }
+    s.meta_refused_drops = s.meta_refused_drops.wrapping_add(dropped);
+    emit_metrics(s, sys, now);
 }
 
 /// Hard-failure accounting for a metadata persist: counter, one-shot
@@ -6618,7 +6958,7 @@ unsafe fn publish_meta_name(
 /// bytes in a file that already has that size and that cluster chain.
 ///
 /// The neutral record written into a fresh slot is all zeroes: the
-/// magic check in `decode_meta_slot` rejects it, so a slot in this
+/// magic check in `classify_meta_slot` rejects it, so a slot in this
 /// state is "nothing yet" to recovery rather than a competing record.
 /// An existing slot is READ first and left alone if it is already full
 /// size — an upgrading node must not have its recovered state zeroed.
@@ -6947,6 +7287,11 @@ unsafe fn persist_record(
 ) -> PersistOutcome {
     if s.persist_meta == 0 {
         return PersistOutcome::Persisted;
+    }
+    // A refused slot writes nothing: the next generation would land in
+    // the other slot and overwrite the record that refused the boot.
+    if s.meta_refused != META_REFUSED_NONE {
+        return PersistOutcome::Transient;
     }
     s.meta_fs_step = true;
     let want = meta_record_now(s, term, voted_for);
@@ -7602,15 +7947,29 @@ unsafe fn emit_metrics(s: &mut Raft, sys: &SyscallTable, now: u64) {
     // A node holding an unacknowledged truncation NACKs every
     // AppendEntries, so it is not carrying replication and must not
     // advertise that it is.
-    let raft_ready = (!s.awaiting_replay
+    let raft_ready = (s.meta_refused == META_REFUSED_NONE
+        && !s.awaiting_replay
         && !s.meta_load_pending
         && !s.truncate_pending
+        && !s.repairing
         && (s.role == ROLE_LEADER || s.leader_id >= 0)) as i64;
-    let samples: [(u16, u8, i64); 27] = [
+    let samples: [(u16, u8, i64); 30] = [
         // RAFT_READY leads the array: the emit loop stops at a full
         // metrics channel, so readiness must be the last casualty under
         // backpressure, not the first.
         (wire::metric_ids::RAFT_READY, kg, raft_ready),
+        // Why not ready, when raft is the reason (`wire::RAFT_HOLD_*`).
+        (
+            wire::metric_ids::RAFT_HOLD_REASON,
+            kg,
+            if s.meta_refused != META_REFUSED_NONE {
+                wire::RAFT_HOLD_META as i64
+            } else if s.repairing {
+                wire::RAFT_HOLD_REPAIRING as i64
+            } else {
+                wire::RAFT_HOLD_NONE as i64
+            },
+        ),
         (
             wire::metric_ids::RAFT_LAST_LOG_INDEX,
             kg,
@@ -7698,6 +8057,12 @@ unsafe fn emit_metrics(s: &mut Raft, sys: &SyscallTable, now: u64) {
             wire::metric_ids::RAFT_AE_NONCONTIGUOUS,
             kc,
             s.ae_noncontiguous as i64,
+        ),
+        (wire::metric_ids::RAFT_REPAIRING, kg, s.repairing as i64),
+        (
+            wire::metric_ids::RAFT_REPLAY_LOST_ENTRIES,
+            kg,
+            s.replay_lost_entries as i64,
         ),
         (
             wire::metric_ids::RAFT_AE_UNVERIFIED,

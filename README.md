@@ -155,7 +155,7 @@ It provides `build_tagged_proposal`, `InflightTable`,
 | `consensus` (apply) | Strict commit-order delivery, snapshot reset, per-entry fan-out: working. |
 | `durability` (snapshot) | Manifest handling, chunked install/export, follower catch-up: working. |
 | `admission` | Fresh→Cached→Stale proof ladder, strict-fallback transitions, read permits: working. |
-| `operations` (admin) | `FREEZE`, `THAW`, `TRANSFER_LEADER`, `DURABILITY_MODE`, `SNAPSHOT_TRIGGER` route through. `ADD/REMOVE_VOTER` returns `ADMIN_STATUS_UNSUPPORTED`: the joint-consensus state machine exists, but the durability ledger does not yet enforce union quorum during the joint phase, so the gate stays closed. See [`docs/architecture/lifecycle.md`](docs/architecture/lifecycle.md#membership-changes-and-joint-consensus). |
+| `operations` (admin) | `FREEZE`, `THAW`, `TRANSFER_LEADER`, `DURABILITY_MODE` and `SNAPSHOT_TRIGGER` route through. `ADD/REMOVE_VOTER` and `ADD/REMOVE_LEARNER` run joint consensus with union quorum enforced during the joint phase. See [`docs/architecture/lifecycle.md`](docs/architecture/lifecycle.md#membership-changes-and-joint-consensus). |
 | `partition_router` | FNV-1a partition routing; 2-partition graphs working. N-partition and per-partition admin are in flight. |
 | `control_plane` | Emits a synthetic proof on a fixed schedule; a production control-plane feed is the next milestone. |
 | Telemetry | `/readyz`, `/why`, `/metrics` served per node by `operations`; per-component step histograms in place. The export is binary; `clustor-scrape` decodes it. |

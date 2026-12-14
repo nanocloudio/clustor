@@ -82,8 +82,8 @@ use super::ExchangeOutbox;
 use super::{dev_log, dev_millis, dev_report_step_effect, step_effect};
 use super::{http_admin, telemetry, wire, wire_channels};
 
-/// Bound on the small cached envelopes — `/readyz` and `/why` carry a
-/// single status byte, so 1 KiB is ample.
+/// Bound on the small cached envelopes — `/readyz` carries one status
+/// byte and `/why` `wire::WHY_LEN` bytes, so 1 KiB is ample.
 const ENVELOPE_CACHE: usize = 1024;
 
 /// Slack the `/metrics` cache keeps above the telemetry export cap.
@@ -99,6 +99,15 @@ pub const METRICS_CACHE: usize = telemetry::SAFE_EXPORT_MAX + METRICS_CACHE_SLAC
 // Sized above wave's default working set so phase handoff and an
 // operational probe cannot exhaust the mapping space during a burst.
 const HTTP_INFLIGHT: usize = 64;
+
+/// `POST /admin/<op>` exchanges held for their outcome at once. A request
+/// past them is answered 503 before its command is routed, so no op ever
+/// runs without someone to tell.
+const ADMIN_INFLIGHT: usize = 8;
+
+/// How long an admin exchange waits for its outcome before it is answered
+/// 504 "outcome unknown": the op may still apply.
+const ADMIN_TIMEOUT_MS: u64 = 5_000;
 
 /// Content type stamped on every answer this component produces.
 const CT_TEXT: &[u8] = b"text/plain";
@@ -210,6 +219,28 @@ impl CorrSlot {
     }
 }
 
+/// A `POST /admin/<op>` exchange waiting for its command's outcome,
+/// keyed on the admin sequence stamped as the envelope's conn id.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct AdminSlot {
+    seq: u16,
+    live: bool,
+    started_ms: u64,
+    id: ExchangeId,
+}
+
+impl AdminSlot {
+    const fn empty() -> Self {
+        Self {
+            seq: 0,
+            live: false,
+            started_ms: 0,
+            id: ExchangeId::NONE,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct IndexSlot {
@@ -286,9 +317,11 @@ pub struct Http {
     resp_frame: [u8; RECORD_MAX],
     outbox: ExchangeOutbox,
 
-    /// Sequence stamped as the breadcrumb on HTTP-origin admin
-    /// envelopes (`[conn_id:u16 LE]`); the exchange id is opaque.
+    /// Sequence stamped as the conn id of HTTP-origin admin envelopes
+    /// (`[conn_id:u16 LE]`); the admin component answers on it, and
+    /// `admin_slots` maps it back to the waiting exchange.
     admin_seq: u16,
+    admin_slots: [AdminSlot; ADMIN_INFLIGHT],
 
     requests_handled: u32,
     requests_404: u32,
@@ -346,6 +379,7 @@ pub unsafe fn init(h: &mut Http) {
     h.awaiting = [AwaitBody::empty(); REQ_SLOTS];
     h.outbox = ExchangeOutbox::new();
     h.admin_seq = 0;
+    h.admin_slots = [AdminSlot::empty(); ADMIN_INFLIGHT];
     h.bodies_refused = 0;
     h.records_unmatched = 0;
     h.requests_handled = 0;
@@ -630,14 +664,12 @@ fn forget_exchange(h: &mut Http, id: ExchangeId) {
 /// the http component never sees the telemetry struct itself. A
 /// scrape answers from whatever the last tick cached, whole, in one
 /// record.
-pub fn cache_export(h: &mut Http, ready: bool, timing_pause: u8, export: &[u8]) {
+pub fn cache_export(h: &mut Http, ready: bool, why: &[u8; wire::WHY_LEN], export: &[u8]) {
     h.readyz_buf[0] = ready as u8;
     h.readyz_len = 1;
-    // `/why` payload: [version:1][timing_pause_reason] — mirrors the
-    // MSG_WHY wire form (see telemetry.rs).
-    h.why_buf[0] = 1;
-    h.why_buf[1] = timing_pause;
-    h.why_len = 2;
+    // `/why` payload: the MSG_WHY wire form (`telemetry::why_body`).
+    h.why_buf[..wire::WHY_LEN].copy_from_slice(why);
+    h.why_len = wire::WHY_LEN as u16;
     let len = export.len().min(METRICS_CACHE);
     if len > 0 {
         h.metrics_buf[..len].copy_from_slice(&export[..len]);
@@ -696,6 +728,9 @@ unsafe fn drain_proposal_assignments(h: &mut Http, sys: &SyscallTable) {
                         finish(h, sys, id, 504, b"proposal outcome unknown");
                     }
                     wire::CLIENT_REJECT_TOO_LARGE => finish(h, sys, id, 413, b"proposal too large"),
+                    wire::CLIENT_REJECT_NO_SPACE => {
+                        finish(h, sys, id, 507, b"leader out of disk space")
+                    }
                     _ => finish(h, sys, id, 503, b"proposal refused"),
                 }
             }
@@ -838,6 +873,16 @@ pub unsafe fn next_applied(h: &mut Http, sys: &SyscallTable) -> Feedback {
 /// Caller must hold an exclusive `&mut Http` and a valid
 /// `&SyscallTable` per the module ABI.
 pub unsafe fn expire_step(h: &mut Http, sys: &SyscallTable, now: u64) {
+    if let Some(pos) = h
+        .admin_slots
+        .iter()
+        .position(|a| a.live && now.wrapping_sub(a.started_ms) >= ADMIN_TIMEOUT_MS)
+    {
+        let id = h.admin_slots[pos].id;
+        h.admin_slots[pos] = AdminSlot::empty();
+        finish(h, sys, id, 504, b"admin outcome unknown");
+        return;
+    }
     if let Some(pos) = h.correlations.iter().position(|slot| {
         slot.correlation_id != 0 && now.wrapping_sub(slot.started_ms) >= HTTP_PROPOSAL_TIMEOUT_MS
     }) {
@@ -956,13 +1001,16 @@ pub unsafe fn on_request(
 
     // POST /admin/<op> — staged for admission through rbac like every
     // admin command; the dispatch table routes the envelope and calls
-    // [`finish_admin`] with the verdict. 202 means the command reached
-    // the admin component, not that the op succeeded: its real status
-    // answers on the module's `responses` port, which HTTP does not
-    // surface.
+    // [`finish_admin`] with the verdict, and the command's outcome
+    // answers the exchange later ([`on_admin_answer`]).
     if method == eh::method::POST && path.starts_with(b"/admin/") {
         let op_name = &path[b"/admin/".len()..];
         let out = match http_admin::admin_op_code(op_name) {
+            Some(_) if !h.admin_slots.iter().any(|a| !a.live) => {
+                h.admin_dropped = h.admin_dropped.saturating_add(1);
+                finish(h, sys, id, 503, b"admin busy");
+                ReqOut::Done
+            }
             Some(op_code) => {
                 if !http_admin::admin_body_fits(body.len()) {
                     h.admin_dropped = h.admin_dropped.saturating_add(1);
@@ -972,9 +1020,8 @@ pub unsafe fn on_request(
                     // The admin envelope keeps its wire form
                     // (`[conn_id:u16 LE][op_code][body]`); for an
                     // HTTP-origin command the conn id is this
-                    // surface's admin sequence, a log breadcrumb and
-                    // never a reply route — the answer correlates on
-                    // the exchange id held by the caller.
+                    // surface's admin sequence, which the admin
+                    // component's answer comes back on.
                     h.admin_seq = h.admin_seq.wrapping_add(1);
                     h.admin_env[..2].copy_from_slice(&h.admin_seq.to_le_bytes());
                     h.admin_env[2] = op_code;
@@ -1003,8 +1050,8 @@ pub unsafe fn on_request(
         let status = if ready_byte != 0 { 200 } else { 503 };
         finish(h, sys, id, status, &[ready_byte]);
     } else if path == b"/why" {
-        let mut body = [0u8; 2];
-        let n = h.why_len as usize;
+        let mut body = [0u8; wire::WHY_LEN];
+        let n = (h.why_len as usize).min(wire::WHY_LEN);
         body[..n].copy_from_slice(&h.why_buf[..n]);
         finish(h, sys, id, 200, &body[..n]);
     } else if path == b"/metrics" {
@@ -1024,9 +1071,22 @@ pub unsafe fn on_request(
     ReqOut::Done
 }
 
-/// Complete a `POST /admin/<op>` request after the dispatch table has
-/// run the rbac → admin route: 202 when the envelope was authorized
-/// and delivered, 403 otherwise.
+/// What the dispatch table learned routing a `POST /admin/<op>` command.
+#[derive(Clone, Copy)]
+pub struct AdminAdmission {
+    pub op_code: u8,
+    /// rbac admitted it.
+    pub authorized: bool,
+    /// The graph routes the admin component's outcomes back
+    /// (`admin::outcomes_observable`).
+    pub observable: bool,
+}
+
+/// Continue a `POST /admin/<op>` request after the dispatch table has
+/// run the rbac → admin route. Unauthorized: 403. Authorized: the
+/// exchange waits for the command's outcome ([`on_admin_answer`]), or,
+/// when the graph does not route outcomes back (`observable` false), is
+/// answered 202 at once.
 ///
 /// # Safety
 ///
@@ -1036,23 +1096,73 @@ pub unsafe fn finish_admin(
     h: &mut Http,
     sys: &SyscallTable,
     id: ExchangeId,
-    op_code: u8,
-    authorized: bool,
+    admission: AdminAdmission,
+    now: u64,
 ) {
-    if authorized {
-        // Routing-decision signal, paired with `[admin] op=N
-        // conn_id=M` on the admin side: the only external proof the
-        // POST actually reached the admin path, since the 202 below
-        // fires immediately and unlike the client-proposal path (see
-        // `CorrSlot`) admin ops have no async reply to observe
-        // instead.
-        let mut log = [0u8; 48];
-        let n = format_admin_route_log(&mut log, op_code, h.admin_seq);
-        dev_log(sys, 3, log.as_ptr(), n);
-        finish(h, sys, id, 202, b"accepted");
-    } else {
+    let AdminAdmission {
+        op_code,
+        authorized,
+        observable,
+    } = admission;
+    if !authorized {
         h.admin_dropped = h.admin_dropped.saturating_add(1);
         finish(h, sys, id, 403, b"forbidden");
+        return;
+    }
+    // Routing-decision signal, paired with `[admin] op=N conn_id=M`
+    // on the admin side.
+    let mut log = [0u8; 48];
+    let n = format_admin_route_log(&mut log, op_code, h.admin_seq);
+    dev_log(sys, 3, log.as_ptr(), n);
+    if !observable {
+        finish(h, sys, id, 202, b"accepted; outcome not routed back");
+        return;
+    }
+    // `on_request` refused the request when no slot was free, and
+    // nothing took one in between.
+    let seq = h.admin_seq;
+    match h.admin_slots.iter_mut().find(|a| !a.live) {
+        Some(slot) => {
+            *slot = AdminSlot {
+                seq,
+                live: true,
+                started_ms: now,
+                id,
+            };
+        }
+        None => finish(h, sys, id, 202, b"accepted; outcome not tracked"),
+    }
+}
+
+/// Answer the admin exchange waiting on `seq` with its command's outcome
+/// (`ADMIN_STATUS_*`). An answer for no waiting exchange (it already
+/// timed out) is dropped. The dispatch table gates the call on
+/// [`ready_to_answer`].
+///
+/// # Safety
+///
+/// Caller must hold an exclusive `&mut Http` and a valid
+/// `&SyscallTable` per the module ABI.
+pub unsafe fn on_admin_answer(h: &mut Http, sys: &SyscallTable, seq: u16, status: u8) {
+    let Some(pos) = h.admin_slots.iter().position(|a| a.live && a.seq == seq) else {
+        return;
+    };
+    let id = h.admin_slots[pos].id;
+    h.admin_slots[pos] = AdminSlot::empty();
+    let (code, body) = admin_http_status(status);
+    finish(h, sys, id, code, body);
+}
+
+/// The HTTP answer for an admin command's outcome.
+pub fn admin_http_status(status: u8) -> (u16, &'static [u8]) {
+    match status {
+        wire::ADMIN_STATUS_OK => (200, b"ok"),
+        wire::ADMIN_STATUS_DUPLICATE => (200, b"duplicate of the previous command"),
+        wire::ADMIN_STATUS_REJECTED => (409, b"rejected"),
+        wire::ADMIN_STATUS_UNSUPPORTED => (501, b"unsupported"),
+        wire::ADMIN_STATUS_NOT_LEADER => (421, b"not leader"),
+        wire::ADMIN_STATUS_FALLBACK => (503, b"refused: frozen or strict fallback"),
+        _ => (500, b"unknown admin status"),
     }
 }
 

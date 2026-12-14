@@ -68,13 +68,15 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | Cap | Symbol | Source | Value | Reason |
 |---|---|---|---|---|
 | Snapshot chunk per channel frame | `MAX_CHUNK_BODY` | modules/app/durability/snapshot.rs | 4096 | Wire pacing: one install-transfer chunk per frame; totals are unbounded because the stream is chunked. |
-| Retention-floor table (distinct kpg ids) | `RETENTION_FLOOR_SLOTS` | modules/app/durability/wal.rs | 32 | Fail-closed: a floor arriving for a kpg the table cannot hold sets a sticky flag, and while it is set the lowest floor answers 0, so compaction retires nothing. Evicting a slot instead would widen the compaction window past a live floor. Recovery is an operator restart with a larger table. |
+| Retention-floor table (distinct kpg ids) | `RETENTION_FLOOR_SLOTS` | modules/app/durability/wal.rs | 64 | Fail-closed: the compile-time ceiling of the table; the `floor_slots` param (default `FLOOR_SLOTS_DEFAULT` = 32) picks how many are used. A floor arriving for a kpg the table cannot hold sets the overflow latch, and while it is set the lowest floor answers 0, so compaction retires nothing. Evicting a slot instead would widen the compaction window past a live floor. The latch clears itself once a whole `floor_republish_ms` passes with no floor going unrecorded; publishers release floors with `u64::MAX` (`FLOOR_RELEASE`). |
+| Floor republish period default | `FLOOR_REPUBLISH_MS_DEFAULT` | modules/app/durability/wal.rs | — | Semantic; typed value 5000 (`u16`, ms). Default of `floor_republish_ms`, the period within which every floor publisher re-sends its floor; an overflowed table settles after one such period with nothing unrecorded. |
 | Command body through the replica facade | `MAX_COMMAND_BYTES` | modules/common/replica_facade.rs | 4096 | Policy: clustor orders metadata, not bulk; larger bodies are refused with `ProposeError::CommandTooLarge` (see interaction note below). |
 | WAL entry body | `MAX_ENTRY_BODY` | modules/common/wal_frame.rs | 2048 | Frame contract: an oversize AppendEntries entry is refused as structurally invalid, and replay treats a larger length as a torn frame. |
 | Channel envelope payload | `MAX_PAYLOAD` | modules/common/wire.rs | — | The envelope's u16 length field caps payloads at 0xFFFF; every encoder refuses rather than truncates. |
 | Replicas per partition | `MAX_NODES` | modules/common/types.rs | 7 | Topology policy: `voter_count` is clamped at init and higher replica ids are dropped. |
 | Partition Raft Groups per `consensus` instance | `K_MAX` | modules/app/consensus/mod.rs | 64 | Capacity: compile-time slot array bound. Hosting K groups in one instance keeps the graph's edge count independent of K; the live count comes from the `partitions` param, clamped to `1..=K_MAX` and held in `active_slots`. A graph asking for more gets the ceiling rather than a silent misroute. Slot state is allocated at `K_MAX` whatever `active_slots` is, so the module-state cost is paid unconditionally and is what bounds this number, not the port budget. |
 | Partition Raft Groups per `durability` instance | `K_MAX` | modules/app/durability/mod.rs | 64 | Capacity: mirrors the `consensus` ceiling, and must — a K>1 engine wired to K separate durability instances multiplies edges just the same. Each slot carries a full `wal::Wal`, so `WAL_FOOTPRINT_BUDGET` is a PER-SLOT figure and the module's state is K multiples of it. |
+| Partition ids a root-layout store names | `ROOT_LAYOUT_PARTITIONS` | modules/common/types.rs | 16 | Semantic: `root_path = 1` names files by one hex digit of partition id, so ids 16 and above would collide with 0..15. Refused at construction (a hosted range reaching past 15) and at runtime activation (logged, counted in `slot_activations_refused`), never a collision. The directory layout (`root_path = 0`) names four hex digits and is unbounded here. Widening the root names is a format change scheduled with the store-name unification (`rfc_upgrade_compat.md` §6 F3). |
 | Queued frames per slot inbox | `INBOX_DEPTH` | modules/common/frame_inbox.rs | 16 | Backpressure, not loss: the demux holds an unplaceable frame in its per-channel `carry` and stops draining that channel until the inbox has room, so pressure propagates upstream instead of dropping a frame. Components drain up to 16 frames per step, so a full inbox is one step's work. |
 | Per-module frame arena | `ARENA_BYTES` | modules/app/consensus/mod.rs | — | Capacity; typed value 262144 (`256 * 1024`, `u32`). Backs the per-slot inboxes so queued frames cost heap in proportion to what is actually in flight, rather than `K * INBOX_DEPTH * MAX_FRAME` of fixed module state. Exhaustion is backpressure — the demux keeps holding the frame and retries — and is counted in `arena_exhausted`. Without the arena export the kernel grants no heap and every push fails closed. |
 | Per-module frame arena | `ARENA_BYTES` | modules/app/durability/mod.rs | — | Capacity; typed value 262144. Same role and exhaustion contract as the `consensus` arena. |
@@ -117,6 +119,11 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | Peer/client connection staging | `BUF_SIZE` | modules/app/peer_router/mod.rs | 8192 | Shape: per-connection staging, pinned to fluxor's `CHANNEL_BUFFER_SIZE` — nothing larger can transit a channel. Undersizing this drops frames silently at every hop (`channel_read_msg` discards oversized payloads, encoders return 0): followers wedge on the replication path and clients time out on the response path. |
 | `/metrics` export staging | `EXPORT_BUF_LEN` | modules/app/operations/telemetry.rs | 8192 | Capacity: one full channel ring. `SAFE_EXPORT_MAX` is the byte budget actually applied when building the payload, so an export always fits one atomic frame. |
 | WAL replay-complete handshake attempts | `REPLAY_REEMIT_MAX_ATTEMPTS` | modules/app/durability/wal.rs | — | Semantic; typed value 256. `MSG_WAL_REPLAY_COMPLETE` is re-emitted on a cadence rather than once, because a lone message written before raft's first pump can be missed across the SPSC bridge. raft ignores duplicates, so re-emission is idempotent — but after the last attempt the handshake stops, and a raft that still has not consumed it stays `awaiting_replay` with proposal intake wedged. |
+| Disk reserve floor | `RESERVE_FLOOR_BYTES` | modules/app/durability/wal_reserve.rs | — | Semantic; typed value `1 << 20` (1 MiB). The smallest reserve made; the size is `max(disk_reserve_bytes, floor, 2 × last snapshot body)`. A snapshot larger than the reserve in place is logged (`[wal] reserve below snapshot`): the next disk-full recovery may not have room for it. |
+| Released-reserve wait | `REMAKE_AFTER_MS` | modules/app/durability/wal_reserve.rs | — | Semantic; typed value 10 000 (`u64`, ms). After a disk-full release the reserve is made again once a snapshot lands, or after this long without one (nothing new to snapshot: compaction already freed what it can). Appends stay held until it is back. |
+| Disk-full snapshot re-trigger | `TRIGGER_MS` | modules/app/durability/wal_reserve.rs | — | Semantic; typed value 1000 (`u64`, ms). While the disk is full no rotation comes to fire a snapshot, and one trigger can be deferred, so it is re-fired on this cadence. |
+| Reserve creation retry | `RETRY_MS` | modules/app/durability/wal_reserve.rs | — | Semantic; typed value 1000 (`u64`, ms). Pause after a failed reserve creation (`NO_SPACE` included). |
+| Disk-full signal re-send | `NO_SPACE_RESEND_MS` | modules/app/durability/wal.rs | — | Semantic; typed value 1000 (`u64`, ms). `MSG_WAL_NO_SPACE` is sent on every change and re-sent on this cadence while full, since one frame can be lost across the bridge. |
 | WAL replay segment-gap tolerance | `REPLAY_GAP_TOLERANCE` | modules/app/durability/wal.rs | — | Semantic; typed value 16. Consecutive missing segment sequence numbers replay probes before declaring the log ended, which bounds startup cost on an empty WAL. It covers INTERIOR gaps left by compaction. The leading-gap case — a long-lived log whose first surviving segment sits far past seq 1 — is not left to this budget: replay consults the persisted floor sidecar once per pass and starts from it, because exhausting the miss budget before reaching the survivors would orphan the whole durable log. |
 | App-snapshot capture wait | `APP_CAPTURE_TIMEOUT_TICKS` | modules/app/durability/snapshot.rs | — | Semantic; typed value 2000 (~2 s at the rig's 1 ms tick). On expiry the capture is abandoned and counted in `app_captures_timed_out`, so a wedged app costs one rotation's snapshot rather than stalling the snapshot engine. |
 | Admin envelope staging | `ENV_BUF` | modules/app/operations/admin.rs | 1024 | Shape: every envelope staging buffer in the admin component, matching the 1 KiB channel-message scratch. The longest command it can carry is `CMD_MAX = ENV_BUF - 12`, because the replicated form prepends `ADMIN_MAGIC` (8) and `command_id` (4) inside the same buffer. |
@@ -125,6 +132,9 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | HTTP forwarded request meta | `MAX_EXT_META` | modules/app/operations/http.rs | 2048 | The exchange meta the server forwards is collected and read past; larger meta is answered 413. |
 | Exchanges collected at once | `REQ_SLOTS` | modules/app/operations/http.rs | 4 | Capacity: a slot is held from a request HEAD until the request is whole and handed over — at once for an inline body, at the last BODY record otherwise. A HEAD arriving with none free is answered 503 rather than held unanswered, and a body that never finishes ages out at `REQ_BODY_TIMEOUT_MS` with 408. |
 | Concurrent HTTP `/propose` requests | `HTTP_INFLIGHT` | modules/app/operations/http.rs | 64 | Slot exhaustion answers 503 "propose queue unavailable". |
+| HTTP admin exchanges waiting on outcomes | `ADMIN_INFLIGHT` | modules/app/operations/http.rs | 8 | Capacity: a `POST /admin/<op>` holds a slot until its outcome answers it. With none free the request is answered 503 `admin busy` before its command is routed, so no op runs with no one to tell. |
+| HTTP admin outcome wait | `ADMIN_TIMEOUT_MS` | modules/app/operations/http.rs | — | Semantic; typed value 5000 (`u64`, ms). an admin exchange with no outcome by then is answered 504 `admin outcome unknown` and its slot freed; the op may still apply, and a late outcome is dropped. |
+| HTTP-origin admin answers awaiting the surface | `HTTP_ANSWERS` | modules/app/operations/admin.rs | 16 | Backpressure, lossless: admin outcomes for HTTP-origin commands, handed to the http component each step. While full they stay in `OWED_ANSWERS`, which then holds the admin component's intake. Twice `ADMIN_INFLIGHT`, leaving room for outcomes that arrive after their exchange timed out (the surface drops those). |
 | Admin op body via HTTP | `ADMIN_BODY_MAX` | modules/common/http_admin.rs | 1021 | Capacity: the 1 KiB `admin_env` staging buffer less the 3-byte envelope header (`conn_id:u16 LE` + `op_code`). An oversize admin POST is answered 503 before any work is staged, and counted in `admin_dropped`. |
 | Volatile WAL retention window | `VOLATILE_RETENTION_SLOTS` | modules/app/durability/wal.rs | 256 | Lossy capacity: how far back a volatile replica can serve a random-access refetch. Sizes both WAL rings on that variant, so it is also the knob that sets its module-state cost (2064 B per slot). An index below the floor answers NOT_FOUND and escalates to snapshot install. |
 | Retained proposal bodies | `MEMORY_RING_SIZE` | modules/app/durability/wal.rs | — | Variant-dependent: `VOLATILE_RETENTION_SLOTS` on a volatile build, 1 on a disk build, which never populates the ring (`no_fs`, its only write gate, is never set there). |
@@ -319,7 +329,9 @@ CATCHUP_WINDOW | modules/app/consensus/replicator.rs | 8
 CFG_LOG | modules/common/wire.rs | 16
 SHARD_MAP_MAX_ENTRIES | modules/common/wire.rs | 256
 MAX_CHUNK_BODY | modules/app/durability/snapshot.rs | 4 * 1024
-RETENTION_FLOOR_SLOTS | modules/app/durability/wal.rs | 32
+RETENTION_FLOOR_SLOTS | modules/app/durability/wal.rs | 64
+FLOOR_SLOTS_DEFAULT | modules/app/durability/wal.rs | 32
+FLOOR_REPUBLISH_MS_DEFAULT | modules/app/durability/wal.rs | 5_000
 MAX_COMMAND_BYTES | modules/common/replica_facade.rs | 4096
 MAX_ENTRY_BODY | modules/common/wal_frame.rs | 2048
 MAX_PAYLOAD | modules/common/wire.rs | 0xFFFF
@@ -346,6 +358,9 @@ PROBE_REPLIES_OWED_MAX | modules/app/consensus/raft.rs | 2 * MAX_INFLIGHT_PROBES
 ADMIN_FWD_SLOTS | modules/app/consensus/raft.rs | 4
 ADMIN_FWD_DEADLINE_MS | modules/app/consensus/raft.rs | 2_000
 OWED_ANSWERS | modules/app/operations/admin.rs | 16
+HTTP_ANSWERS | modules/app/operations/admin.rs | 16
+ADMIN_INFLIGHT | modules/app/operations/http.rs | 8
+ADMIN_TIMEOUT_MS | modules/app/operations/http.rs | 5_000
 FWD_WINDOW | modules/app/consensus/raft.rs | 16
 FWD_QUERY_MS | modules/app/consensus/raft.rs | 250
 FWD_DEADLINE_MS | modules/app/consensus/raft.rs | 4_000
@@ -368,6 +383,11 @@ PEER_FP_MAX | modules/app/peer_router/mod.rs | 32
 BUF_SIZE | modules/app/peer_router/mod.rs | 8192
 EXPORT_BUF_LEN | modules/app/operations/telemetry.rs | 8192
 REPLAY_REEMIT_MAX_ATTEMPTS | modules/app/durability/wal.rs | 256
+NO_SPACE_RESEND_MS | modules/app/durability/wal.rs | 1000
+RESERVE_FLOOR_BYTES | modules/app/durability/wal_reserve.rs | 1 << 20
+REMAKE_AFTER_MS | modules/app/durability/wal_reserve.rs | 10_000
+TRIGGER_MS | modules/app/durability/wal_reserve.rs | 1_000
+RETRY_MS | modules/app/durability/wal_reserve.rs | 1000
 REPLAY_GAP_TOLERANCE | modules/app/durability/wal.rs | 16
 APP_CAPTURE_TIMEOUT_TICKS | modules/app/durability/snapshot.rs | 2000
 ENV_BUF | modules/app/operations/admin.rs | 1024
@@ -482,6 +502,7 @@ APPLY_QUEUE_DEPTH | modules/common/wire.rs | -
 REPL_INFLIGHT_DEPTH | modules/common/wire.rs | -
 TIMING_DUE_DEPTH | modules/common/wire.rs | -
 WAL_PENDING_DEPTH | modules/common/wire.rs | -
+RAFT_REPLAY_LOST_ENTRIES | modules/common/wire.rs | -
 # A message type byte (the Raft AppendEntries RPC), not an entry count.
 MSG_APPEND_ENTRIES | modules/common/wire.rs | -
 # The modulus of apply's dedup watermarks (an index's residue picks its

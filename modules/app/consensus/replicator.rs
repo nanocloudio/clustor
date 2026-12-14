@@ -182,14 +182,17 @@ pub struct Repl {
     /// engine reads the shared `peer_rx` channel once and routes by the
     /// partitioned envelope's id.
     pub inbox_ack: inbox::Inbox,
-    pub in_ack: i32,                   // in: responses from peers via peer_router
-    pub in_snapshot_rx: i32,           // in: export chunks from the snapshot side
-    pub out_net: i32,                  // out: RPC frames to peer_router
-    pub out_lag: i32,                  // out: lag signal to admission
-    pub out_snapshot_import: i32,      // out: import chunks to the snapshot side
-    pub out_metrics: i32,              // out: metrics (shared module port)
-    pub out_wal_request: i32,          // out: MSG_WAL_ENTRY_REQUEST to wal
-    pub out_snapshot_request: i32,     // out: MSG_SNAPSHOT_INSTALL_REQUEST to the snapshot side
+    pub in_ack: i32,              // in: responses from peers via peer_router
+    pub in_snapshot_rx: i32,      // in: export chunks from the snapshot side
+    pub out_net: i32,             // out: RPC frames to peer_router
+    pub out_lag: i32,             // out: lag signal to admission
+    pub out_snapshot_import: i32, // out: import chunks to the snapshot side
+    pub out_metrics: i32,         // out: metrics (shared module port)
+    pub out_wal_request: i32,     // out: MSG_WAL_ENTRY_REQUEST to wal
+    /// out: `MSG_SNAPSHOT_INSTALL_REQUEST`, and the composite's
+    /// `MSG_SNAPSHOT_TRIGGER` for an applied `/admin/snapshot`, to the
+    /// snapshot side.
+    pub out_snapshot_request: i32,
     pub out_cross_durability_ack: i32, // out: synthesized MSG_FSYNC_ACK to durability's ack
 
     // ── Seams ───────────────────────────────────────────────
