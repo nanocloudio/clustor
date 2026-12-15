@@ -84,9 +84,29 @@ requires_contract = "fs"
 access = "write"
 optional = true
 
+# The volatile builds differ only in how many entries they retain, which is
+# what a volatile replica's memory goes on: about 2.1 KiB an entry, per
+# partition slot. Module state is sized when the module is built, so this is
+# a choice of build and not a parameter. A replica that falls further behind
+# than its leader retains is caught up by snapshot.
+#
+#                  entries   `Wal` state
+#   volatile_64         64       ~162 KiB
+#   volatile           256       ~555 KiB
+#   volatile_1024     1024       ~2.1 MiB
 [[variant]]
 name = "volatile"
 features = ["volatile"]
+omit_ports = ["ack", "quorum_durable"]
+
+[[variant]]
+name = "volatile_64"
+features = ["volatile", "retain-64"]
+omit_ports = ["ack", "quorum_durable"]
+
+[[variant]]
+name = "volatile_1024"
+features = ["volatile", "retain-1024"]
 omit_ports = ["ack", "quorum_durable"]
 
 [[variant]]
@@ -109,6 +129,9 @@ name = "entry_request"
 direction = "input"
 content_type = "OctetStream"
 
+# Consensus's control edge: compaction, truncation and its retention
+# floor (MSG_WAL_COMPACT_BEFORE, MSG_WAL_TRUNCATE_AFTER,
+# MSG_COMPACTION_FLOOR).
 [[ports]]
 name = "compact_before"
 direction = "input"
@@ -233,56 +256,89 @@ direction = "output"
 content_type = "OctetStream"
 
 [observability]
+# On the kernel telemetry ring (`modules/common/ring_metrics.rs`): an id is a
+# position in this list, which is each component's `samples()` in turn.
+# `tests/ring_manifest.rs` holds the two to each other.
 metrics = [
-  # wal — the snapshot component shares `bytes_written`,
-  # `name_fence` and `name_unfenced` under its own source id.
-  "entries_written", "bytes_written", "segment_seq", "pending_depth",
-  "write_errors", "checksum_failures", "truncations", "truncate_failures",
-  "continuity_errors", "input_budget_bytes", "pump_records", "stashed_holds",
-  "steps", "current_index", "open_rc", "replayed",
-  "replay_hw", "replay_fsize", "entryreq_served", "entryreq_notfound",
-  "fault_expected", "fault_got", "segment_mode", "preallocate_failures",
-  "preallocate_errno", "name_fence", "name_unfenced", "compact_floored",
+  # wal
+  "wal_entries_written", "wal_write_errors", "wal_checksum_failures",
+  "wal_truncations", "wal_bytes_written", "wal_segment_seq",
+  "wal_pending_depth", "wal_open_rc", "wal_steps", "wal_replay_hw",
+  "wal_replayed", "wal_replay_fsize", "wal_entryreq_served",
+  "wal_entryreq_notfound", "wal_input_budget_bytes", "wal_pump_records",
+  "wal_continuity_errors", "wal_stashed_holds", "wal_current_index",
+  "wal_fault_expected", "wal_fault_got", "wal_truncate_failures",
+  "wal_segment_mode", "wal_preallocate_failures", "wal_preallocate_errno",
+  "wal_name_fence", "wal_name_unfenced", "wal_compact_floored",
+  "wal_no_space", "wal_reserve_present", "wal_reserve_bytes",
+  "wal_reserve_releases", "wal_floor_slots_used", "wal_floor_overflow",
+  "wal_compact_floor", "wal_refetch_headroom",
   # snapshot
-  "snapshots_taken", "chunks_imported", "triggers_deferred", "install_failures",
-  "app_bodies_received", "app_captures_timed_out",
-  # Kernel-ring twin of the wal fsync histogram, as a METRIC_HISTOGRAM_16:
-  # id 34 = this position (pinned by `FSYNC_HIST_RING_ID` in mod.rs — count
-  # before reordering). The same accumulators also feed the
-  # MSG_METRIC_SAMPLE channel export.
-  "fsync_latency_us",
-  # Ring twin of the snapshot transfer histogram (id 35; its own 16-bucket
-  # ladder — wire::hist::SNAPSHOT_RING_US — because the channel export's
-  # 9-bound seconds ladder fits neither ring kind).
-  "snapshot_transfer_us"
+  "snap_name_fence", "snap_snapshots_taken", "snap_chunks_imported",
+  "snap_triggers_deferred", "snap_bytes_written", "snap_install_failures",
+  "snap_app_bodies_received", "snap_app_captures_timed_out",
+  "snap_name_unfenced", "snap_ptr_refused", "snap_last_bytes",
+  # latencies
+  "fsync_latency_us", "snapshot_transfer_us",
+  # step time of each component, µs
+  "step_keys_us", "step_wal_us", "step_ledger_us", "step_snapshot_us",
 ]
-histograms = ["fsync_latency_ms", "transfer_seconds"]
-
-# Bounds mirror `wire::hist::FSYNC_LATENCY_US` exactly — the id-table ships
-# them to consumers; the record carries counts only. The dimension is the
-# hosted slot's partition id (numeric; one image hosts at most K_MAX = 64).
-[[observability.instrument]]
-name      = "fsync_latency_us"
-kind      = "histogram16"
-bounds_us = [250, 500, 1000, 2000, 4000, 6000, 8000, 10000, 15000, 20000,
-             30000, 40000, 60000, 80000, 100000]
-
-[[observability.instrument.dimension]]
-key    = "fluxor.slot"
-kind   = "numeric"
-max    = 64
-
-[[observability.instrument]]
-name      = "snapshot_transfer_us"
-kind      = "histogram16"
-bounds_us = [250000, 500000, 1000000, 2000000, 4000000, 8000000, 16000000,
-             32000000, 64000000, 128000000, 256000000, 512000000,
-             1024000000, 2048000000, 4096000000]
-
-[[observability.instrument.dimension]]
-key    = "fluxor.slot"
-kind   = "numeric"
-max    = 64
+# What a reader needs beyond the name: kind, dimensions, histogram bounds.
+instrument = [
+  { name = "wal_entries_written", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_write_errors", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_checksum_failures", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_truncations", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_bytes_written", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_segment_seq", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_pending_depth", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_open_rc", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_steps", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_replay_hw", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_replayed", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_replay_fsize", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_entryreq_served", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_entryreq_notfound", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_input_budget_bytes", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_pump_records", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_continuity_errors", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_stashed_holds", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_current_index", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_fault_expected", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_fault_got", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_truncate_failures", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_segment_mode", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_preallocate_failures", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_preallocate_errno", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_name_fence", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_name_unfenced", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_compact_floored", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_no_space", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_reserve_present", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_reserve_bytes", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_reserve_releases", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_floor_slots_used", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_floor_overflow", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_compact_floor", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "wal_refetch_headroom", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "snap_name_fence", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "snap_snapshots_taken", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "snap_chunks_imported", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "snap_triggers_deferred", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "snap_bytes_written", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "snap_install_failures", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "snap_app_bodies_received", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "snap_app_captures_timed_out", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "snap_name_unfenced", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "snap_ptr_refused", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "snap_last_bytes", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "fsync_latency_us", kind = "histogram16", bounds_us = [250, 500, 1000, 2000, 4000, 6000, 8000, 10000, 15000, 20000, 30000, 40000, 60000, 80000, 100000], dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "snapshot_transfer_us", kind = "histogram16", bounds_us = [250000, 500000, 1000000, 2000000, 4000000, 8000000, 16000000, 32000000, 64000000, 128000000, 256000000, 512000000, 1024000000, 2048000000, 4096000000], dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "step_keys_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
+  { name = "step_wal_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
+  { name = "step_ledger_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
+  { name = "step_snapshot_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
+]
 
 # Runtime group activation (MSG_SLOT_ACTIVATE), the durability half of a
 # migration's PROVISIONING work. Activating a consensus slot WITHOUT its

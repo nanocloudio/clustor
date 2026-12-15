@@ -48,17 +48,38 @@ use fluxor_rt::*;
 #[path = "../../common/types.rs"]
 pub mod types;
 
+#[path = "../../common/chan_seam.rs"]
+pub mod chan_seam;
 #[path = "../../common/log_fmt.rs"]
 pub mod log_fmt;
 #[path = "../../common/peer_policy.rs"]
 pub mod peer_policy;
+#[path = "../../common/ring_metrics.rs"]
+pub mod ring_metrics;
+#[path = "../../common/surface.rs"]
+pub mod surface;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
 pub mod wire_channels;
 
+#[path = "identity.rs"]
+mod identity;
+#[path = "links.rs"]
+mod links;
+#[path = "outbound.rs"]
+mod outbound;
+
+use identity::*;
+use links::*;
+use outbound::*;
+
 mod close_owed;
 mod inbound_gate;
+mod surface_gate;
+
+const _: () = assert!(surface_gate::DIGEST_LEN == wire::PEER_SURFACE_LEN);
+const _: () = assert!(surface::CLUSTOR_SURFACE_DIGEST.len() == wire::PEER_SURFACE_LEN);
 
 // The walk's header is the wire's partitioned envelope.
 const _: () = assert!(inbound_gate::HDR == wire::PARTITIONED_HDR);
@@ -147,10 +168,6 @@ const PEER_DEFAULT_PORT: u16 = 9090;
 /// half-open case the transport never reports, where a 15–30 s recovery is
 /// perfectly acceptable.
 const PEER_LIVENESS_MS: u64 = 15_000;
-
-/// Counter: frames this router dropped (oversize chunk / route frame /
-/// response). Shared id: `wire::metric_ids::PEER_FRAMES_DROPPED`.
-const METRIC_PEER_FRAMES_DROPPED: u16 = wire::metric_ids::PEER_FRAMES_DROPPED;
 
 // Net protocol (same as ip/tls)
 fluxor_rt::define_params! {
@@ -253,6 +270,10 @@ fluxor_rt::define_params! {
                 s.principal_prefix_len = len as u8;
             }
         };
+    // How often, in milliseconds, this module reports its metrics on the
+    // kernel telemetry ring. Costs nothing while nothing reads the ring.
+    30, metrics_interval_ms, u16, 5000
+        => |s, d, len| { s.ring.interval_ms = p_u16(d, len, 0, ring_metrics::INTERVAL_MS_DEFAULT); };
 }
 
 /// Adopt peer `idx`'s pinned key fingerprint, 64 hex characters. One that
@@ -431,6 +452,16 @@ struct PeerAddr {
     last_rx_ms: u64,
 }
 
+/// Compile-time bound on `ModuleState`, nearly all of it the `MAX_CONNS` table.
+/// The kernel allocates module state from its declared size and no linker
+/// output shows it, so growth is caught here. A little above the actual
+/// size (3_609_144 B): fields fit, another table does not.
+const STATE_FOOTPRINT_BUDGET: usize = 4 * 1024 * 1024;
+const _: () = assert!(
+    core::mem::size_of::<ModuleState>() <= STATE_FOOTPRINT_BUDGET,
+    "ModuleState exceeds STATE_FOOTPRINT_BUDGET",
+);
+
 #[repr(C)]
 struct ModuleState {
     syscalls: *const SyscallTable,
@@ -510,6 +541,7 @@ struct ModuleState {
     peer_count: u8,
     listen_port: u16,
     last_metrics_ms: u64,
+    ring: ring_metrics::RingClock,
     bytes_in: u64,
     bytes_out: u64,
 
@@ -626,6 +658,10 @@ struct ModuleState {
     /// that accepts nothing for `inbound_gate::SHED_AFTER_MS` has its
     /// records shed so it cannot hold every other event behind it.
     inb_gate: inbound_gate::Gate,
+    /// Each replica link's surface verdict and owed `MSG_PEER_SURFACE`
+    /// record (`surface_gate`): raft records cross a link only once the
+    /// peer's surface digest has arrived and equals ours.
+    surface: surface_gate::SurfaceGate<MAX_NODES>,
     /// Net events taken off `net_in` since the last accounting line.
     net_events: u32,
     last_account_ms: u64,
@@ -707,6 +743,7 @@ pub unsafe extern "C" fn module_new(
         s.awaiting = peer_policy::Awaiting::new();
         s.partitions_refused = 0;
         s.links_expired = 0;
+        s.ring = ring_metrics::RingClock::new();
         set_defaults(s);
         if !params.is_null() && params_len >= 4 {
             parse_tlv(s, params, params_len);
@@ -743,6 +780,7 @@ pub unsafe extern "C" fn module_new(
         s.tx_by_replica = [0; MAX_NODES];
         s.inb_stalls = 0;
         s.inb_gate = inbound_gate::Gate::new();
+        s.surface = surface_gate::SurfaceGate::new();
         s.net_events = 0;
         s.last_account_ms = 0;
         s.frames_dropped = 0;
@@ -765,6 +803,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
         let now = dev_millis(sys);
+        // Bytes moved either way and net events taken: the step's effect
+        // for the pacer. Read before `account`, which resets `net_events`.
+        let work = |s: &ModuleState| {
+            s.bytes_in
+                .wrapping_add(s.bytes_out)
+                .wrapping_add(u64::from(s.net_events))
+        };
+        let work_before = work(s);
 
         if !s.bound {
             try_bind(s, sys);
@@ -775,6 +821,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // Retry identity frames that hit transport backpressure — a
         // half-done handshake never completes on its own.
         flush_pending_identity(s, sys);
+        flush_owed_surface(s, sys);
         connect_peers(s, sys, now);
         // Drain TLS identity bindings BEFORE processing inbound net events
         // so a per-connection identity is in place by the time any in-band
@@ -793,10 +840,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // whose identity is still owed — so the frames it drops would
         // be dropped for a whole step longer than necessary.
         flush_pending_identity(s, sys);
+        flush_owed_surface(s, sys);
         route_outbound_chan(s, sys, s.peer_tx);
         route_outbound_chan(s, sys, s.repl_tx);
         route_client_responses(s, sys);
+        if work(s) != work_before {
+            dev_report_step_effect(sys, step_effect::WORK_DONE);
+        }
         emit_metrics(s, sys, now);
+        if let Some(report) = s.ring.due(sys, now, 1) {
+            report.run(sys, 0, ring_metrics::NODE, &samples(s));
+        }
         account(s, sys, now);
 
         StepReturn::Continue
@@ -841,42 +895,41 @@ unsafe fn account(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
     pos = log_fmt::log_field(&mut line, pos, b"/", s.closes.dropped);
     pos = log_fmt::log_field(&mut line, pos, b"/", s.closes.len() as u32);
     dev_log(sys, 3, line.as_ptr(), pos);
-    let mut line = [0u8; 96];
+    let mut line = [0u8; 160];
     let mut pos = log_fmt::log_field(&mut line, 0, b"[pr] id claims_refused=", s.claims_refused);
     pos = log_fmt::log_field(&mut line, pos, b" conflicts=", s.identity_conflicts);
     pos = log_fmt::log_field(&mut line, pos, b" dropped=", s.identities_dropped);
     pos = log_fmt::log_field(&mut line, pos, b" fwd_failed=", s.identity_forwards_failed);
     pos = log_fmt::log_field(&mut line, pos, b" parts_refused=", s.partitions_refused);
     pos = log_fmt::log_field(&mut line, pos, b" expired=", s.links_expired);
+    pos = log_fmt::log_field(
+        &mut line,
+        pos,
+        b" surface_refused=",
+        s.surface.refused_links,
+    );
+    pos = log_fmt::log_field(&mut line, pos, b" held=", s.surface.held_in);
+    pos = log_fmt::log_field(&mut line, pos, b"/", s.surface.held_out);
     dev_log(sys, 3, line.as_ptr(), pos);
     s.rx_by_replica = [0; MAX_NODES];
     s.tx_by_replica = [0; MAX_NODES];
     s.net_events = 0;
 }
 
-/// Emit the open-connection gauge as a typed sample. Node-level module, so
-/// partition_id is 0. Dropped under backpressure.
-///
-/// # Safety
-///
-/// Caller must supply a valid `&SyscallTable` per the module ABI.
-unsafe fn emit_metrics(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
-    if s.out_metrics < 0 {
-        return;
-    }
-    if now.wrapping_sub(s.last_metrics_ms) < METRICS_INTERVAL_MS {
-        return;
-    }
-    s.last_metrics_ms = now;
+/// Readings in [`samples`].
+const METRICS: usize = 7;
 
+/// What this module reports, in the order the manifest lists it. The
+/// metrics channel and the telemetry ring both publish this.
+#[must_use]
+fn samples(s: &ModuleState) -> [(u16, u8, i64); METRICS] {
     let mut open: i64 = 0;
     for c in s.conns[..s.conn_high as usize].iter() {
         if c.active {
             open += 1;
         }
     }
-    let mid = wire::SOURCE_ID_PEER_ROUTER;
-    let samples: [(u16, u8, i64); 6] = [
+    [
         (
             wire::metric_ids::PEER_CONNECTIONS_OPEN,
             wire::METRIC_KIND_GAUGE,
@@ -893,7 +946,7 @@ unsafe fn emit_metrics(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
             s.bytes_out as i64,
         ),
         (
-            METRIC_PEER_FRAMES_DROPPED,
+            wire::metric_ids::PEER_FRAMES_DROPPED,
             wire::METRIC_KIND_COUNTER,
             s.frames_dropped as i64,
         ),
@@ -907,700 +960,31 @@ unsafe fn emit_metrics(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
             wire::METRIC_KIND_COUNTER,
             s.client_refused as i64,
         ),
-    ];
-    wire_channels::emit_metrics(sys, s.out_metrics, mid, 0, &samples);
+        (
+            wire::metric_ids::PEER_SURFACE_REFUSED,
+            wire::METRIC_KIND_COUNTER,
+            i64::from(s.surface.refused_links),
+        ),
+    ]
 }
 
+/// Publish [`samples`] on the metrics channel. Node-level module, so
+/// partition_id is 0. Dropped under backpressure.
+///
 /// # Safety
 ///
-/// Caller must hold an exclusive `&mut ModuleState` (or shared
-/// `&ModuleState` where the signature uses one) and supply a valid
-/// `&SyscallTable` whose function pointers reach live kernel
-/// routines per the module ABI in `fluxor_abi`.
-unsafe fn drain_tls_identity(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
-    if s.tls_identity < 0 {
+/// Caller must supply a valid `&SyscallTable` per the module ABI.
+unsafe fn emit_metrics(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
+    if s.out_metrics < 0 {
         return;
     }
-    for _ in 0..8 {
-        let Some((msg_type, plen)) = wire_channels::next_msg(sys, s.tls_identity, &mut s.buf)
-        else {
-            break;
-        };
-        if msg_type != wire::MSG_PEER_IDENTITY {
-            continue;
-        }
-        let pl = plen as usize;
-        let Some(id) = wire::decode_peer_identity(&s.buf[..pl]) else {
-            continue;
-        };
-        let fp_len = id.fingerprint_len.min(PEER_FP_MAX);
-        let mut report = peer_policy::Report {
-            conn_id: id.conn_id(),
-            generation: id.generation(),
-            verified: id.is_established() && fp_len > 0,
-            checks: id.flags,
-            fp: [0u8; PEER_FP_MAX],
-            fp_len: fp_len as u8,
-            not_after: id.not_after,
-            at_ms: now,
-            principal: [0u8; peer_policy::PRINCIPAL_MAX],
-            principal_len: 0,
-        };
-        report.fp[..fp_len].copy_from_slice(&s.buf[id.fingerprint_at..id.fingerprint_at + fp_len]);
-        if id.principal_len <= peer_policy::PRINCIPAL_MAX {
-            let at = id.principal_at;
-            report.principal[..id.principal_len].copy_from_slice(&s.buf[at..at + id.principal_len]);
-            report.principal_len = id.principal_len as u8;
-        }
-        let i = find_conn(s, report.conn_id);
-        if i < MAX_CONNS && peer_policy::report_belongs(s.conns[i].generation, report.generation) {
-            apply_identity(s, sys, i, &report, now);
-        } else if s.awaiting.hold(report) {
-            // Not open yet — or the open connection is another session of
-            // the id, and this report the next one's.
-            s.identities_dropped = s.identities_dropped.wrapping_add(1);
-        }
-    }
-}
-
-/// Ask `operations` to add every owed learner slot (ADD_LEARNER, local
-/// path: `[conn_id:u16 = 0xFFFF][op][replica]`). A command the channel cannot
-/// take stays owed for the next step; one sent is not sent again.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
-/// `&SyscallTable` per the module ABI.
-unsafe fn send_owed_learners(s: &mut ModuleState, sys: &SyscallTable) {
-    if s.learner_admin < 0 || s.require_identity != REQUIRE_PRINCIPAL || s.voters == 0 {
+    if now.wrapping_sub(s.last_metrics_ms) < METRICS_INTERVAL_MS {
         return;
     }
-    let now = dev_millis(sys);
-    for id in s.voters..8u8 {
-        // Only while the slot's principal is bound to a live link.
-        if slot_of_replica(s, id) == MAX_CONNS {
-            continue;
-        }
-        if now < s.learner_ask_at[id as usize] {
-            continue;
-        }
-        // conn 0xFFFF: no slot is ever numbered so, so the answer reaches no one.
-        let cmd = [0xFF, 0xFF, wire::ADMIN_OP_ADD_LEARNER, id];
-        if wire_channels::channel_write_msg(sys, s.learner_admin, wire::MSG_ADMIN_COMMAND, &cmd) > 0
-        {
-            s.learner_ask_at[id as usize] = now.saturating_add(LEARNER_REASK_MS);
-            if s.learners_fresh & (1 << id) != 0 {
-                s.learners_fresh &= !(1 << id);
-                let mut m = *b"[pr] add learner p=? asked";
-                m[19] = b'0' + id;
-                dev_log(sys, 2, m.as_ptr(), m.len());
-            }
-        } else {
-            return;
-        }
-    }
-}
+    s.last_metrics_ms = now;
 
-/// Between asks of a bound learner slot's admission.
-const LEARNER_REASK_MS: u64 = 5000;
-
-/// Apply the identity report waiting for the connection just opened in
-/// `slot`, if any. Whether the connection is still open.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
-/// `&SyscallTable` per the module ABI.
-unsafe fn adopt_awaiting_identity(
-    s: &mut ModuleState,
-    sys: &SyscallTable,
-    slot: usize,
-    now: u64,
-) -> bool {
-    if let Some(report) = s.awaiting.take(s.conns[slot].conn_id, now) {
-        if peer_policy::report_belongs(s.conns[slot].generation, report.generation) {
-            apply_identity(s, sys, slot, &report, now);
-        } else {
-            // A closed session's report, outliving it: not this one's.
-            s.identities_dropped = s.identities_dropped.wrapping_add(1);
-        }
-    }
-    s.conns[slot].active
-}
-
-/// Apply one identity report to the open connection in `slot`.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
-/// `&SyscallTable` per the module ABI.
-unsafe fn apply_identity(
-    s: &mut ModuleState,
-    sys: &SyscallTable,
-    slot: usize,
-    report: &peer_policy::Report,
-    now: u64,
-) {
-    let c = &s.conns[slot];
-    let held = c.identity_seen.then(|| {
-        if c.tls_verified {
-            peer_policy::Identity::Verified(&c.peer_fp[..c.peer_fp_len as usize])
-        } else {
-            peer_policy::Identity::None
-        }
-    });
-    match peer_policy::identity_reported(held, report.identity()) {
-        peer_policy::Reported::Same => return,
-        peer_policy::Reported::Contradicts => {
-            s.identity_conflicts = s.identity_conflicts.wrapping_add(1);
-            dev_log(sys, 2, b"[pr] identity conflict".as_ptr(), 22);
-            close_conn(s, sys, report.conn_id);
-            clear_slot(s, slot);
-            return;
-        }
-        peer_policy::Reported::Adopt => {}
-    }
-    s.conns[slot].identity_seen = true;
-    adopt_report(s, sys, slot, report);
-    if s.conns[slot].active && !forward_identity(s, sys, slot) {
-        // The admission stage would judge this connection by whatever
-        // its slot last held: it does not run.
-        s.identity_forwards_failed = s.identity_forwards_failed.wrapping_add(1);
-        dev_log(sys, 2, b"[pr] identity undelivered".as_ptr(), 25);
-        close_conn(s, sys, report.conn_id);
-        clear_slot(s, slot);
-        return;
-    }
-    // A claim held for this report is judged now that it is here.
-    let c = &mut s.conns[slot];
-    if c.active && c.claim_held {
-        c.claim_held = false;
-        c.frag_len = 0;
-        let hdr = [c.frag[0], c.frag[1], c.frag[2]];
-        handle_identity(s, sys, slot, &hdr, now);
-    }
-}
-
-/// Adopt a verified or unverified `report` on the connection in `slot`.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
-/// `&SyscallTable` per the module ABI.
-unsafe fn adopt_report(
-    s: &mut ModuleState,
-    sys: &SyscallTable,
-    slot: usize,
-    report: &peer_policy::Report,
-) {
-    if !report.verified {
-        // The peer offered no usable credential, or one that failed a
-        // check the profile required. Strip whatever the in-band
-        // handshake may have bound: a connection that cannot be
-        // authenticated must not route as a Raft peer.
-        unbind_replica(s, slot);
-        let c = &mut s.conns[slot];
-        c.identified = false;
-        c.tls_verified = false;
-        c.checks = 0;
-        c.peer_fp_len = 0;
-        c.principal_len = 0;
-        dev_log(sys, 2, b"[pr] tls unverified".as_ptr(), 19);
-        return;
-    }
-    let c = &mut s.conns[slot];
-    c.tls_verified = true;
-    c.checks = report.checks;
-    c.peer_fp = report.fp;
-    c.peer_fp_len = report.fp_len;
-    c.principal = report.principal;
-    c.principal_len = report.principal_len;
-    c.not_after = report.not_after;
-    dev_log(sys, 3, b"[pr] tls keyed".as_ptr(), 14);
-    // A replica bound before its identity arrived (an open graph) keeps
-    // its binding only if the identity admits the claim.
-    let rid = s.conns[slot].replica_id;
-    if s.conns[slot].identified && rid >= 0 && !claim_admitted(s, slot, rid as u8) {
-        s.claims_refused = s.claims_refused.wrapping_add(1);
-        dev_log(sys, 2, b"[pr] claim refused".as_ptr(), 18);
-        close_conn(s, sys, report.conn_id);
-        clear_slot(s, slot);
-    }
-}
-
-/// Deliver the identity of the connection in `slot` on `client_identity`,
-/// keyed by the slot. Supersedes any revoke still queued for the slot.
-/// Whether it was delivered (or nothing is wired to take it).
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
-/// `&SyscallTable` per the module ABI.
-unsafe fn forward_identity(s: &mut ModuleState, sys: &SyscallTable, slot: usize) -> bool {
-    if s.client_identity < 0 {
-        return true;
-    }
-    let n = s.revokes_len as usize;
-    let mut kept = 0;
-    for i in 0..n {
-        if s.revokes[i] as usize != slot {
-            s.revokes[kept] = s.revokes[i];
-            kept += 1;
-        }
-    }
-    s.revokes_len = kept as u8;
-    let c = &s.conns[slot];
-    let fp = c.tls_verified.then(|| &c.peer_fp[..c.peer_fp_len as usize]);
-    let mut payload = [0u8; wire::PEER_IDENTITY_HDR + wire::PEER_IDENTITY_FP_MAX];
-    let len = wire::encode_peer_identity(&mut payload, slot as u32, fp, c.checks, c.not_after);
-    if !wire_channels::writable(sys, s.client_identity)
-        || wire_channels::channel_write_msg(
-            sys,
-            s.client_identity,
-            wire::MSG_PEER_IDENTITY,
-            &payload[..len],
-        ) == 0
-    {
-        return false;
-    }
-    s.conns[slot].identity_forwarded = true;
-    true
-}
-
-/// Deliver the revokes owed by closed slots, oldest first, while
-/// `client_identity` has room.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
-/// `&SyscallTable` per the module ABI.
-unsafe fn flush_revokes(s: &mut ModuleState, sys: &SyscallTable) {
-    let n = s.revokes_len as usize;
-    let mut sent = 0;
-    while sent < n && wire_channels::writable(sys, s.client_identity) {
-        let mut payload = [0u8; wire::PEER_IDENTITY_HDR];
-        let len = wire::encode_peer_identity(&mut payload, u32::from(s.revokes[sent]), None, 0, 0);
-        if wire_channels::channel_write_msg(
-            sys,
-            s.client_identity,
-            wire::MSG_PEER_IDENTITY,
-            &payload[..len],
-        ) == 0
-        {
-            break;
-        }
-        sent += 1;
-    }
-    s.revokes.copy_within(sent..n, 0);
-    s.revokes_len = (n - sent) as u8;
-}
-
-/// Whether the connection in `slot` has an identity still to come that
-/// the admission stage will judge its frames by.
-fn identity_due(s: &ModuleState, slot: usize) -> bool {
-    s.tls_identity >= 0 && s.client_identity >= 0 && !s.conns[slot].identity_seen
-}
-
-/// Whether some OTHER active connection already holds `replica_id`
-/// under a key fingerprint different from `fp`.
-///
-/// This is what replaced the transport naming the replica. Two peers
-/// cannot both be replica 3 while presenting different keys, so the
-/// second claim is refused rather than allowed to displace the first
-/// — which is how a peer that authenticated as *somebody* is stopped
-/// from routing as *anybody*.
-fn replica_held_by_other_key(s: &ModuleState, slot: usize, replica_id: u8, fp: &[u8]) -> bool {
-    let i = slot_of_replica(s, replica_id);
-    if i >= MAX_CONNS || i == slot {
-        return false;
-    }
-    let c = &s.conns[i];
-    if !c.active || !c.tls_verified || c.peer_fp_len == 0 {
-        return false;
-    }
-    let held = &c.peer_fp[..c.peer_fp_len as usize];
-    held != fp
-}
-
-/// The identity the connection in `slot` holds, as the policy reads it.
-fn held_identity(c: &Conn) -> peer_policy::Identity<'_> {
-    if c.tls_verified {
-        peer_policy::Identity::Verified(&c.peer_fp[..c.peer_fp_len as usize])
-    } else {
-        peer_policy::Identity::None
-    }
-}
-
-/// The pin configured for replica `peer_id`, if any.
-fn pin_of(s: &ModuleState, peer_id: u8) -> Option<&[u8; PEER_FP_MAX]> {
-    let i = peer_id as usize;
-    (i < MAX_NODES && s.pinned & (1 << i) != 0).then(|| &s.pins[i])
-}
-
-/// `require_identity: principal` — a replica binds from a verified chain
-/// whose principal names it (`principal_prefix` + id), not from a pinned
-/// key: the cluster's authority, not the graph, says which key is whose.
-const REQUIRE_PRINCIPAL: u8 = 2;
-
-/// Does the connection in `slot` hold a verified principal naming `peer_id`?
-fn principal_admitted(s: &ModuleState, slot: usize, peer_id: u8) -> bool {
-    let c = &s.conns[slot];
-    c.tls_verified
-        && peer_policy::principal_names(
-            &s.principal_prefix[..s.principal_prefix_len as usize],
-            peer_id,
-            &c.principal[..c.principal_len as usize],
-        )
-}
-
-/// May the connection in `slot` bind replica `peer_id`
-/// ([`peer_policy::claim_admitted`])?
-fn claim_admitted(s: &ModuleState, slot: usize, peer_id: u8) -> bool {
-    if s.require_identity == REQUIRE_PRINCIPAL {
-        return principal_admitted(s, slot, peer_id);
-    }
-    peer_policy::claim_admitted(
-        s.require_identity != 0,
-        pin_of(s, peer_id),
-        held_identity(&s.conns[slot]),
-    )
-}
-
-/// Judge the claim of replica `peer_id` on the connection in `slot`
-/// ([`peer_policy::judge_claim`]). A report is due when the TLS layer
-/// reports identities to this router and none has arrived yet.
-fn judge_claim(s: &ModuleState, slot: usize, peer_id: u8) -> peer_policy::Claim {
-    let c = &s.conns[slot];
-    let reported = (s.tls_identity < 0 || c.identity_seen).then(|| held_identity(c));
-    if s.require_identity == REQUIRE_PRINCIPAL {
-        // Judged on the report, which a claim may outrun: it waits.
-        return match reported {
-            None => peer_policy::Claim::Wait,
-            Some(_) if principal_admitted(s, slot, peer_id) => peer_policy::Claim::Bind,
-            Some(_) => peer_policy::Claim::Refuse,
-        };
-    }
-    peer_policy::judge_claim(s.require_identity != 0, pin_of(s, peer_id), reported)
-}
-
-/// Refuse the claim of replica `peer_id` and close its connection.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
-/// `&SyscallTable` per the module ABI.
-unsafe fn refuse_claim(s: &mut ModuleState, sys: &SyscallTable, slot: usize, peer_id: u8) {
-    s.claims_refused = s.claims_refused.wrapping_add(1);
-    let mut m = *b"[pr] claim refused p=?";
-    m[21] = b'0' + (peer_id % 10);
-    dev_log(sys, 2, m.as_ptr(), m.len());
-    close_conn(s, sys, s.conns[slot].conn_id);
-    clear_slot(s, slot);
-}
-
-/// Refuse every held claim whose identity report has not come within
-/// [`peer_policy::AWAIT_MS`].
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
-/// `&SyscallTable` per the module ABI.
-unsafe fn refuse_stale_claims(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
-    for slot in 0..s.conn_high as usize {
-        let c = &s.conns[slot];
-        if c.active && c.claim_held && now.wrapping_sub(c.claim_at) > peer_policy::AWAIT_MS {
-            let peer_id = c.frag[2];
-            refuse_claim(s, sys, slot, peer_id);
-        }
-    }
-}
-
-/// Close every peer link whose credential has ended: at its `not_after`
-/// on trusted time (allowing for the time's uncertainty), or — when time
-/// cannot be trusted — once the link has lived `max_link_s`. The peer
-/// redials, and the new handshake checks its credential again.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
-/// `&SyscallTable` per the module ABI.
-unsafe fn close_expired_links(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
-    use abi::kernel_abi::trusted_time as tt;
-    let t = dev_trusted_unix(sys);
-    let trusted = t[tt::OFF_SOURCE_CLASS] != tt::source::UNAVAILABLE
-        && t[tt::OFF_FLAGS] & tt::flags::TRUSTED != 0;
-    let mut secs = [0u8; 8];
-    secs.copy_from_slice(&t[tt::OFF_UNIX_SECONDS..tt::OFF_UNIX_SECONDS + 8]);
-    let mut unc = [0u8; 4];
-    unc.copy_from_slice(&t[tt::OFF_UNCERTAINTY_MS..tt::OFF_UNCERTAINTY_MS + 4]);
-    let time = if trusted {
-        peer_policy::Now::Trusted {
-            secs: u64::from_le_bytes(secs),
-            uncertainty_ms: u32::from_le_bytes(unc),
-        }
-    } else {
-        peer_policy::Now::Untrusted
-    };
-    for slot in 0..MAX_CONNS {
-        let c = &s.conns[slot];
-        if !c.active || !c.identified || c.replica_id < 0 {
-            continue;
-        }
-        let not_after = if c.tls_verified { c.not_after } else { 0 };
-        let ended = peer_policy::link_ended(
-            time,
-            not_after,
-            now.wrapping_sub(c.bound_ms),
-            u64::from(s.max_link_s) * 1000,
-        );
-        if ended {
-            s.links_expired = s.links_expired.wrapping_add(1);
-            dev_log(sys, 2, b"[pr] link expired".as_ptr(), 17);
-            let conn_id = c.conn_id;
-            close_conn(s, sys, conn_id);
-            clear_slot(s, slot);
-        }
-    }
-}
-
-// ── Bind ────────────────────────────────────────────────────
-
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` (or shared
-/// `&ModuleState` where the signature uses one) and supply a valid
-/// `&SyscallTable` whose function pointers reach live kernel
-/// routines per the module ABI in `fluxor_abi`.
-unsafe fn try_bind(s: &mut ModuleState, sys: &SyscallTable) {
-    if s.net_out < 0 {
-        return;
-    }
-
-    // Relaying a client's cursors (`forward_peer`) asks the transport for
-    // the `stream_cursor` sideband on every connection the listener takes.
-    let flags = if s.forward_peer != 0 {
-        net_proto::flag::CURSORS
-    } else {
-        0
-    };
-    let pb = net_proto::bind(s.listen_port, flags);
-    net_write_frame(
-        sys,
-        s.net_out,
-        NCMD_BIND,
-        pb.as_ptr(),
-        pb.len(),
-        s.buf.as_mut_ptr(),
-        BUF_SIZE,
-    );
-    s.bound = true;
-}
-
-/// The transport that carries the connection in `slot`: the dial
-/// transport for a connection this router dialled, when one is wired.
-fn out_for(s: &ModuleState, slot: usize) -> i32 {
-    if s.conns[slot].outbound && s.dial_out >= 0 {
-        s.dial_out
-    } else {
-        s.net_out
-    }
-}
-
-/// The transport new dials go out on.
-fn dial_chan(s: &ModuleState) -> i32 {
-    if s.dial_out >= 0 {
-        s.dial_out
-    } else {
-        s.net_out
-    }
-}
-
-// ── Connect to peers ────────────────────────────────────────
-
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` (or shared
-/// `&ModuleState` where the signature uses one) and supply a valid
-/// `&SyscallTable` whose function pointers reach live kernel
-/// routines per the module ABI in `fluxor_abi`.
-unsafe fn connect_peers(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
-    let out = dial_chan(s);
-    if out < 0 {
-        return;
-    }
-
-    for i in 0..MAX_NODES {
-        if !s.peer_addrs[i].configured || s.peer_addrs[i].connected {
-            continue;
-        }
-        // DIAL-DIRECTION RULE: only the lower self_id dials; the higher
-        // accepts. If both nodes dial each other, the pair holds TWO
-        // TCP links, and the identity dedup ("keep one, close the rest
-        // with this replica_id") runs independently on each node — each
-        // side can keep the OPPOSITE link, so every frame lands on a
-        // link the receiver already closed and the pair loses all
-        // cross-traffic (no heartbeats → split-brain). One dialer =
-        // one link = no dedup race.
-        if (i as u8) <= s.self_id {
-            continue;
-        }
-        if now.wrapping_sub(s.peer_addrs[i].last_attempt_ms) < RECONNECT_MS {
-            continue;
-        }
-        s.peer_addrs[i].last_attempt_ms = now;
-
-        if !wire_channels::writable(sys, out) {
-            return;
-        }
-
-        // The peer is dialled by the authority it was configured with: a
-        // name goes to the network provider as a name, for it to resolve.
-        let peer = &s.peer_addrs[i];
-        let text = &peer.authority[..peer.authority_len as usize];
-        let Some((target, _)) = net_proto::Target::parse(text) else {
-            continue;
-        };
-        let mut payload = [0u8; net_proto::CONNECT_TO_MAX];
-        let n = net_proto::write_connect_to(
-            &mut payload,
-            &net_proto::ConnectTo {
-                sock_type: NSOCK_STREAM,
-                flags: 0,
-                port: peer.port,
-                target,
-                requester_tag: dev_requester_tag(sys),
-            },
-        );
-        if n == 0 {
-            continue;
-        }
-        net_write_frame(
-            sys,
-            out,
-            NCMD_CONNECT_TO,
-            payload.as_ptr(),
-            n,
-            s.buf.as_mut_ptr(),
-            BUF_SIZE,
-        );
-        dev_log(&*s.syscalls, 3, b"[pr] connecting".as_ptr(), 15);
-    }
-}
-
-/// Ask the transport to close a connection (best-effort) so its file is freed.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a
-/// `&SyscallTable` whose function pointers reach live kernel routines per
-/// `fluxor_abi`.
-unsafe fn close_conn(s: &mut ModuleState, sys: &SyscallTable, conn_id: u16) {
-    let slot = find_conn(s, conn_id);
-    let out = if slot < MAX_CONNS {
-        out_for(s, slot)
-    } else {
-        s.net_out
-    };
-    if out < 0 {
-        return;
-    }
-    if !wire_channels::writable(sys, out) {
-        return;
-    }
-    let payload = net_proto::close(conn_id, false);
-    net_write_frame(
-        sys,
-        out,
-        NCMD_CLOSE,
-        payload.as_ptr(),
-        payload.len(),
-        s.buf.as_mut_ptr(),
-        BUF_SIZE,
-    );
-}
-
-/// Write one `CMD_CLOSE` for `conn_id` on `chan`, whole, or nothing.
-unsafe fn write_close(sys: &SyscallTable, scratch: &mut [u8], chan: i32, conn_id: u16) -> bool {
-    if !wire_channels::writable(sys, chan) {
-        return false;
-    }
-    let payload = net_proto::close(conn_id, false);
-    net_write_frame(
-        sys,
-        chan,
-        NCMD_CLOSE,
-        payload.as_ptr(),
-        payload.len(),
-        scratch.as_mut_ptr(),
-        scratch.len(),
-    ) != 0
-}
-
-/// Answer the transport's close of `conn_id` (on the transport `chan`)
-/// with `CMD_CLOSE`, at once or kept for a later step (`close_owed`).
-unsafe fn answer_close(s: &mut ModuleState, sys: &SyscallTable, chan: i32, conn_id: u16, now: u64) {
-    let ModuleState { closes, buf, .. } = s;
-    closes.close(conn_id, chan, now, &mut |ch, id| {
-        write_close(sys, &mut buf[..], ch, id)
-    });
-}
-
-/// Send the closes kept for want of room.
-unsafe fn flush_closes(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
-    if s.closes.is_empty() {
-        return;
-    }
-    let ModuleState { closes, buf, .. } = s;
-    closes.flush(now, &mut |ch, id| write_close(sys, &mut buf[..], ch, id));
-}
-
-/// Tear down peer links that are `connected` but have received no traffic for
-/// `PEER_LIVENESS_MS` — a half-open / silently-dead connection the transport
-/// never reported closed (no `NMSG_CLOSED`). Closing the conn slot(s) and
-/// clearing `connected` lets `connect_peers` redial on the next pass, so a
-/// node recovers from a transient link drop without an external restart.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a
-/// `&SyscallTable` whose function pointers reach live kernel routines per
-/// `fluxor_abi`.
-unsafe fn reconnect_stale_peers(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
-    for i in 0..MAX_NODES {
-        if i == s.self_id as usize {
-            continue;
-        }
-        if !s.peer_addrs[i].configured || !s.peer_addrs[i].connected {
-            continue;
-        }
-        if now.wrapping_sub(s.peer_addrs[i].last_rx_ms) <= PEER_LIVENESS_MS {
-            continue;
-        }
-
-        // Silent past the liveness window → dead link. Close every conn slot
-        // bound to this peer (inbound and/or outbound) and free it so a fresh
-        // dial + identity handshake re-establishes the binding cleanly.
-        let slot = slot_of_replica(s, i as u8);
-        if slot < MAX_CONNS && s.conns[slot].active {
-            close_conn(s, sys, s.conns[slot].conn_id);
-            clear_slot(s, slot);
-        }
-        s.peer_addrs[i].connected = false;
-        // Redial promptly: clear the backoff so connect_peers dials this pass
-        // rather than waiting out a stale RECONNECT_MS window from the last dial.
-        s.peer_addrs[i].last_attempt_ms = now.wrapping_sub(RECONNECT_MS);
-        {
-            let age_s = (now.wrapping_sub(s.peer_addrs[i].last_rx_ms) / 1000) as u32;
-            let mut m = *b"[pr] stale p=? age=????s";
-            m[13] = b'0' + (i as u8 % 10);
-            let mut x = age_s % 10000;
-            for k in (0..4).rev() {
-                m[19 + k] = b'0' + (x % 10) as u8;
-                x /= 10;
-            }
-            dev_log(&*s.syscalls, 2, m.as_ptr(), m.len());
-        }
-    }
+    let mid = wire::SOURCE_ID_PEER_ROUTER;
+    wire_channels::emit_metrics(sys, s.out_metrics, mid, 0, &samples(s));
 }
 
 // ── Inbound event processing ────────────────────────────────
@@ -1950,291 +1334,6 @@ unsafe fn process_net_events(s: &mut ModuleState, sys: &SyscallTable, now: u64) 
     }
 }
 
-// ── Identity exchange ───────────────────────────────────────
-
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` (or shared
-/// `&ModuleState` where the signature uses one) and supply a valid
-/// `&SyscallTable` whose function pointers reach live kernel
-/// routines per the module ABI in `fluxor_abi`.
-unsafe fn send_identity(s: &mut ModuleState, sys: &SyscallTable, slot: usize) {
-    // Mark the identity owed, then try to flush it immediately. The
-    // pending flag is what makes the handshake robust: a write that
-    // hits transport backpressure is retried every step by
-    // `flush_pending_identity` instead of being silently dropped.
-    if !s.conns[slot].identity_pending {
-        s.conns[slot].identity_pending = true;
-        s.identity_owed = s.identity_owed.saturating_add(1);
-    }
-    try_send_identity(s, sys, slot);
-}
-
-/// One identity write attempt for `slot`. Clears `identity_pending`
-/// only when the transport committed the whole frame.
-unsafe fn try_send_identity(s: &mut ModuleState, sys: &SyscallTable, slot: usize) {
-    let out = out_for(s, slot);
-    if out < 0 {
-        return;
-    }
-
-    // CMD_SEND payload: [conn_id:u16 LE] [magic:2 LE] [self_id:1]
-    let mut payload = [0u8; 2 + ID_MSG_LEN];
-    payload[..2].copy_from_slice(&s.conns[slot].conn_id.to_le_bytes());
-    let magic = ID_MAGIC.to_le_bytes();
-    payload[2] = magic[0];
-    payload[3] = magic[1];
-    payload[4] = s.self_id;
-
-    let written = net_write_frame(
-        sys,
-        out,
-        NCMD_SEND,
-        payload.as_ptr(),
-        2 + ID_MSG_LEN,
-        s.buf.as_mut_ptr(),
-        BUF_SIZE,
-    );
-    if written > 0 && s.conns[slot].identity_pending {
-        s.conns[slot].identity_pending = false;
-        s.identity_owed = s.identity_owed.saturating_sub(1);
-    }
-}
-
-/// Retry every owed identity frame. Runs once per step so a handshake
-/// frame dropped under transport backpressure completes on a later
-/// step instead of never; the sweep is skipped outright while
-/// `identity_owed` is zero, which is almost every step.
-unsafe fn flush_pending_identity(s: &mut ModuleState, sys: &SyscallTable) {
-    if s.identity_owed == 0 {
-        return;
-    }
-    for slot in 0..s.conn_high as usize {
-        if s.conns[slot].active && s.conns[slot].identity_pending {
-            try_send_identity(s, sys, slot);
-        }
-    }
-}
-
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` (or shared
-/// `&ModuleState` where the signature uses one) and supply a valid
-/// `&SyscallTable` whose function pointers reach live kernel
-/// routines per the module ABI in `fluxor_abi`.
-unsafe fn handle_identity(
-    s: &mut ModuleState,
-    sys: &SyscallTable,
-    slot: usize,
-    data: &[u8],
-    now: u64,
-) -> bool {
-    if data.is_empty() {
-        return false;
-    }
-    if s.conns[slot].claim_held {
-        // A held claim's dialler waits for our reply before it sends
-        // anything more; data now is not a peer's.
-        let peer_id = s.conns[slot].frag[2];
-        refuse_claim(s, sys, slot, peer_id);
-        return false;
-    }
-
-    // Classification needs the full 3-byte handshake message. The
-    // frame is already consumed, so a first chunk shorter than that is
-    // BUFFERED per-conn (never dropped) and classified once the rest
-    // arrives; otherwise the conn stays unclassified forever.
-    let fl = s.conns[slot].frag_len as usize;
-    if fl + data.len() < ID_MSG_LEN {
-        s.conns[slot].frag[fl..fl + data.len()].copy_from_slice(data);
-        s.conns[slot].frag_len = (fl + data.len()) as u8;
-        return false;
-    }
-    let mut hdr = [0u8; ID_MSG_LEN];
-    hdr[..fl].copy_from_slice(&s.conns[slot].frag[..fl]);
-    hdr[fl..].copy_from_slice(&data[..ID_MSG_LEN - fl]);
-    let total_len = fl + data.len();
-    s.conns[slot].frag_len = 0;
-
-    // Classification: the identity message is `[magic:2][replica_id:1]`
-    // and a peer sends it as its own frame. On an INBOUND conn only a
-    // magic match at EXACTLY that length is a peer handshake — anything
-    // longer is client traffic whose first bytes merely collide with
-    // the magic (0xA0 0xC1 is a perfectly ordinary start for a binary
-    // client record). An OUTBOUND conn is a peer link BY CONSTRUCTION
-    // (this module only ever dials configured peer addresses), so a
-    // longer first chunk carrying the magic is the peer's identity
-    // COALESCED with its first raft frames: TCP segments freely merge
-    // the reply with the heartbeat behind it. Accept the identity and
-    // route the tail as normal peer data. Classifying such a conn as
-    // a client instead strands the handshake — the dialer never sees
-    // `connected`, redials forever, and the pair carries no raft
-    // traffic at all.
-    //
-    // The claimed id must be a CONFIGURED peer and not our own. Our
-    // own id would bind a slot the liveness reaper skips by
-    // construction (`reconnect_stale_peers` passes over `self_id`),
-    // leaving an unreapable slot that broadcast routing keeps
-    // feeding; an unconfigured id cannot be a peer of this graph at
-    // all. Both also narrow the coalesced-length relaxation below to
-    // frames that really can be a peer handshake.
-    let magic = u16::from_le_bytes([hdr[0], hdr[1]]);
-    let claimed = hdr[2];
-    let is_peer_identity = magic == ID_MAGIC
-        && (claimed as usize) < MAX_NODES
-        && claimed != s.self_id
-        && s.peer_addrs[claimed as usize].configured
-        && (total_len == ID_MSG_LEN || (s.conns[slot].outbound && total_len > ID_MSG_LEN));
-    if !is_peer_identity {
-        // Not a peer — treat as client (no identity exchange)
-        s.conns[slot].identified = true;
-        s.conns[slot].replica_id = -1; // client
-
-        // Forward everything that arrived — buffered fragment plus this
-        // chunk (it's application data, not identity). Prepend the SLOT
-        // INDEX (the `wire::ConnId`, u16 LE) for response routing.
-        // Frame as MSG_CLIENT_FRAME so concurrent first-data records
-        // from different conns stay demarcated on the byte FIFO (see
-        // wire::MSG_CLIENT_FRAME).
-        //
-        // Same `ROUTE_FRAME_MAX` bound as the steady-state path above:
-        // the gateway's `surface::msg_buf` is `2 + ROUTE_FRAME_MAX` and
-        // channel_read_msg silently discards a larger payload, so a
-        // reassembled record past the budget is dropped and COUNTED
-        // here rather than vanishing downstream.
-        if s.cleartext >= 0 {
-            if total_len > ROUTE_FRAME_MAX {
-                s.frames_dropped = s.frames_dropped.wrapping_add(1);
-                dev_log(sys, 2, b"[pr] oversize first".as_ptr(), 19);
-                return false;
-            }
-            let mut tagged = [0u8; CLIENT_FRAME_MAX];
-            tagged[..2].copy_from_slice(&(slot as u16).to_le_bytes());
-            tagged[2..2 + fl].copy_from_slice(&hdr[..fl]);
-            tagged[2 + fl..2 + total_len].copy_from_slice(data);
-            // Refused → retained; `true` tells the caller to stop
-            // draining until it lands, as for a stashed peer tail.
-            return !deliver_client_frame(
-                s,
-                sys,
-                wire::MSG_CLIENT_FRAME,
-                &tagged[..2 + total_len],
-                now,
-            );
-        }
-        return false;
-    }
-
-    let peer_id = hdr[2];
-
-    // Pinned identity: the claim binds only from a connection whose TLS
-    // identity is established and whose key is the claimed replica's pin.
-    match judge_claim(s, slot, peer_id) {
-        peer_policy::Claim::Bind => {}
-        peer_policy::Claim::Wait if total_len == ID_MSG_LEN => {
-            // The report comes on its own channel and can trail the
-            // claim; `apply_identity` judges the claim when it lands.
-            let c = &mut s.conns[slot];
-            c.frag = hdr;
-            c.frag_len = ID_MSG_LEN as u8;
-            c.claim_held = true;
-            c.claim_at = now;
-            return false;
-        }
-        // A claim with frames behind it cannot be held whole.
-        peer_policy::Claim::Wait | peer_policy::Claim::Refuse => {
-            refuse_claim(s, sys, slot, peer_id);
-            return false;
-        }
-    }
-
-    // The in-band claim names the replica; the TLS layer says which key
-    // made it. The transport cannot name a replica
-    // itself — it has no idea what one is — so the check is that the
-    // claim is consistent across keys rather than that it matches a
-    // transport-supplied id.
-    if s.conns[slot].tls_verified {
-        let fp_len = s.conns[slot].peer_fp_len as usize;
-        let mut fp = [0u8; PEER_FP_MAX];
-        fp[..fp_len].copy_from_slice(&s.conns[slot].peer_fp[..fp_len]);
-        if replica_held_by_other_key(s, slot, peer_id, &fp[..fp_len]) {
-            dev_log(&*s.syscalls, 2, b"[pr] replica key clash".as_ptr(), 22);
-            unbind_replica(s, slot);
-            s.conns[slot].identified = false;
-            return false;
-        }
-    }
-    // Dedupe below evicts the previous holder of this replica id;
-    // binding happens after that so the index names this slot.
-    s.conns[slot].identified = true;
-    s.peer_addrs[peer_id as usize].connected = true;
-    {
-        let mut m = *b"[pr] conn up p=?";
-        m[15] = b'0' + (peer_id % 10);
-        dev_log(sys, 2, m.as_ptr(), m.len());
-    }
-    if s.require_identity == REQUIRE_PRINCIPAL
-        && s.voters != 0
-        && peer_id >= s.voters
-        && (peer_id as usize) < 8
-    {
-        // A fresh binding is asked for now (and logged once).
-        s.learner_ask_at[peer_id as usize] = 0;
-        s.learners_fresh |= 1 << peer_id;
-    }
-    // Fresh link — start the liveness window now so a just-established peer
-    // isn't immediately judged stale before its first data frame.
-    s.peer_addrs[peer_id as usize].last_rx_ms = now;
-
-    // Dedupe: this (newest) conn is the live one for the peer. Only
-    // one direction is ever in play — `connect_peers` dials strictly
-    // upward (`peer_id <= self_id` is skipped), so every slot bound
-    // to a given peer here shares one `outbound` value and a pair
-    // holds exactly one link. Duplicates therefore mean the OLD conn
-    // lingered half-open past a reconnect, and `find_conn_by_replica`
-    // (outbound routing) would keep posting AEs into the dead one.
-    // Closing every other conn bound to this replica forces routing
-    // onto the live conn; TCP is full-duplex, so one conn carries
-    // both directions. This is what lets a reconnected follower
-    // receive AEs rather than merely complete the handshake.
-    //
-    // The closing side keeps `connected`: the slot is emptied before
-    // the transport's NMSG_CLOSED notice lands, so that arm's
-    // `find_conn` misses and never clears the flag — nobody redials
-    // into fresh churn.
-    let other = slot_of_replica(s, peer_id);
-    if other < MAX_CONNS && other != slot && s.conns[other].active {
-        close_conn(s, sys, s.conns[other].conn_id);
-        clear_slot(s, other);
-        let mut m = *b"[pr] dedup close p=?";
-        m[19] = b'0' + (peer_id % 10);
-        dev_log(sys, 3, m.as_ptr(), m.len());
-    }
-    bind_replica(s, slot, peer_id);
-    s.conns[slot].bound_ms = now;
-
-    // If we're the inbound side, reply with our identity
-    if !s.conns[slot].outbound {
-        send_identity(s, sys, slot);
-    }
-
-    dev_log(&*s.syscalls, 3, b"[pr] peer ok".as_ptr(), 12);
-
-    // Coalesced tail after the identity prefix (outbound conns only —
-    // inbound identity is exact-length by classification): the peer's
-    // first raft frames, merged into the same TCP segment as its
-    // identity reply. They enter the same per-record walk as steady-
-    // state peer bytes; a partial record waits for its next chunk, and
-    // a backpressured destination retains the rest (`true` tells the
-    // caller to stop draining).
-    s.peer_tail_len[peer_id as usize] = 0;
-    let consumed = ID_MSG_LEN - fl;
-    if s.conns[slot].outbound && data.len() > consumed {
-        return ingest_peer_bytes(s, sys, peer_id, &data[consumed..]);
-    }
-    false
-}
-
 /// Feed `bytes` from replica `rid` into the per-record walk, prefixed
 /// by whatever partial record the previous chunk left. Returns true
 /// when a destination refused and the remainder was retained — the
@@ -2307,6 +1406,9 @@ unsafe fn route_peer_records(
         partitions: s.partitions,
         raft_rpc: s.raft_rpc,
         peer_rx: s.peer_rx,
+        rid,
+        surface: &mut s.surface,
+        decided: None,
     };
     let episodes = s.inb_gate.episodes;
     let (end, w) = inbound_gate::walk(
@@ -2316,6 +1418,21 @@ unsafe fn route_peer_records(
         &mut s.inb_gate,
         &mut sink,
     );
+    let decided = sink.decided;
+    s.surface.held_in = s.surface.held_in.wrapping_add(w.held);
+    match decided {
+        Some(surface_gate::PeerSurface::Equal) => {
+            let mut m = *b"[pr] peer surface ok p=?";
+            m[23] = b'0' + (rid % 10);
+            dev_log(sys, 3, m.as_ptr(), m.len());
+        }
+        Some(_) => {
+            let mut m = *b"[pr] peer surface differs; link refused p=?";
+            m[42] = b'0' + (rid % 10);
+            dev_log(sys, 1, m.as_ptr(), m.len());
+        }
+        None => {}
+    }
     s.rx_by_replica[r] = s.rx_by_replica[r].wrapping_add(w.delivered);
     s.partitions_refused = s.partitions_refused.wrapping_add(w.partitions_refused);
     // A shed record is a dropped frame: counted where every other
@@ -2360,13 +1477,18 @@ unsafe fn route_peer_records(
 const DEST_RPC: usize = 0;
 const DEST_REPL: usize = 1;
 
-/// The inbound walk's view of this router: the graph's partition scope
-/// and the two consensus inputs.
+/// The inbound walk's view of this router: the graph's partition scope,
+/// the two consensus inputs, and the sending replica's surface check.
 struct PeerSink<'a> {
     sys: &'a SyscallTable,
     partitions: u16,
     raft_rpc: i32,
     peer_rx: i32,
+    /// The replica these bytes came from.
+    rid: u8,
+    surface: &'a mut surface_gate::SurfaceGate<MAX_NODES>,
+    /// The verdict a `MSG_PEER_SURFACE` record in this walk decided.
+    decided: Option<surface_gate::PeerSurface>,
 }
 
 impl PeerSink<'_> {
@@ -2380,6 +1502,24 @@ impl PeerSink<'_> {
 }
 
 impl inbound_gate::Sink for PeerSink<'_> {
+    fn intercept(&mut self, msg_type: u8, payload: &[u8]) -> inbound_gate::Intercept {
+        match self.surface.inbound(
+            self.rid,
+            msg_type == wire::MSG_PEER_SURFACE,
+            payload,
+            &surface::CLUSTOR_SURFACE_DIGEST,
+        ) {
+            surface_gate::Inbound::Surface(v) => {
+                if v.is_some() {
+                    self.decided = v;
+                }
+                inbound_gate::Intercept::Consumed
+            }
+            surface_gate::Inbound::Route => inbound_gate::Intercept::Route,
+            surface_gate::Inbound::Held => inbound_gate::Intercept::Held,
+        }
+    }
+
     fn admitted(&mut self, partition: u16) -> bool {
         // Out of this graph's groups: not this peer's to speak for.
         peer_policy::partition_admitted(self.partitions, partition)
@@ -2401,8 +1541,7 @@ impl inbound_gate::Sink for PeerSink<'_> {
         // a valid slice for the length passed.
         unsafe {
             wire_channels::writable(self.sys, ch)
-                && (self.sys.channel_write)(ch, record.as_ptr(), record.len())
-                    == record.len() as i32
+                && wire_channels::write_record(self.sys, ch, record) == record.len() as i32
         }
     }
 
@@ -2410,461 +1549,6 @@ impl inbound_gate::Sink for PeerSink<'_> {
         // SAFETY: as `write`.
         unsafe { !wire_channels::writable(self.sys, self.chan(dest)) }
     }
-}
-
-// ── Outbound routing ────────────────────────────────────────
-
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` (or shared
-/// `&ModuleState` where the signature uses one) and supply a valid
-/// `&SyscallTable` whose function pointers reach live kernel
-/// routines per the module ABI in `fluxor_abi`.
-unsafe fn route_outbound_chan(s: &mut ModuleState, sys: &SyscallTable, chan: i32) {
-    if chan < 0 || s.net_out < 0 {
-        return;
-    }
-    // A retained frame goes first: it is older than anything still on
-    // the channel, and its remaining copies are owed before any newer
-    // frame's.
-    if !flush_out_stash(s, sys) {
-        return;
-    }
-
-    // Per-step route budget. Eight frames per step was sized for one
-    // Raft group per engine; K groups share this channel, and a burst
-    // that lands in one step — every hosted group's heartbeat, or a
-    // vote round — must leave in the same step or the channel behind it
-    // fills and the writer starts refusing. `net_out` writability is
-    // the real bound; this only caps the work one step can do.
-    for _ in 0..ROUTE_FRAMES_PER_STEP {
-        if !wire_channels::readable(sys, chan) {
-            break;
-        }
-
-        // The frame's connection is unknown until it is read, so both
-        // transports must have room.
-        if !wire_channels::writable(sys, s.net_out)
-            || (s.dial_out >= 0 && !wire_channels::writable(sys, s.dial_out))
-        {
-            break;
-        }
-
-        let (target, partition_id, msg_type, plen) =
-            wire_channels::channel_read_routed_partitioned(sys, chan, &mut s.buf);
-        if plen == 0 && msg_type == 0 {
-            break;
-        }
-
-        // Copy to stack to release borrow on s.buf. Sized for the
-        // largest legal peer frame: an AppendEntries carrying a full
-        // proposal batch (2 KiB) plus headers. A frame OVER the budget
-        // is dropped whole and counted — truncating it would poison
-        // the peer's framed stream.
-        let pl = plen as usize;
-        if pl > ROUTE_FRAME_MAX {
-            s.frames_dropped = s.frames_dropped.wrapping_add(1);
-            dev_log(sys, 2, b"[pr] oversize route".as_ptr(), 19);
-            continue;
-        }
-        let mut local = [0u8; ROUTE_FRAME_MAX];
-        local[..pl].copy_from_slice(&s.buf[..pl]);
-
-        if let Err(next) =
-            deliver_peer_frame(s, sys, target, 0, partition_id, msg_type, &local[..pl])
-        {
-            // `net_out` refused a copy. The frame is already off the
-            // channel, so retain it with the replica to resume from and
-            // stop routing until it goes: dropping it would lose a
-            // heartbeat or a vote for exactly one peer, and a snapshot
-            // chunk is never re-sent at all.
-            s.out_stash[..pl].copy_from_slice(&local[..pl]);
-            s.out_stash_len = pl as u16;
-            s.out_stash_next = next as u16;
-            s.out_stash_target = target;
-            s.out_stash_msg_type = msg_type;
-            s.out_stash_partition = partition_id;
-            s.tx_refused = s.tx_refused.wrapping_add(1);
-            if !s.tx_stalled {
-                s.tx_stalled = true;
-                dev_log(sys, 2, b"[pr] tx stall".as_ptr(), 13);
-            }
-            break;
-        }
-    }
-}
-
-/// Hand one routed frame to every conn it addresses, resuming a
-/// broadcast at replica id `from`. `Err(rid)` names the first peer
-/// whose copy `net_out` refused, so the caller can retain the frame and
-/// resume there; copies before it went out and are not re-sent.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a
-/// `&SyscallTable` whose function pointers reach live kernel routines
-/// per `fluxor_abi`.
-unsafe fn deliver_peer_frame(
-    s: &mut ModuleState,
-    sys: &SyscallTable,
-    target: u8,
-    from: usize,
-    partition_id: u16,
-    msg_type: u8,
-    data: &[u8],
-) -> Result<(), usize> {
-    if target == wire::TARGET_BROADCAST {
-        for rid in from..MAX_NODES {
-            let slot = slot_of_replica(s, rid as u8);
-            if slot >= MAX_CONNS || !s.conns[slot].active || !s.conns[slot].identified {
-                continue;
-            }
-            if !send_to_conn(s, sys, slot, partition_id, msg_type, data) {
-                return Err(rid);
-            }
-        }
-        return Ok(());
-    }
-    let slot = find_conn_by_replica(s, target);
-    if slot < MAX_CONNS {
-        if send_to_conn(s, sys, slot, partition_id, msg_type, data) {
-            Ok(())
-        } else {
-            Err(slot)
-        }
-    } else {
-        // There is no live link to carry it. Raft re-covers its own
-        // RPCs on the next heartbeat, but a snapshot chunk is
-        // offset-ordered and never re-sent, so a silent loss here
-        // strands an install. Count and say so once per occurrence
-        // rather than dropping invisibly.
-        s.frames_dropped = s.frames_dropped.wrapping_add(1);
-        dev_log(sys, 2, b"[pr] no route to peer".as_ptr(), 21);
-        Ok(())
-    }
-}
-
-/// Retry the retained outbound peer frame. Returns true when nothing
-/// is retained afterwards.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a
-/// `&SyscallTable` whose function pointers reach live kernel routines
-/// per `fluxor_abi`.
-unsafe fn flush_out_stash(s: &mut ModuleState, sys: &SyscallTable) -> bool {
-    let len = s.out_stash_len as usize;
-    if len == 0 {
-        return true;
-    }
-    let mut local = [0u8; ROUTE_FRAME_MAX];
-    local[..len].copy_from_slice(&s.out_stash[..len]);
-    let (target, from, pid, mt) = (
-        s.out_stash_target,
-        s.out_stash_next as usize,
-        s.out_stash_partition,
-        s.out_stash_msg_type,
-    );
-    match deliver_peer_frame(s, sys, target, from, pid, mt, &local[..len]) {
-        Ok(()) => {
-            s.out_stash_len = 0;
-            s.tx_stalled = false;
-            true
-        }
-        Err(next) => {
-            s.out_stash_next = next as u16;
-            s.tx_refused = s.tx_refused.wrapping_add(1);
-            false
-        }
-    }
-}
-
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` (or shared
-/// `&ModuleState` where the signature uses one) and supply a valid
-/// `&SyscallTable` whose function pointers reach live kernel
-/// routines per the module ABI in `fluxor_abi`.
-/// Send data to a peer connection with the 5-byte partitioned wire
-/// envelope: `[partition_id:u16 LE][msg_type:u8][len:u16 LE][data]`.
-/// Wrapped in a CMD_SEND frame as:
-/// CMD_SEND [conn_id:u16 LE] [partition_id:u16] [msg_type:u8] [len:u16 LE] [data]
-/// Returns whether the frame was accepted by `net_out`. An oversize
-/// frame is dropped, counted, and reported as accepted — it can never
-/// go out, so retaining it would stall the link for ever.
-unsafe fn send_to_conn(
-    s: &mut ModuleState,
-    sys: &SyscallTable,
-    slot: usize,
-    partition_id: u16,
-    msg_type: u8,
-    data: &[u8],
-) -> bool {
-    let out = out_for(s, slot);
-    if out < 0 {
-        return true;
-    }
-
-    // CMD_SEND payload: [conn_id:u16 LE] [envelope: 5 bytes + data:N]
-    // Staged at SEND_STAGE_MAX so the full route budget fits: callers
-    // carry up to ROUTE_FRAME_MAX of batched-AE / snapshot-chunk data
-    // and the route loop has already consumed the frame. The guard
-    // below is residual only — count it, never lose it in silence.
-    let envelope_len = wire::PARTITIONED_HDR + data.len();
-    let payload_len = 2 + envelope_len;
-    let mut payload = [0u8; SEND_STAGE_MAX];
-    if payload_len > SEND_STAGE_MAX {
-        s.frames_dropped = s.frames_dropped.wrapping_add(1);
-        dev_log(sys, 2, b"[pr] oversize send".as_ptr(), 18);
-        return true;
-    }
-
-    payload[..2].copy_from_slice(&s.conns[slot].conn_id.to_le_bytes());
-    let pid = partition_id.to_le_bytes();
-    payload[2] = pid[0];
-    payload[3] = pid[1];
-    payload[4] = msg_type;
-    let lb = (data.len() as u16).to_le_bytes();
-    payload[5] = lb[0];
-    payload[6] = lb[1];
-    if !data.is_empty() {
-        payload[7..7 + data.len()].copy_from_slice(data);
-    }
-    let n = net_write_frame(
-        sys,
-        out,
-        NCMD_SEND,
-        payload.as_ptr(),
-        payload_len,
-        s.buf.as_mut_ptr(),
-        BUF_SIZE,
-    );
-    if n == 0 {
-        return false;
-    }
-    s.bytes_out = s.bytes_out.wrapping_add(data.len() as u64); // egress
-    let rid = s.conns[slot].replica_id;
-    if rid >= 0 && (rid as usize) < MAX_NODES {
-        s.tx_by_replica[rid as usize] = s.tx_by_replica[rid as usize].wrapping_add(1);
-    }
-    true
-}
-
-// ── Client response routing ─────────────────────────────────
-
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` (or shared
-/// `&ModuleState` where the signature uses one) and supply a valid
-/// `&SyscallTable` whose function pointers reach live kernel
-/// routines per the module ABI in `fluxor_abi`.
-/// Read slot-tagged responses from the gateway and send back to
-/// the originating TCP connection.
-/// Format: [slot: u16 LE] [msg_type: u8] [len: u16 LE] [payload]
-/// The tag is the `wire::ConnId`: the connection-table SLOT INDEX this
-/// router stamped on the inbound MSG_CLIENT_FRAME. It is used only to
-/// look the slot up; the outgoing NCMD_SEND carries the slot's
-/// transport u16 LE conn id.
-unsafe fn route_client_responses(s: &mut ModuleState, sys: &SyscallTable) {
-    if s.client_resp < 0 || s.net_out < 0 {
-        return;
-    }
-
-    // An ack retained from a previous step goes first; while it can't
-    // be flushed nothing new is consumed, so a response read off the
-    // gateway channel is never dropped.
-    if !flush_resp_stash(s, sys) {
-        return;
-    }
-
-    // 32/tick: durability acks resolve in bursts (one group fsync
-    // covers many publishes), so a tighter quota — not the pipeline —
-    // becomes the cap on client response throughput.
-    for _ in 0..32 {
-        // Egress gate BEFORE consume: net_out must look writable before
-        // an ack is taken off the channel. poll(OUT) only promises
-        // ">=1 byte free", so the atomic net_write_frame can still
-        // refuse — the retained stash below catches that residue.
-        if !wire_channels::writable(sys, s.net_out) {
-            break;
-        }
-
-        if !wire_channels::readable(sys, s.client_resp) {
-            break;
-        }
-
-        // Envelope-framed read so back-to-back writes from the
-        // codecs / response_mux don't coalesce on the byte FIFO.
-        // Almost every frame routes the same way (NCMD_SEND of
-        // `[conn_id][data]` to the connected client); the one that does
-        // not is the close command below.
-        let (msg_type, plen) = wire_channels::channel_read_msg(sys, s.client_resp, &mut s.buf);
-        let len = plen as usize;
-        // A close request is `[conn_id:u16 LE]` alone — two bytes, so
-        // it is checked BEFORE the 3-byte minimum every data frame has.
-        if msg_type == wire::MSG_CONN_CLOSE_REQUEST && len >= 2 {
-            let slot = u16::from_le_bytes([s.buf[0], s.buf[1]]) as usize;
-            // Clients are closed this way; a replica's link is not.
-            if slot < MAX_CONNS && s.conns[slot].active && s.conns[slot].replica_id < 0 {
-                let cid = s.conns[slot].conn_id;
-                // Same teardown a peer-initiated close takes, so the
-                // downstream MSG_CONN_CLOSED notice still fires and no
-                // per-connection state is left behind.
-                close_conn(s, sys, cid);
-            }
-            continue;
-        }
-        // `[conn_id][consumer_cursor:u64][in_bytes:u64]`: the client's
-        // deliveries through `in_bytes` are consumed. Relayed in order
-        // with its responses through the same stash, so the transport
-        // never counts a delivery consumed ahead of the response written
-        // for it.
-        if msg_type == wire::MSG_CLIENT_DELIVERED {
-            let n = stream_cursor::DELIVERED_LEN;
-            if len != n {
-                continue;
-            }
-            let slot = u16::from_le_bytes([s.buf[0], s.buf[1]]) as usize;
-            if s.forward_peer == 0
-                || slot >= MAX_CONNS
-                || !s.conns[slot].active
-                || s.conns[slot].outbound
-                || s.conns[slot].replica_id >= 0
-            {
-                continue;
-            }
-            let conn_id = s.conns[slot].conn_id;
-            s.resp_stash[..2].copy_from_slice(&conn_id.to_le_bytes());
-            s.resp_stash[2..n].copy_from_slice(&s.buf[2..n]);
-            s.resp_stash_len = n as u16;
-            s.resp_stash_cmd = NCMD_DELIVERED;
-            if !flush_resp_stash(s, sys) {
-                break;
-            }
-            continue;
-        }
-        if len < 3 {
-            continue;
-        }
-
-        // The gateway's u16 LE tag is the slot index we stamped on
-        // ingress; resolve it to the live connection's transport conn
-        // id. A stale/out-of-range tag (conn closed since the request)
-        // drops the response — there is nowhere valid to send it.
-        let slot = u16::from_le_bytes([s.buf[0], s.buf[1]]) as usize;
-        if slot >= MAX_CONNS || !s.conns[slot].active {
-            continue;
-        }
-        // A replica's link carries partitioned peer records only: a
-        // client response written onto it is read by the peer as a
-        // record header, desyncing the stream. Such a tag is no wire
-        // client's (another namespace's conn_id, or a stale one).
-        if s.conns[slot].replica_id >= 0 {
-            s.frames_dropped = s.frames_dropped.wrapping_add(1);
-            dev_log(sys, 2, b"[pr] client resp to a peer link".as_ptr(), 31);
-            continue;
-        }
-        let conn_id = s.conns[slot].conn_id;
-
-        // CMD_SEND payload: [conn_id:u16 LE] [data]
-        //
-        // Staged in the persistent resp_stash — sized to BUF_SIZE, the
-        // largest response a channel can carry: any smaller cap
-        // silently drops the big client responses (a Kafka Fetch, an
-        // MQTT delivery) while small acks still pass. State-owned
-        // rather than a stack array so the hot path never re-zeroes
-        // 8 KiB per iteration (256 KiB at this loop's 32-frame bound).
-        let data_len = len - 2; // strip the u16 LE slot tag
-        let payload_len = 2 + data_len; // 2 (conn_id u16 LE) + data
-        if NET_FRAME_HDR + payload_len > BUF_SIZE {
-            // Cannot ever transit net_write_frame's scratch — a
-            // producer bug, counted rather than wedging the stash.
-            s.frames_dropped = s.frames_dropped.wrapping_add(1);
-            continue;
-        }
-        s.resp_stash[..2].copy_from_slice(&conn_id.to_le_bytes());
-        s.resp_stash[2..payload_len].copy_from_slice(&s.buf[2..len]);
-        s.resp_stash_len = payload_len as u16;
-        s.resp_stash_cmd = NCMD_SEND;
-        if !flush_resp_stash(s, sys) {
-            // net_out refused the atomic write after all; the ack is
-            // retained for next step instead of vanishing.
-            break;
-        }
-    }
-}
-
-/// Try to send the retained client-response command payload. Returns
-/// true when the stash is empty afterwards (nothing retained, or the
-/// send just succeeded).
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a
-/// `&SyscallTable` whose function pointers reach live kernel routines
-/// per `fluxor_abi`.
-unsafe fn flush_resp_stash(s: &mut ModuleState, sys: &SyscallTable) -> bool {
-    let len = s.resp_stash_len as usize;
-    if len == 0 {
-        return true;
-    }
-    let n = net_write_frame(
-        sys,
-        s.net_out,
-        s.resp_stash_cmd,
-        s.resp_stash.as_ptr(),
-        len,
-        s.buf.as_mut_ptr(),
-        BUF_SIZE,
-    );
-    if n > 0 {
-        s.resp_stash_len = 0;
-        true
-    } else {
-        false
-    }
-}
-
-/// Write one client frame to `cleartext`, retaining it when the
-/// consumer refuses. `false` means the frame is held: the caller must
-/// stop draining inbound events so nothing overtakes it. Only one
-/// frame is ever held, because the drain stops on the first refusal.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
-/// `&SyscallTable` per the module ABI.
-unsafe fn deliver_client_frame(
-    s: &mut ModuleState,
-    sys: &SyscallTable,
-    msg_type: u8,
-    frame: &[u8],
-    now: u64,
-) -> bool {
-    if s.cleartext < 0 || frame.len() > s.client_stash.len() || frame.len() < 2 {
-        return true;
-    }
-    // A client's frames reach the admission stage after its identity,
-    // or it would judge them by no identity — or by the slot's last one.
-    let slot = u16::from_le_bytes([frame[0], frame[1]]) as usize;
-    let waits = msg_type == wire::MSG_CLIENT_FRAME && slot < MAX_CONNS && identity_due(s, slot);
-    if !waits && wire_channels::channel_write_msg(sys, s.cleartext, msg_type, frame) > 0 {
-        return true;
-    }
-    if !waits {
-        s.client_refused = s.client_refused.wrapping_add(1);
-    }
-    s.client_stash[..frame.len()].copy_from_slice(frame);
-    s.client_stash_len = frame.len() as u16;
-    s.client_stash_type = msg_type;
-    s.client_stash_slot = slot as u16;
-    s.client_stash_conn = if slot < MAX_CONNS {
-        s.conns[slot].conn_id
-    } else {
-        0
-    };
-    s.client_stash_at = now;
-    false
 }
 
 /// Resend the retained client frame. `true` when nothing is held any
@@ -2945,157 +1629,6 @@ unsafe fn flush_inbound_stash(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     }
 }
 
-// ── Helpers ─────────────────────────────────────────────────
-
-/// Find a free slot, scanning from the `next_alloc` cursor and
-/// wrapping. The cursor moves past each hand-out, so the scan is O(1)
-/// amortised: it only walks the slots the previous allocations left
-/// behind. The caller registers the slot with `register_conn`.
-fn alloc_conn(s: &mut ModuleState) -> Option<usize> {
-    let start = s.next_alloc as usize;
-    for k in 0..MAX_CONNS {
-        let i = (start + k) % MAX_CONNS;
-        if !s.conns[i].active {
-            s.next_alloc = ((i + 1) % MAX_CONNS) as u16;
-            return Some(i);
-        }
-    }
-    None
-}
-
-/// Make `slot` the live `Conn` for transport `conn_id` and index it.
-/// The caller has already reaped any stale slot holding that id.
-fn register_conn(s: &mut ModuleState, slot: usize, conn_id: u16, generation: u16, outbound: bool) {
-    s.conns[slot] = Conn {
-        conn_id,
-        generation,
-        active: true,
-        outbound,
-        ..Conn::empty()
-    };
-    s.slot_by_conn[conn_id as usize] = (slot + 1) as u16;
-    if slot + 1 > s.conn_high as usize {
-        s.conn_high = (slot + 1) as u16;
-    }
-}
-
-/// Empty `slot` and drop every index entry that names it: the conn-id
-/// reverse index, the replica index and the owed-identity count.
-/// `conn_high` shrinks when the top slot goes, so the sweeps stay
-/// bounded by the live population.
-fn clear_slot(s: &mut ModuleState, slot: usize) {
-    let c = s.conns[slot];
-    if c.active && s.slot_by_conn[c.conn_id as usize] == (slot + 1) as u16 {
-        s.slot_by_conn[c.conn_id as usize] = 0;
-    }
-    unbind_replica(s, slot);
-    if c.active && c.identity_pending {
-        s.identity_owed = s.identity_owed.saturating_sub(1);
-    }
-    if c.active && c.identity_forwarded && (s.revokes_len as usize) < REVOKES_MAX {
-        s.revokes[s.revokes_len as usize] = slot as u16;
-        s.revokes_len += 1;
-    }
-    s.conns[slot] = Conn::empty();
-    while s.conn_high > 0 && !s.conns[s.conn_high as usize - 1].active {
-        s.conn_high -= 1;
-    }
-}
-
-/// Name `slot` as the link to `replica_id`. The identity dedup has
-/// evicted any previous holder, so the index stays one slot per peer.
-fn bind_replica(s: &mut ModuleState, slot: usize, replica_id: u8) {
-    s.conns[slot].replica_id = replica_id as i8;
-    if (replica_id as usize) < MAX_NODES {
-        s.slot_by_replica[replica_id as usize] = (slot + 1) as u16;
-    }
-}
-
-/// Forget which replica `slot` links to, in the slot and in the index.
-fn unbind_replica(s: &mut ModuleState, slot: usize) {
-    let rid = s.conns[slot].replica_id;
-    if rid >= 0
-        && (rid as usize) < MAX_NODES
-        && s.slot_by_replica[rid as usize] == (slot + 1) as u16
-    {
-        s.slot_by_replica[rid as usize] = 0;
-    }
-    s.conns[slot].replica_id = -1;
-}
-
-/// Slot whose `replica_id` is `replica_id`, or `MAX_CONNS`. No liveness
-/// filter beyond the index itself; callers apply their own.
-fn slot_of_replica(s: &ModuleState, replica_id: u8) -> usize {
-    if (replica_id as usize) >= MAX_NODES {
-        return MAX_CONNS;
-    }
-    let v = s.slot_by_replica[replica_id as usize];
-    if v == 0 {
-        MAX_CONNS
-    } else {
-        (v - 1) as usize
-    }
-}
-
-/// Whether an active, identified link to `replica_id` remains.
-fn still_linked(s: &ModuleState, replica_id: u8) -> bool {
-    let slot = slot_of_replica(s, replica_id);
-    slot < MAX_CONNS && s.conns[slot].active && s.conns[slot].identified
-}
-
-/// Reap any slot still holding `conn_id` before registering a NEW
-/// transport conn under that id. Transport conn ids are recycled
-/// (lowest free slot), and a slot can go stale without an
-/// `NMSG_CLOSED` ever landing (event pressure during a proposal
-/// burst, a peer killed mid-stream). A stale slot with a recycled id
-/// is poison: the identity dedup "close the other conns to this
-/// peer" then calls `close_conn` with the ghost's id — which the
-/// transport resolves to the FRESH connection and kills it, every
-/// redial, indefinitely (the identity refresh keeps the ghost from
-/// ever aging past the staleness reaper). The transport never has
-/// two live conns under one id, so a collision at registration
-/// PROVES the old slot is dead: clear it slot-only — no
-/// `close_conn`, the id now belongs to the new conn — and drop the
-/// peer's `connected` claim if the ghost was its last identified
-/// link, so `connect_peers` may redial for real.
-unsafe fn reap_conn_id(s: &mut ModuleState, sys: &SyscallTable, conn_id: u16) {
-    let i = find_conn(s, conn_id);
-    if i >= MAX_CONNS {
-        return;
-    }
-    let rid = s.conns[i].replica_id;
-    clear_slot(s, i);
-    // A reaped CLIENT slot must be announced exactly as a normal
-    // close is: the gateway keys correlation state, codec
-    // reassembly and session membership by the SLOT INDEX we
-    // stamp on MSG_CLIENT_FRAME, and `alloc_conn` hands a freed
-    // index back to a later conn. Skipping the notice would let a
-    // new client inherit the previous occupant's in-flight state
-    // and receive its responses.
-    if rid < 0 && s.cleartext >= 0 {
-        wire_channels::channel_write_msg(
-            sys,
-            s.cleartext,
-            wire::MSG_CONN_CLOSED,
-            &(i as u16).to_le_bytes(),
-        );
-    }
-    if rid >= 0 && (rid as usize) < MAX_NODES && !still_linked(s, rid as u8) {
-        s.peer_addrs[rid as usize].connected = false;
-    }
-}
-
-/// Slot holding transport `conn_id`, or `MAX_CONNS`: one read of the
-/// reverse index, on every inbound event.
-fn find_conn(s: &ModuleState, conn_id: u16) -> usize {
-    let v = s.slot_by_conn[conn_id as usize];
-    if v == 0 {
-        MAX_CONNS
-    } else {
-        (v - 1) as usize
-    }
-}
-
 /// Destination channel for one peer frame type: replication responses
 /// and snapshot streams → `peer_rx`; Raft control RPCs → `raft_rpc`.
 /// -1 = untrusted shape from a peer, dropped by the caller. Single
@@ -3144,21 +1677,5 @@ fn peer_dest(peer_rx: i32, raft_rpc: i32, peer_msg_type: u8) -> i32 {
         | wire::MSG_ADMIN_FORWARD
         | wire::MSG_ADMIN_FORWARD_RESP => raft_rpc,
         _ => -1,
-    }
-}
-
-fn find_conn_by_replica(s: &ModuleState, replica_id: u8) -> usize {
-    let i = slot_of_replica(s, replica_id);
-    if i >= MAX_CONNS {
-        return MAX_CONNS;
-    }
-    // `identity_pending` gates outbound routing: raft frames must
-    // never overtake our identity frame on a fresh conn, or the
-    // peer's classifier sees non-identity first bytes and the
-    // handshake never completes.
-    if s.conns[i].active && s.conns[i].identified && !s.conns[i].identity_pending {
-        i
-    } else {
-        MAX_CONNS
     }
 }

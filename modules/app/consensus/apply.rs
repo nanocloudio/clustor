@@ -247,6 +247,16 @@ impl PendingRead {
     }
 }
 
+/// Compile-time bound on `Apply`, held once per hosted group.
+/// The kernel allocates module state from its declared size and no linker
+/// output shows it, so growth is caught here. A little above the actual
+/// size (9_256 B): fields fit, another table does not.
+const APPLY_FOOTPRINT_BUDGET: usize = 10 * 1024;
+const _: () = assert!(
+    core::mem::size_of::<Apply>() <= APPLY_FOOTPRINT_BUDGET,
+    "Apply exceeds APPLY_FOOTPRINT_BUDGET",
+);
+
 #[repr(C)]
 pub struct Apply {
     // ── Channels ──────────────────────────────────────────────
@@ -402,6 +412,8 @@ pub unsafe fn arm(_s: &mut Apply, sys: &SyscallTable) {
 #[derive(Clone, Copy)]
 pub struct Horizons {
     pub reset: Option<(Term, Index)>,
+    /// The log was cut after this index.
+    pub cut: Option<Index>,
     pub raft_horizon: Option<(Term, Index)>,
     pub commit_horizon: Option<(Term, Index)>,
 }
@@ -430,6 +442,7 @@ pub unsafe fn step(
 ) {
     let Horizons {
         reset,
+        cut,
         raft_horizon,
         commit_horizon,
     } = horizons;
@@ -438,6 +451,14 @@ pub unsafe fn step(
     // 0) E6 RESET first (before any drain).
     if let Some((term, index)) = reset {
         pipeline_reset(s, sys, term, index);
+    }
+    // 0b) Entries cut from the log, before any body appended since.
+    if let Some(keep) = cut {
+        for slot in s.pending.iter_mut() {
+            if !slot.is_empty() && slot.index > keep {
+                release_pending(slot, sys);
+            }
+        }
     }
 
     // 1) Drain the per-entry body ring first so the buffer is
@@ -522,6 +543,50 @@ pub unsafe fn on_commit_horizon(s: &mut Apply, sys: &SyscallTable, term: Term, i
     drain_pending_entries(s, sys);
 }
 
+/// Readings in [`samples`].
+pub const METRICS: usize = 8;
+
+/// What this component reports, in the order the manifest lists it. The
+/// metrics channel and the telemetry ring both publish this.
+#[must_use]
+pub fn samples(s: &Apply) -> [(u16, u8, i64); METRICS] {
+    let kc = wire::METRIC_KIND_COUNTER;
+    let kg = wire::METRIC_KIND_GAUGE;
+    let depth = s.pending.iter().filter(|e| e.index != 0).count() as i64;
+    // Readiness sub-signal (`/readyz`): apply has reached the commit.
+    let caught_up = i64::from(s.apply_index >= s.commit_horizon);
+    [
+        (
+            wire::metric_ids::APPLY_ENTRIES_APPLIED,
+            kc,
+            i64::from(s.entries_applied),
+        ),
+        (wire::metric_ids::APPLY_QUEUE_DEPTH, kg, depth),
+        (
+            wire::metric_ids::APPLY_REFETCHED,
+            kc,
+            i64::from(s.entries_refetched),
+        ),
+        (wire::metric_ids::APPLY_CAUGHT_UP, kg, caught_up),
+        (wire::metric_ids::APPLY_INDEX, kg, s.apply_index as i64),
+        (
+            wire::metric_ids::APPLY_ENTRIES_EVICTED,
+            kc,
+            i64::from(s.entries_evicted),
+        ),
+        (
+            wire::metric_ids::APPLY_READS_EVICTED,
+            kc,
+            i64::from(s.reads_evicted),
+        ),
+        (
+            wire::metric_ids::APPLY_DELIVERY_STALLS,
+            kc,
+            i64::from(s.delivery_stalls),
+        ),
+    ]
+}
+
 /// Emit apply counters, the queue-depth gauge, and the apply-batch latency
 /// histogram as typed samples. Partition-stamped so per-partition apply
 /// instances don't collide. Dropped under backpressure — telemetry never
@@ -539,121 +604,17 @@ unsafe fn emit_metrics(s: &mut Apply, sys: &SyscallTable, now: u64) {
     }
     s.last_metrics_ms = now;
 
-    // Current queue depth: occupied pending-entry slots (index != 0).
-    let mut depth: i64 = 0;
-    for e in s.pending.iter() {
-        if e.index != 0 {
-            depth += 1;
-        }
-    }
-
     let mid = wire::SOURCE_ID_APPLY;
     let pid = s.partition_id;
-    emit_sample(
-        s,
+    wire_channels::emit_metrics(sys, s.out_metrics, mid, pid, &samples(s));
+    wire_channels::emit_buckets(
         sys,
+        s.out_metrics,
         mid,
         pid,
-        wire::metric_ids::APPLY_ENTRIES_APPLIED,
-        wire::METRIC_KIND_COUNTER,
-        i64::from(s.entries_applied),
+        wire::hist::HIST_BASE,
+        &s.apply_batch_buckets,
     );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        pid,
-        wire::metric_ids::APPLY_QUEUE_DEPTH,
-        wire::METRIC_KIND_GAUGE,
-        depth,
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        pid,
-        wire::metric_ids::APPLY_REFETCHED,
-        wire::METRIC_KIND_COUNTER,
-        i64::from(s.entries_refetched),
-    );
-    // Readiness sub-signal (real /readyz): apply cursor caught up to commit.
-    let caught_up = (s.apply_index >= s.commit_horizon) as i64;
-    emit_sample(
-        s,
-        sys,
-        mid,
-        pid,
-        wire::metric_ids::APPLY_CAUGHT_UP,
-        wire::METRIC_KIND_GAUGE,
-        caught_up,
-    );
-    // Drop/eviction counters (observability closeout).
-    emit_sample(
-        s,
-        sys,
-        mid,
-        pid,
-        wire::metric_ids::APPLY_ENTRIES_EVICTED,
-        wire::METRIC_KIND_COUNTER,
-        i64::from(s.entries_evicted),
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        pid,
-        wire::metric_ids::APPLY_READS_EVICTED,
-        wire::METRIC_KIND_COUNTER,
-        i64::from(s.reads_evicted),
-    );
-    // Backpressure, not loss: passes that ended holding a retained entry.
-    emit_sample(
-        s,
-        sys,
-        mid,
-        pid,
-        wire::metric_ids::APPLY_DELIVERY_STALLS,
-        wire::METRIC_KIND_COUNTER,
-        i64::from(s.delivery_stalls),
-    );
-    // Cumulative bucket counts per the wire contract (wire::hist): emit the
-    // running prefix sum so bucket i = count of samples <= bound[i].
-    let base = wire::hist::HIST_BASE;
-    let mut cum: i64 = 0;
-    for i in 0..s.apply_batch_buckets.len() {
-        cum += i64::from(s.apply_batch_buckets[i]);
-        emit_sample(
-            s,
-            sys,
-            mid,
-            pid,
-            base + i as u16,
-            wire::METRIC_KIND_HISTOGRAM,
-            cum,
-        );
-    }
-}
-
-/// Emit one typed metric sample if `out_metrics` has write space.
-///
-/// # Safety
-///
-/// Caller must supply a valid `&SyscallTable` per the module ABI.
-unsafe fn emit_sample(
-    s: &Apply,
-    sys: &SyscallTable,
-    module_id: u8,
-    partition_id: u16,
-    metric_id: u16,
-    kind: u8,
-    value: i64,
-) {
-    if !wire_channels::writable(sys, s.out_metrics) {
-        return;
-    }
-    let mut buf = [0u8; wire::METRIC_SAMPLE_LEN];
-    wire::encode_metric_sample(&mut buf, module_id, partition_id, metric_id, kind, value);
-    wire_channels::channel_write_msg(sys, s.out_metrics, wire::MSG_METRIC_SAMPLE, &buf);
 }
 
 /// Drain raft's appended-entry body ring (E5). ≤16 per step; a
@@ -722,6 +683,9 @@ unsafe fn pipeline_reset(s: &mut Apply, sys: &SyscallTable, term: Term, index: I
     }
     if index > s.apply_index {
         s.apply_index = index;
+        let mut b = [0u8; 48];
+        let n = super::log_fmt::log_field(&mut b, 0, b"[apply] starts after=", index as u32);
+        dev_log(sys, 3, b.as_ptr(), n);
     }
     if index > s.commit_horizon {
         s.commit_horizon = index;
@@ -1108,8 +1072,8 @@ unsafe fn emit_committed_entry(s: &mut Apply, sys: &SyscallTable, slot_idx: usiz
             if wire::has_admin_magic(head) && body_len >= 13 {
                 Some((wire::MSG_ADMIN_COMMITTED, 8))
             } else if wire::has_config_change_magic(head) && body_len >= 10 {
-                // Re-emit the body verbatim — the magic stays so
-                // raft can validate with `decode_config_change`.
+                // The body verbatim — the magic stays so raft can
+                // validate with `decode_config_change`.
                 Some((wire::MSG_CONFIG_COMMITTED, 0))
             } else {
                 None
@@ -1127,7 +1091,9 @@ unsafe fn emit_committed_entry(s: &mut Apply, sys: &SyscallTable, slot_idx: usiz
                 // derived from the body's own magic so a short body must
                 // simply not be forwarded.
                 let owed_bytes = body.get(from..body_len).unwrap_or(&[]);
-                if admin_out.push(msg_type, owed_bytes) {
+                let mut at = [0u8; 16];
+                wire::encode_term_index(&mut at, term, index);
+                if admin_out.push2(msg_type, &at, owed_bytes) {
                     s.pending[slot_idx].delivered |= DELIVERED_ADMIN;
                 }
             }

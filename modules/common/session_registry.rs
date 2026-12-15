@@ -270,7 +270,7 @@ pub const SR_MAX_CMD: usize = SR_KEY_PUT_BOUND_HDR + SR_MAX_WRAPPED_KEY;
 /// COUNTER_FLOOR → (committed floor, granted high-water); otherwise zero.
 ///
 /// A RESERVE reply is fluxor's reservation-grant record: the layout above
-/// is the one `modules/sdk/contracts/net/session_ctrl.rs` pins (`GRANT_LEN`
+/// is the one `fluxor_abi::contracts::net::session_ctrl` pins (`GRANT_LEN`
 /// = 38, `GRANT_OP_RESERVE` = 3 = `SR_OP_RESERVE`, `GRANT_STATUS_OK` = 0 =
 /// `SR_ST_OK`), and a transport consuming a grant reads exactly these
 /// bytes. Fluxor defines the shape because it

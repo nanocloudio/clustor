@@ -26,8 +26,15 @@ pub struct ProofCache {
     last_proof_ms: u64,
     current_state: u8,
     last_emitted_state: u8,
+    /// Proof frames consumed and state changes emitted (step effect).
+    work: u32,
 
     msg_buf: [u8; 32],
+}
+
+/// Work done so far, for the step-effect report.
+pub fn work_count(p: &ProofCache) -> u32 {
+    p.work
 }
 
 pub unsafe fn init(p: &mut ProofCache, sys: &SyscallTable) {
@@ -36,6 +43,7 @@ pub unsafe fn init(p: &mut ProofCache, sys: &SyscallTable) {
     p.out_cache_state = -1;
     p.out_fresh_state = -1;
     p.out_fallback = -1;
+    p.work = 0;
     p.fresh_threshold_ms = 60_000;
     p.grace_period_ms = 120_000;
     p.current_state = types::CP_FRESH;
@@ -86,6 +94,7 @@ pub unsafe fn step(p: &mut ProofCache, sys: &SyscallTable, now: u64) -> Option<u
     // 3. Emit on state change
     if new_state != p.last_emitted_state {
         p.last_emitted_state = new_state;
+        p.work = p.work.wrapping_add(1);
 
         let mut buf = [0u8; 1];
         wire::encode_cache_state(&mut buf, new_state);
@@ -125,6 +134,7 @@ unsafe fn drain_proofs(p: &mut ProofCache, sys: &SyscallTable, now: u64, which: 
         let Some((msg_type, plen)) = wire_channels::next_msg(sys, chan, &mut p.msg_buf) else {
             break;
         };
+        p.work = p.work.wrapping_add(1);
         if msg_type == wire::MSG_CP_PROOF && plen >= 8 {
             p.last_proof_ms = now;
         }

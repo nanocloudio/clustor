@@ -6,7 +6,7 @@ payload layout, and envelope helper; each module compiles it in via
 `#[path]`, so producers and consumers agree by construction. The WAL's
 on-disk frame layout lives in its own shared file,
 `modules/common/wal_frame.rs`, summarised in
-[WAL frame contract](#wal-frame-contract).
+[WAL frames](#wal-frames).
 
 ## Stability
 
@@ -95,7 +95,7 @@ catalog covers the major families rather than every id.
 | 0x03 / 0x04 | `MSG_REQUEST_VOTE` / `_RESP` | request 25 B, response 10 B (below) |
 | 0x05 / 0x06 | `MSG_PRE_VOTE` / `_RESP` | same shapes as RequestVote |
 | 0x07 / 0x08 | `MSG_HEARTBEAT` / `_RESP` | leader liveness |
-| 0x09 | `MSG_LEADER_HINT` | `[leader_id:u8 (0xFF = unknown)][term:u64 LE]` |
+| 0x09 | `MSG_LEADER_HINT` | `[leader_id:u8 (0xFF = unknown)][term:u64 LE]`, group 0's only. Every group's leader is in `MSG_MEMBERSHIP_STATE` |
 | 0x0A | `MSG_TIMEOUT_NOW` | `[caller_term:u64 LE]` — leader-transfer promotion |
 | 0x0B / 0x0C | `MSG_READ_INDEX_PROBE` / `_RESP` | probe `[probe_id:u64][term:u64]`; response adds `[replica:u8]` |
 | 0x0D / 0x0E | `MSG_READ_PROBE_REQ` / `_REPLY` | internal apply ↔ raft read-confirmation seam |
@@ -104,6 +104,16 @@ catalog covers the major families rather than every id.
 | 0x28 / 0x34 | `MSG_ADMIN_FORWARD` / `_RESP` | follower → leader leader-only admin op `[origin:u8][command_id:u32][term:u64][op_code][op_body]` (13 B header); the answer `[command_id:u32][status:u8]` is the op's `ADMIN_STATUS_*` on the leader (`NOT_LEADER` from a node that does not lead `term`) |
 | 0x1F | `MSG_READ_INDEX_REQ` | follower → leader read-index request `[read_id:u64][term:u64][origin:u8]` (17 B) |
 | 0x26 | `MSG_READ_INDEX_RESP` | leader → origin `[read_id:u64][term:u64][read_index:u64][granted:u8]` (25 B); `granted = 0` refuses |
+
+**Cluster epoch.** Every record one replica sends another for raft ends
+with 4 more bytes, `[cluster_epoch:u32 LE]` (`RPC_EPOCH_LEN`), after the
+payload shown here. That covers the RPCs above, the replicator's
+AppendEntries and the snapshot install records. The receiver drops a record
+of any epoch but its own, so a replica a [forced
+reconfiguration](lifecycle.md#forced-reconfiguration) left behind can
+neither vote, lead, nor acknowledge. One with an empty log takes on a newer
+epoch from the first AppendEntries that carries it, saves it, and only then
+takes entries.
 
 `MSG_APPEND_ENTRIES` fixed header (`AE_HDR_LEN = 49`), one entry per
 frame; an empty-entry log-matching probe sets
@@ -149,8 +159,8 @@ under its own ids; there is no `high_rtt` field.
 | 0x17 | `MSG_CLIENT_REJECT_INTERNAL` | throttle → codec rejection, 18 B — see [errors.md](errors.md) |
 | 0x18 | `MSG_CLIENT_READ_RESPONSE` | `[correlation_id:u64]` — the linearization point was reached; the state-machine query is the application's job |
 | 0x19 | `MSG_ADMIN_APPLIED` | `[command_id:u32][status:u8]` — apply confirmation to the admin component |
-| 0x1A | `MSG_ADMIN_COMMITTED` | internal consensus seam: committed admin entry minus its magic |
-| 0x1B | `MSG_CONFIG_COMMITTED` | committed config-change entry, body verbatim (magic retained) |
+| 0x1A | `MSG_ADMIN_COMMITTED` | internal consensus seam: the term and index of a committed admin entry, then its body minus the magic |
+| 0x1B | `MSG_CONFIG_COMMITTED` | internal consensus seam: `[term:u64][index:u64]` of a committed config entry, then its body verbatim (magic retained) |
 
 ### Persistence and durability (0x20–0x2F)
 
@@ -159,13 +169,13 @@ under its own ids; there is no `high_rtt` field.
 | 0x20 | `MSG_WAL_ENTRY` | entry to append |
 | 0x21 | `MSG_FSYNC_ACK` | `[term:u64][index:u64][replica:u8]` (17 B) — emitted by the WAL on `wal.flushed`, and synthesised by the replicator from follower AE responses |
 | 0x22 | `MSG_DURABILITY_PROOF` | `[partition_id:u16][term:u64][index:u64][replica:u8]` (19 B) — cross-partition fan-in to the ack tracker |
-| 0x23 | `MSG_COMMITTED_BATCH` | commit-horizon advance |
-| 0x24 | `MSG_COMMITTED_ENTRY` | `[term:u64][index:u64][body...]` — per-entry committed stream in strict commit order; body is opaque |
+| 0x23 | — | retired (`MSG_COMMITTED_BATCH`, a commit-horizon update consensus no longer emits); not reused |
+| 0x24 | `MSG_COMMITTED_ENTRY` | `[partition_id:u16][term:u64][index:u64][body...]` — per-entry committed stream in strict commit order per partition; body is opaque |
 | 0x25 | `MSG_WAL_TRUNCATE_ACK` | `[keep_through_index:u64][request_id:u32][durable:u8]` (13 B) — the WAL's answer to a truncation request; `durable = 0` means the suffix is still on disk and the tip must not be rewound |
-| 0x29 / 0x2A | `MSG_WAL_ENTRY_REQUEST` / `_REPLY` | random-access read-back; request `[request_id:u32][wal_index:u64]`, reply header `[request_id:u32][term:u64][index:u64][prev_term:u64]` (28 B) + body; an empty body means not found |
+| 0x29 / 0x2A | `MSG_WAL_ENTRY_REQUEST` / `_REPLY` | random-access read-back; request `[request_id:u32][wal_index:u64]`, reply header `[request_id:u32][term:u64][index:u64][prev_term:u64]` (28 B) + body. Term 0 means the entry is not held: compacted away, or never in the ring a cold reader is served from. Term 0 and index 0, on a replication request only, mean the log has not taken the entry in yet: ask again |
 | 0x2B | `MSG_APPLY_PIPELINE_RESET` | `[term:u64][index:u64]` after a snapshot install fast-forwards commit |
 | 0x2C | `MSG_WAL_COMPACT_BEFORE` | `[before_index:u64]` — drop segments below the floor |
-| 0x2D | `MSG_WAL_REPLAY_COMPLETE` | `[term:u64][high_water_index:u64][flags:u8]` (`REPLAY_COMPLETE_LEN` = 17) — boot replay finished; raft resumes its index here. `flags` bit 0 `REPLAY_FLAG_SKIPPED`: replay stopped at a mid-log fault with non-empty segments beyond it |
+| 0x2D | `MSG_WAL_REPLAY_COMPLETE` | `[term:u64][high_water_index:u64][flags:u8][first_index:u64]` (`REPLAY_COMPLETE_LEN` = 25) — boot replay finished; raft resumes its index here, and takes nothing in the log as committed until a leader says so. `first_index` is the oldest entry the log holds when a snapshot holds everything before it, else 0: apply starts there. `flags` bit 0 `REPLAY_FLAG_SKIPPED`: replay stopped at a mid-log fault with non-empty segments beyond it |
 | 0x2E | `MSG_WAL_TRUNCATE_AFTER` | `[keep_through_index:u64][request_id:u32]` (12 B) — Raft §5.3 conflict repair; never crosses `commit_index`. The request id correlates the `MSG_WAL_TRUNCATE_ACK` that releases the tip |
 | 0x2F | `MSG_WAL_REJECT` | `[expected_index:u64]` — continuity rejection, see [errors.md](errors.md) |
 
@@ -181,38 +191,48 @@ on the `flushed` edge, whether it is out of disk space
 ### Flow control (0x40–0x43)
 
 `MSG_THROTTLE_CREDITS` (0x40, `[entry_credits:i32][byte_credits:i32]`),
-`MSG_THROTTLE_ENVELOPE` (0x41), `MSG_LAG_SIGNAL` (0x42), and
+`MSG_THROTTLE_ENVELOPE` (0x41), `MSG_LAG_SIGNAL` (0x42,
+`[replication_lag:u32][durability_lag:u32]`, in entries), and
 `MSG_THROTTLE_REFILL` (0x43,
 `[entry_grant:i32][byte_grant:i32][entry_capacity:i32][byte_capacity:i32]`).
 
-### Snapshots (0x50–0x59) and peer identity (0x5A)
+### Snapshots (0x50–0x5F) and peer identity (0xC8–0xC9)
 
 | Id | Message | Notes |
 |---|---|---|
 | 0x50–0x52 | `MSG_SNAPSHOT_CHUNK` / `_MANIFEST` / `_TRIGGER` | snapshot plumbing. `_TRIGGER` is `[term:u64][index:u64]` (16 B): on durability's trigger port, a capture at that point; on consensus' `snapshot_request` port, beside install requests, an applied `/admin/snapshot`, captured at the WAL high-water |
-| 0x53 | `MSG_INSTALL_SNAPSHOT` | 36-byte header `[term:u64][last_included_index:u64][last_included_term:u64][offset:u64][done:u8][membership:3]` + data |
+| 0x53 | `MSG_INSTALL_SNAPSHOT` | 57-byte header `[term:u64][last_included_index:u64][last_included_term:u64][offset:u64][done:u8][membership:24]` + data |
 | 0x54 | `MSG_INSTALL_SNAPSHOT_RESP` | `[term:u64][success:u8]` |
-| 0x55 | `MSG_SNAPSHOT_INSTALLED` | `[term:u64][last_included_index:u64][last_included_term:u64][membership:3][state:u8]` (28 B). `state` = 1 when the snapshot carries application state now held, 0 for a manifest alone; see below |
-| 0x56 | `MSG_SNAPSHOT_INSTALL_REQUEST` | `[target_replica_id:u8][commit_index:u64]` (9 B) — a follower fell below the WAL retention floor; the leader's commit index bounds what is shipped, since the follower adopts the installed index as committed |
+| 0x55 | `MSG_SNAPSHOT_INSTALLED` | `[term:u64][last_included_index:u64][last_included_term:u64][membership:24][basis:u8]` (49 B). `basis` says why the index is known to be committed: bit 0 `SNAPSHOT_HAS_STATE`, it carries application state now held; bit 1 `SNAPSHOT_FROM_LEADER`, a leader sent it at its commit index. 0 is this replica's own manifest, which proves nothing about commit; see below |
+| 0x56 | `MSG_SNAPSHOT_INSTALL_REQUEST` | `[target_replica_id:u8][commit_index:u64][leader_term:u64]` (17 B) — a follower fell below the WAL retention floor; the install is shipped at the leader's commit index, since the follower adopts the installed index as committed |
 | 0x57 | `MSG_APP_SNAPSHOT_CHUNK` | 28-byte header `[term:u64][last_included_index:u64][offset:u64][done:u8][reserved:u8;3]` + opaque body |
-| 0x58 / 0x59 | `MSG_APP_SNAPSHOT_REQUEST` / `_RESET` | `[term:u64][last_included_index:u64]` |
-| 0x5A | `MSG_PEER_IDENTITY` | `[session_id:u32][verification_result:u8][credential_kind:u8][profile_id:u16][not_before:u64][not_after:u64][verification_flags:u32][key_fp_alg:u8][key_fp_len:u8][principal_len:u16][key_fingerprint][principal]` — TLS identity binding to `peer_router`; the record is fluxor's and this is a mirror of it |
+| 0x58 / 0x59 | `MSG_APP_SNAPSHOT_REQUEST` / `_RESET` | `[term:u64][last_included_index:u64]`. On `_REQUEST` the position is a hint: the app labels its answer with the position it has applied through. On `_RESET` (and the image's chunks) `term` is the last included entry's term, the term of the index the app's cursor lands on |
+| 0x5B | `MSG_APP_SNAPSHOT_DURABLE` | `[term:u64][last_included_index:u64]` — durability → app: the snapshot at that index is durable on this node, so the app may advance its garbage-collection floor past it. Leader-local; a follower learns durability through install |
+| 0x5C | `MSG_APP_SNAPSHOT_INSTALLED` | `[partition_id:u16][applied_index:u64]` — app → durability: a portable install completed and the state is resident. A follower's durability reports the peer install to raft only once this names its index. lattice defined it; clustor mirrors it |
+| 0x5D | `MSG_APP_SNAPSHOT_EXPORT_REQUEST` | `[term:u64][index:u64][xfer_id:u32]` — durability → app: export a portable copy of the state for a peer's install |
+| 0x5E | `MSG_APP_SNAPSHOT_EXPORT_CHUNK` | the 28-byte `MSG_APP_SNAPSHOT_CHUNK` header, its reserved bytes carrying the request's `xfer_id` (low 24 bits), then the body. `(term, index)` is the position the app had applied when the export began |
+| 0x5F | `MSG_INSTALL_SNAPSHOT_TO` | `[target:u8]` then a `MSG_INSTALL_SNAPSHOT` payload — durability → replicator: one install frame for one peer, which the replicator sends to that peer alone |
+| 0xC8 | `MSG_PEER_IDENTITY` | `[session_id:u32][verification_result:u8][credential_kind:u8][profile_id:u16][not_before:u64][not_after:u64][verification_flags:u32][key_fp_alg:u8][key_fp_len:u8][principal_len:u16][key_fingerprint][principal]` — TLS identity binding to `peer_router`; the record is fluxor's and this is a mirror of it |
+| 0xC9 | `MSG_PEER_SURFACE` | `[digest:32]` — the sender's `CLUSTOR_SURFACE_DIGEST`, sent once per bound peer link (the dialler first, the acceptor in answer), as a partitioned record naming partition 0. It is a link control record: `peer_router` answers it before partition scope and never routes it, and holds raft records on the link until it has arrived and matched ([compatibility.md](compatibility.md#the-surface-digest)) |
 
-`state` separates two kinds of index. Application state is captured at
-an applied index, so a snapshot carrying it is committed by construction
-and raft may take its index as a base: commit is at least there, and
-apply starts above it. A manifest alone marks the log position a
-rotation reached, which may run ahead of commit, so it can only raise
-the compaction floor as far as commit already stands.
+`basis` separates what raft may do with the index. Application state is
+captured at an applied index, and a leader sends an install at its commit
+index, so either may move raft past the end of its log, whatever the
+current term: what is committed stays committed. Where the log already
+reaches the index, a snapshot with state is still a base: commit is at
+least there, and apply starts above it. A replica's own manifest marks
+the log position a rotation reached, which may run ahead of commit, so it
+can only raise the compaction floor as far as commit already stands.
 
-`membership:3` above is a group's configuration as three bitmasks of
-replica ids, `[current:u8][joint:u8][learners:u8]`: the voters, the
-joint set while a change is under way (empty otherwise), and the
-learners. Carrying it on both snapshot records is what lets a replica
+`membership:24` above is a group's configuration, in the [layout the
+stores share](formats.md#raft-metadata-slots): the voters, the joint set
+while a change is under way (empty otherwise), the learners, and the
+cluster epoch and config entry they come from. `(epoch, config_index)`
+orders any two configurations of one group. Carrying it on both snapshot records is what lets a replica
 rebuilt from a snapshot know who the voters are, since the
 configuration entries that named them were compacted away.
 
-### Key management, telemetry, and membership (0x60–0x76)
+### Key management, telemetry, and membership (0x60–0x77)
 
 `MSG_DEK_EPOCH` (0x60) and `MSG_CERT_REFRESH` (0x61) cover key
 management. The telemetry family:
@@ -226,15 +246,31 @@ management. The telemetry family:
   carry the fluxor SDK exchange contract's records, described in
   [../guides/net_http.md](../guides/net_http.md).
 - `MSG_QUORUM_CONFIG` (0x76), raft → durability on the WAL-entry
-  channel, 10 bytes:
-  `[current:u8][joint:u8][joint_active:u8][learners:u8][initial:u8][site_map:u32][min_sites:u8]`.
+  channel, 18 bytes:
+  `[current:u8][joint:u8][joint_active:u8][learners:u8][initial:u8][site_map:u32][min_sites:u8][leader_term:u64]`.
   The voter sets are bitmasks and `current` is never empty; `initial` is
   the group's first `initial` ids, its configuration before any config
-  entry. Raft owes one at boot, after loading its metadata and on every
-  configuration change, and writes no WAL entry while one is owed, so
-  the durability ledger tallies each entry's acks under the
-  configuration ahead of it. The ledger refuses one whose `initial`
+  entry; `leader_term` is the term this node leads, or 0. Raft owes one
+  at boot, after loading its metadata, on every configuration change and
+  on taking office, and writes no WAL entry while one is owed, so the
+  durability ledger tallies each entry's acks under the configuration
+  ahead of it. When `leader_term` rises the ledger forgets the other
+  replicas' fsyncs: the entries they covered may have been replaced
+  under another leader. The ledger refuses one whose `initial`
   differs from durability's own `voter_count`.
+
+- `MSG_MEMBERSHIP_STATE` (0x77), on `consensus.leader_state` beside the
+  leader hint, 37 bytes:
+  `[partition_id:u16][leader:u8 (0xFF = unknown)][term:u64][membership:24][caught_up:u8][durability_mode:u8]`.
+  It is state, not an event: each record is complete and replaces the last
+  one for its partition. Every hosted group sends one at boot, when its
+  leader or term changes, when a configuration commits, and when a learner
+  catches up or falls behind (at most every 100 ms for that alone). A
+  consumer derives its quorum from the sets rather than from parameters of
+  its own. `caught_up` is the learners an `ADD_VOTER` would be taken for
+  now, and only the leader fills it in. `durability_mode` is what the
+  group commits under. Read it with `decode_membership_state`, and skip the
+  other message types on the port.
 
 The `GET /metrics` export payload is a self-describing blob:
 `[magic:u8 = 0xC7][version:u8 = 1][record_count:u16 LE]` followed by
@@ -259,7 +295,10 @@ LE][command body]` / `[request_id:u64 LE][reply]`, see
 `architecture/session_directory.md`); `MSG_DIR_OUT_OF_SCOPE` (0xA0,
 `[request_id:u64 LE][request msg:u8][reason:u8]`), a request refused
 before it is proposed — by a directory of the other tier, or by a
-`directory_front` — and sent at once; `MSG_PLACEMENT_EPOCH_EVENT`
+`directory_front` — and sent at once; `MSG_DIR_NOT_LEADER` (0x8F,
+`[request_id:u64 LE][request msg:u8][leader:u8]`, `0xFF` none known), a
+request whose proposal consensus refused `NOT_LEADER`, so it was never
+appended; `MSG_PLACEMENT_EPOCH_EVENT`
 (0xD5, `[kpg_id:u16][new_epoch:u32][reason:u8]`);
 `MSG_COMPACTION_FLOOR` (0xE1, `[kpg_id:u16][floor_revision:u64]`;
 `u64::MAX` releases the kpg's floor, and a publisher re-sends each floor
@@ -300,33 +339,40 @@ about 2⁻⁶⁴ and cost application entries nothing.
 | Magic | Bytes | Body after the magic |
 |---|---|---|
 | `ADMIN_MAGIC` | `AD 4D 4E 21 9E 1F 5C A7` | `[command_id:u32 LE][op_code:u8][op_body...]` — applied at commit time on every replica |
-| `CONFIG_CHANGE_MAGIC` | `CC 46 47 21 9E 1F 5C A7` | `[op_code:u8 (1 = C_old,new, 2 = C_new)][voter_count:u8][voter_ids...]` |
+| `CONFIG_CHANGE_MAGIC` | `CC 46 47 21 9E 1F 5C A7` | `[op_code:u8 (1 = C_old,new, 2 = C_new, 3 = learners, 4 = forced)][count:u8][replica ids...]`, and for a forced one `[cluster_epoch:u32 LE]` |
 | `TIMING_MAGIC` | `54 4D 45 21 9E 1F 5C A7` | `[op:u8 (1 = TimeAdvance, 2 = TimeDrain)][time_ms:u64 LE]` — leader-only; the gateway rejects client bodies carrying this prefix |
 
 Bodies without a recognised magic pass through unchanged.
 
-## WAL frame contract
+A clustor module also proposes records of its own through the log and
+reads them back once they commit. Consensus does not interpret these,
+and every reader of that log sees them. Each record starts with a
+two-byte prefix:
 
-The on-disk segment layout is defined once in
-`modules/common/wal_frame.rs` and compiled into both the durability
-module and the `clustor_cli` `wal-frame` / `wal-scan` commands, so a
-`wal-scan` verdict on a segment image is the durable prefix a
-replica's replay would recover.
-
-Per entry:
-
-| Offset | Field | Type |
+| Prefix | Proposed by | Record |
 |---|---|---|
-| 0 | `entry_len` | `u32` LE |
-| 4 | `crc32c` | `u32` LE |
-| 8 | payload | `entry_len` bytes |
+| `TQ` `SM` `MG` `RE` | `control_plane` | tenant quota, shard map, migration phase, routing epoch |
+| `CK` | `session_directory` | token-check barrier (the prefix alone) |
+| `SR` `TR` `VB` `FO` `RG` `OP` `AT` `RS` | `session_directory` | one per registry namespace: sessions, transports, VIPs, failover, regions, operations, attachments, reservations |
 
-The CRC (Castagnoli) covers the payload only. The payload's first 16
-bytes are the term/index prologue (`[term:u64 LE][index:u64 LE]`);
-the rest is the entry body, capped at `MAX_ENTRY_BODY = 2048` bytes —
-one coalesced proposal batch, the value every proposal-carrying buffer
-in the graph sizes against. The full payload cap is therefore
-`MAX_ENTRY_LEN = 2064`. An entry is torn when `entry_len` is zero,
-exceeds `MAX_ENTRY_LEN`, or runs past the readable region: replay
-stops at the first bad frame and everything before it is the durable
-prefix. A torn frame is never skipped.
+One four-byte tag is not a clustor module's record but a consumer's
+command prefix that clustor defines, so that proposers and state machines
+agree on it:
+
+| Prefix | Proposed by | Record |
+|---|---|---|
+| `IDK1` (`IDEMPOTENCY_CMD_MAGIC`) | a consumer's `proposer_core::Outbox` | `[proposer_id:u64 LE][seq:u64 LE][command]`; `(0, 0)` with no command opens a session. Judged by the consumer's `dedup_core::Dedup` (see [proposal correlation](../guides/proposal_correlation.md#delivery-contract)) |
+
+Every entry tag, clustor's and the consumers' that are known, is
+registered in `modules/common/registry.rs`. A tag that begins another
+fails the build unless the registry names the pair and the condition
+that keeps it safe. That registry also reserves message-id bands for
+consumers on the channels they share with clustor (see
+[substrate sharing](../guides/substrate_sharing.md#choosing-message-ids-and-entry-tags)).
+
+## WAL frames
+
+Entries are stored in the frames [formats.md](formats.md#wal-segments)
+specifies. A body is at most `MAX_ENTRY_BODY` = 2048 bytes, one coalesced
+proposal batch, which is what every proposal-carrying buffer in the graph
+sizes against.

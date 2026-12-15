@@ -21,11 +21,12 @@ name = "metrics"
 direction = "output"
 content_type = "OctetStream"
 
+# L2 load injector: the latency and throughput it drives are in consensus.
 [observability]
-# L2 consensus load injector: emits proposals at a saturating
-# rate and reports phase / proposals_sent / blocked. The propose→commit
-# latency + throughput it drives are captured by the consensus
-# module's raft (commit_latency_ms) and commit (commit_advances)
-# components. Not a
-# data-mover, so exempt from the instrumentation contract.
-exempt = "L2 consensus load injector; drives offered load + reports inject counts, not data-plane telemetry"
+# On the kernel telemetry ring (`modules/common/ring_metrics.rs`): an id is a
+# position in this list, which is each component's `samples()` in turn.
+# `tests/ring_manifest.rs` holds the two to each other.
+metrics = [
+  # injector
+  "phase", "proposals_sent", "blocked",
+]

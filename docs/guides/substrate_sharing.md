@@ -14,6 +14,11 @@ ports are the contract; the message-shaped functions between
 components *inside* a module are not, and carry no stability
 promise.
 
+A project that needs one replica group for its own state machine does not
+wire the palette: it includes a published stack
+([building_on_clustor.md](building_on_clustor.md)). The rest of this page
+is for a graph that needs the modules themselves.
+
 ## How it works
 
 Every YAML graph that wants substrate declares a top-level
@@ -86,7 +91,10 @@ second peer producer attaches to `peer_tx` or `repl_tx`.
 `committed_entries` is the per-entry replicated stream every
 downstream state machine consumes; `proposals_tagged` +
 `proposal_assigned` are the correlated propose path
-([proposal_correlation.md](proposal_correlation.md)). The
+([proposal_correlation.md](proposal_correlation.md)). `leader_state`
+carries two record types: group 0's leader hint, and every group's leader
+and configuration (`MSG_MEMBERSHIP_STATE`). Read the type and skip what you
+do not use. The
 `proposals_partitioned*` pair carries the 5-byte partition
 envelope for multi-Raft graphs.
 
@@ -193,6 +201,161 @@ is the requester, wired `http.request_out → operations.request_in` and
 either edge. Answers echo the exchange id the server chose. See
 [net_http.md](net_http.md).
 
+## Compiling against clustor's contract
+
+A downstream module that reads or writes clustor's records (wire ids,
+refusal codes, the committed-entry layout, `MAX_ENTRY_BODY`, the
+facade's codecs) mounts clustor's own definitions rather than copying
+them. The supported surface is `clustor-common`: every file under
+`clustor/modules/common/`, which `fluxor publish` ships as the
+`clustor-common` source layer and the consumer's build pre-flight
+stages, at the version `fluxor.lock` pins, into
+`<consumer>/target/fluxor/clustor-common/`. Mount files from there,
+never from a `deps/` checkout or a sibling path (fluxor's hygiene gate
+refuses both):
+
+```rust
+#[path = "../../../target/fluxor/clustor-common/wire.rs"]
+mod clustor_wire;
+#[path = "../../../target/fluxor/clustor-common/replica_facade.rs"]
+mod replica_facade;
+```
+
+A file that mounts siblings as `crate::wire` (`replica_facade.rs` mounts
+`wire` and `wal_frame`) needs those mounted under the same names
+beside it, as clustor's own modules do. The pure files, the ones
+`crates/clustor-common/src/lib.rs` mounts, are the stable part:
+constants, codecs and state machines, no syscalls. The PIC-only files
+staged beside them (`wire_channels.rs`, `fs_step.rs`, …) are clustor's
+module plumbing and carry no promise.
+
+### Pinning the surface
+
+What the mount compiles against moves when clustor's does, so a
+downstream also pins the surface it was written against and fails its
+own CI when that moves. `surface.lock`, staged beside the sources, is
+clustor's contract surface as a labelled stream: one line per public
+constant of `wire`, `wal_frame`, `replica_facade`, `sealed_record`, `committed_core`, `registry`, `dedup_core` and `proposer_core`,
+per on-disk layout constant, and per codec and name builder (a hash of
+its tokens). `surface.rs` pins its SHA-256 as
+`CLUSTOR_SURFACE_DIGEST`. Check a copy of the lock into the downstream
+repo and hold the staged one to it:
+
+```rust
+//! The clustor surface this repo was written against
+//! (`tests/clustor_surface.lock`, a copy of clustor's `surface.lock`).
+
+const STAGED: &str = include_str!("../target/fluxor/clustor-common/surface.lock");
+const PINNED: &str = include_str!("clustor_surface.lock");
+
+#[test]
+fn clustor_surface_is_the_one_this_repo_was_written_against() {
+    let moved: Vec<String> = PINNED
+        .lines()
+        .filter(|l| !STAGED.lines().any(|s| s == *l))
+        .map(|l| format!("- {l}"))
+        .chain(
+            STAGED
+                .lines()
+                .filter(|l| !PINNED.lines().any(|p| p == *l))
+                .map(|l| format!("+ {l}")),
+        )
+        .collect();
+    assert!(
+        moved.is_empty(),
+        "clustor's surface moved; check each item against this repo, then \
+         copy the staged surface.lock over tests/clustor_surface.lock:\n{}",
+        moved.join("\n")
+    );
+}
+```
+
+The failure names each moved item (`const wire.rs::MSG_… = 0x…`,
+`fn replica_facade.rs::… = <hash>`), so acknowledging a move is reading those
+lines, checking the code that uses them, and committing the new copy
+with whatever change they needed. A move in an item this repo does not
+use costs only the copy. There is no feature bitset or version label
+to consult instead: the lock is the whole answer to "what does the
+clustor I build against do".
+
+The lock is the digest's preimage, and clustor's own
+`tests/surface_digest.rs` holds the two together, so comparing locks is
+pinning the digest, with the diff attached. Where only the short form
+fits (a module that wants a build-time assertion, a log line, an
+export header), compare `CLUSTOR_SURFACE_DIGEST` from the staged
+`surface.rs` instead.
+
+The same digest guards a running cluster: `peer_router` exchanges it
+on every peer link and refuses a peer whose digest differs
+([compatibility.md](../architecture/compatibility.md#the-surface-digest)),
+so a cluster of mixed clustor builds is partitioned, never
+misparsing.
+
+### Choosing message ids and entry tags
+
+`registry.rs` records who may use what where clustor and a downstream
+meet.
+
+A message type byte means something only on its own channel, so ids
+on a downstream's own channels need no coordination. An id the
+downstream sends or receives on a clustor port (the app's
+snapshot-control input, `committed_entries`, `leader_state`, a
+propose path) takes a value from its band in `registry::BANDS`:
+
+| Owner | Ids |
+|---|---|
+| lattice | 0xA1–0xA8, plus `0x5A` (`MSG_APP_SNAPSHOT_SPAN_REQUEST` on `durability.app_snapshot_ctl`, registered where it already was) |
+| quantum | 0xA9–0xB0 |
+| loam | 0xB1–0xB8 |
+| chronicle | 0xB9–0xBC |
+| not yet assigned | 0xBD–0xC1 |
+
+Clustor never defines an id in a band or a grant. `tests/registry.rs`
+reads every clustor `MSG_*` and fails if it does. A downstream's drift
+test asserts that its shared-channel ids fall in its own band.
+
+Log-entry tags are different: every module that reads a log sees every
+entry in it, and the entry's kind is read from its first bytes. A
+downstream that tags its entries registers the tag in
+`registry::ENTRY_TAGS`. A tag that begins another tag fails clustor's
+build through a const assertion, unless `TOLERATED_OVERLAPS` names
+the pair and says what keeps it safe. One such pair stands today:
+lattice's one-byte `'R'` begins clustor's `RE`, `RG` and `RS` records.
+That is safe only while no lattice graph routes control_plane's
+`migration_record` or session_directory's proposals into its log.
+Pick tags of at least two bytes that no registered tag begins.
+
+### Values larger than an entry
+
+One log entry carries at most `MAX_ENTRY_BODY` (2048 bytes). The
+facade's `MAX_COMMAND_BYTES` is the same number, and every entry point
+refuses past it: the facade with `ProposeError::CommandTooLarge`, the
+gateway with `TOO_LARGE`, and `POST /propose` (1024 bytes) with 413.
+Clustor does not chunk above consensus, and it has no body store. A
+value larger than an entry goes like this:
+
+1. Store the value's bytes outside the log under a content address (its
+   digest), durably, on every replica that will need them, **before**
+   proposing anything that names them.
+2. Propose a manifest entry that names the blobs: their digests, sizes,
+   and the order they join in. It stays well under the entry limit.
+3. Apply the manifest like any other entry. The state machine records the
+   value as present only when every blob it names is present.
+4. Hold a retention floor (`MSG_COMPACTION_FLOOR`) at the oldest manifest
+   whose blobs you still keep, re-sent every `floor_republish_ms` and
+   released with `u64::MAX` when the partition goes away. Compaction
+   then never retires a manifest whose blobs a replaying replica would
+   look for. Collect a blob only when no live manifest names it, and
+   only after its manifest is below the floor you publish.
+
+A snapshot must carry the manifests, or the blobs, that the state
+machine still references. A replica installed from an image needs the
+same blobs as one that replayed the log.
+
+loam's body store is this pattern, and so is lattice's chunk-and-manifest
+design. Use loam's store rather than build another, unless your blobs
+need a different placement.
+
 ## Why search paths, not hardlinks
 
 Exposing every substrate module in each downstream tree as a
@@ -247,10 +410,14 @@ works; both have to run at least once on a clean tree.
 ## What lives where
 
 - `clustor/modules/app/<name>/` — substrate source. **Edit here.**
-- `clustor/modules/common/{wire,types,collections,replica_facade,http_admin,log_fmt,session_registry,step_accounting,timing,wal_frame}.rs`
-  — pure no_std helpers shared across substrate modules. Each
-  substrate module references them via
-  `#[path = "../../common/wire.rs"]` from `modules/app/<name>/mod.rs`.
+- `clustor/modules/common/*.rs` — the helpers substrate modules share,
+  each `#[path]`-mounted from `modules/app/<name>/mod.rs`
+  (`#[path = "../../common/wire.rs"]`). The pure ones (constants,
+  codecs, state machines) are the ones `crates/clustor-common/src/lib.rs`
+  mounts; `surface.rs` and `surface.lock` pin their contract surface.
+  The whole directory is published as the `clustor-common` source
+  layer and staged into each consumer's
+  `target/fluxor/clustor-common/`.
 - `clustor/modules/common/wire_channels.rs` — PIC-only channel I/O
   wrappers over `SyscallTable`. Same-project app modules
   `#[path]`-include it; the `clustor-common` cargo crate does not

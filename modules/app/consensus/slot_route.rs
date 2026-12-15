@@ -81,7 +81,7 @@ pub enum OnFull {
     Drop,
 }
 
-/// The fate of one frame read off a shared partitioned channel.
+/// The fate of the frame at the head of a shared partitioned channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disposition {
     /// No hosted slot owns the partition: count it and move on. Never

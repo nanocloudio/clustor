@@ -146,18 +146,20 @@ and any newly-placed replica that needs to skip log replay.
 
 **Direction.** Substrate → consumer, carried by the snapshot
 install path rather than a wire message.
-**Shape.** `SnapshotInstaller::finalize` returns a `CommitAck`
-`(term, index)` for the installed snapshot; the consumer seeds its
-committed-entry cursor with
-`CommittedSubscriber::reset_to(index, term)`. The
+**Shape.** The image's last chunk (`committed_core::Install::Reset`)
+names the `(term, index)` it was captured at; the core moves the
+partition's cursor there (a `CommittedSubscriber` consumer calls
+`CommittedSubscriber::reset_to(partition_id, index, term)`). The
 `MSG_APPLY_PIPELINE_RESET` opcode (`0x2B`) in `wire.rs` is interior
 to `consensus`: the rewind is a seam from `raft` to the apply
 component (the "E6 RESET seam" in `consensus/raft.rs`), and nothing
 emits it on an external port.
 **Used by.** Every apply-derived arena in the consumer.
 **Substrate guarantees.** The substrate's notion of "next apply
-index" rewinds only through snapshot install. After finalising an
-install, every consumer module must:
+index" never goes back. An image can still arrive at or below the
+consumer's position, when the entries after it overtook it: the consumer
+keeps its state and acknowledges the image. After finalising an install
+of one ahead of it, every consumer module must:
 
 1. Discard all apply-derived state with `apply_index > reset_index`.
 2. Re-create state from the installed snapshot.
@@ -178,8 +180,8 @@ diagnostics, never for replicated state.
 - `MSG_THROTTLE_CREDITS`, `MSG_BP_SIGNAL` — admission-side
   backpressure. Used only on the ingress path. Followers do not
   observe these and do not need them.
-- `MSG_LAG_SIGNAL` — flow-control hint emitted by consumers,
-  consumed by routers. Not authoritative state.
+- `MSG_LAG_SIGNAL` — flow-control hint from consensus to admission.
+  Not authoritative state.
 - `MSG_CP_PROOF`, `MSG_CACHE_STATE`, `MSG_FALLBACK_SIGNAL`,
   `MSG_EPOCH_EVENT` — control-plane freshness signals from
   `control_plane` and `admission`. These gate read responses and
@@ -258,8 +260,7 @@ layer.
 
 - [consumer_facade.md](consumer_facade.md) — typed Rust helpers
   (`build_tagged_proposal`, `InflightTable`, `CommittedSubscriber`,
-  `SnapshotInstaller` / `SnapshotExporter`, `MembershipView`,
-  `ReadGateInputs`) that implement the consumer side of this
+  `committed_core`, `MembershipView`, `ReadGateInputs`) that implement the consumer side of this
   surface.
 - [replication.md](replication.md) — how the substrate produces
   the guarantees above (elections, AE flow, durable watermarks,

@@ -33,15 +33,17 @@
 //!   [`MAX_COMMAND_BYTES`] are rejected with [`ProposeError::CommandTooLarge`]
 //!   and never reach the WAL.
 //! - [`InflightTable`] tracks the round trip `register` → `MSG_PROPOSAL_ASSIGNED`
-//!   (`record_assignment`) → `MSG_COMMITTED_BATCH` (`record_commit`) →
-//!   `take_committed`. The caller drains [`CommitAck`]s once they're durable.
-//! - [`CommittedSubscriber`] consumes `MSG_COMMITTED_BATCH` payloads and
-//!   enforces monotonic commit-order delivery. Same code path on a
-//!   single-replica group and on a 5-replica group; the commit horizon
-//!   advances as soon as the local durability ledger acks.
-//! - [`SnapshotInstaller`] / [`SnapshotExporter`] frame snapshot chunks for
-//!   `durability.import_chunks` / `durability.export_chunks` and
-//!   verify the trailing manifest matches the advertised commit index.
+//!   (`record_assignment`) → a committed entry of the same partition
+//!   (`record_commit`) → `take_committed`. The caller drains [`CommitAck`]s
+//!   once they're durable.
+//! - [`CommittedSubscriber`] consumes `MSG_COMMITTED_ENTRY` payloads and
+//!   enforces gap-free, strictly increasing delivery per partition: one
+//!   engine hosts K raft groups whose indexes each start at 1, so it keeps
+//!   one cursor per partition. Same code path on a single-replica group and
+//!   on a 5-replica group; entries arrive as soon as they commit.
+//! - App snapshots (capture, portable export, install and its
+//!   acknowledgement) are `committed_core`'s: see its `Install`, `Capture`
+//!   and `encode_install_ack`.
 //! - [`MembershipView`] and [`ReadGateInputs`] are read-only state accessors
 //!   the consumer maintains by watching telemetry / cache-state channels.
 //!
@@ -53,8 +55,8 @@
 //!   graph travel the same code path through this facade; the only
 //!   difference is when commits actually arrive (immediately after local
 //!   durability vs. after quorum durability).
-//! - **Bounded command size.** [`MAX_COMMAND_BYTES`] = 4096 bytes by default.
-//!   Bulk content (object bodies, EC shards, cache contents) must travel
+//! - **Bounded command size.** [`MAX_COMMAND_BYTES`] is the WAL's entry
+//!   body limit, the one raft enforces. Bulk content (object bodies, EC shards, cache contents) must travel
 //!   out-of-band — Clustor orders identity-bearing metadata, not payloads.
 //! - **No new public state.** The facade is a pure helper; it does not add
 //!   control-plane state, change Raft semantics, alter durability, or
@@ -64,10 +66,19 @@
 
 /// Maximum size of an opaque command body proposed through Clustor.
 ///
+/// It is `wal_frame::MAX_ENTRY_BODY` by definition: the body limit after
+/// the tagged and keyed prefixes are stripped, which is what raft checks
+/// (`consensus/raft.rs` refuses a larger body `CLIENT_REJECT_TOO_LARGE`,
+/// and a follower NACKs one). This file is mounted where `wal_frame` is
+/// not, so it states the number; modules mounting both tie the two with a
+/// `const` assertion, and `tests/consumer_limits.rs` holds them equal.
+/// It was once 4096 here, and bodies of 2049–4096 bytes then passed the
+/// facade and were refused by raft.
+///
 /// Replicated metadata decisions stay well below this; bulk content
 /// (object bodies, EC shards) must travel out-of-band. Consumers
 /// hitting this cap should reshape their command, not raise the cap.
-pub const MAX_COMMAND_BYTES: usize = 4096;
+pub const MAX_COMMAND_BYTES: usize = 2048;
 
 /// Tagged-proposal correlation prefix size (matches
 /// `wire::TAGGED_PROPOSAL_HDR`).
@@ -85,14 +96,10 @@ pub const PROPOSAL_ASSIGNED_LEN: usize = 26;
 pub const MSG_PROPOSAL_REFUSED: u8 = 0x27;
 pub const PROPOSAL_REFUSED_LEN: usize = 10;
 
-/// MSG_COMMITTED_BATCH payload size: term(8) + index(8).
-pub const COMMITTED_BATCH_LEN: usize = 16;
-
-/// MSG_COMMITTED_ENTRY header size: term(8) + index(8). The body
-/// follows immediately and can be 0..MAX_COMMAND_BYTES + tagged-prefix
-/// (for proposal batches the per-entry envelope carries the coalesced
-/// batch body produced by `consensus.flush_proposal_batch`).
 /// `MSG_COMMITTED_ENTRY` header: `[partition_id:u16][term:u64][index:u64]`.
+/// The body follows immediately, at most [`MAX_COMMAND_BYTES`] (for
+/// proposal batches the entry carries the coalesced batch body produced
+/// by `consensus.flush_proposal_batch`).
 ///
 /// This file is `#[path]`-included into contexts that do NOT have `wire`
 /// in scope (the benches, for one), so it cannot re-export the constant
@@ -104,15 +111,6 @@ pub const COMMITTED_BATCH_LEN: usize = 16;
 /// `tests/facade.rs::facade_constants_match_wire` asserts the two are
 /// equal, so drift now fails a test instead of corrupting a stream.
 pub const COMMITTED_ENTRY_HDR: usize = 18;
-
-/// MSG_SNAPSHOT_CHUNK envelope prefix size: seq(4) + len(4).
-pub const SNAPSHOT_CHUNK_HDR: usize = 8;
-
-/// MSG_SNAPSHOT_MANIFEST length (matches `durability`'s record).
-pub const SNAPSHOT_MANIFEST_LEN: usize = 32;
-
-/// Snapshot manifest magic: ASCII "SNAP" little-endian.
-pub const SNAPSHOT_MAGIC: u32 = 0x534E_4150;
 
 /// CP cache states (mirror of `modules/common/types.rs::CP_*`).
 pub const CACHE_FRESH: u8 = 0;
@@ -153,7 +151,8 @@ pub const MSG_CLIENT_PROPOSAL: u8 = 0x10;
 
 /// Envelope type of the per-entry committed stream on
 /// `consensus.committed_entries`. The payload is
-/// `[term:u64 LE][index:u64 LE][body]` — see [`CommittedEntry::decode`].
+/// `[partition_id:u16 LE][term:u64 LE][index:u64 LE][body]` — see
+/// [`CommittedEntry::decode`].
 pub const MSG_COMMITTED_ENTRY: u8 = 0x24;
 
 /// Frame `payload` into `dst` as `[msg_type][len:u16 LE][payload]`,
@@ -211,13 +210,12 @@ pub struct CommitAck {
     pub index: u64,
 }
 
-/// Decoded MSG_COMMITTED_ENTRY payload: the term + index at which the
-/// entry committed, plus the opaque body bytes the proposer originally
-/// submitted. Emitted on `consensus.committed_entries` in strict
-/// commit-index order. Consumers that ingest only MSG_COMMITTED_BATCH
-/// horizon updates never receive a `CommittedEntry`; for
-/// those, see [`CommittedSubscriber::ingest_committed_batch`] which
-/// returns a [`CommitAck`] watermark instead.
+/// Decoded MSG_COMMITTED_ENTRY payload: the partition, the term + index
+/// at which the entry committed, plus the opaque body bytes the proposer
+/// originally submitted. Emitted on `consensus.committed_entries` in
+/// strict commit-index order within each partition; partitions
+/// interleave. [`CommittedSubscriber::ingest_committed_entry`] decodes
+/// and order-checks in one call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommittedEntry<'a> {
     /// Which raft group produced this entry. One engine hosts K groups
@@ -288,8 +286,7 @@ pub enum ProposeError {
     NotLeader,
 }
 
-/// Error returned by [`CommittedSubscriber::ingest_committed_batch`]
-/// and [`CommittedSubscriber::ingest_committed_entry`].
+/// Error returned by [`CommittedSubscriber::ingest_committed_entry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommitOrderError {
     /// Observed index regressed below the subscriber's cursor. This
@@ -298,15 +295,19 @@ pub enum CommitOrderError {
     /// incident — re-applying earlier indexes violates the
     /// deterministic-handler contract.
     NonMonotonicIndex { cursor: u64, observed: u64 },
-    /// Payload shorter than [`COMMITTED_BATCH_LEN`] (for horizon
-    /// batches) or [`COMMITTED_ENTRY_HDR`] (for per-entry envelopes).
-    MalformedBatch { len: usize },
+    /// Payload shorter than [`COMMITTED_ENTRY_HDR`].
+    MalformedEntry { len: usize },
     /// A per-entry committed envelope arrived with an index that
     /// skipped past `cursor + 1`. The consumer SHOULD react by
     /// requesting a snapshot install — the consensus observer
     /// ring evicted entries before the consumer could read them.
     /// `expected` is `cursor + 1`; `observed` is the missing index.
     GapInPerEntryStream { expected: u64, observed: u64 },
+    /// An entry of a partition the subscriber has no cursor for, with
+    /// every cursor already held by another partition. The entry is not
+    /// delivered. Size the subscriber (`CommittedSubscriber<P>`) for the
+    /// partitions the graph routes to this consumer.
+    TooManyPartitions { partition_id: u16, capacity: usize },
 }
 
 /// Returned by a consumer's per-entry handler. A non-success result
@@ -325,28 +326,6 @@ pub enum ApplyError {
     /// semantics as `StateInconsistency`, broken out so consumers can
     /// distinguish "I'm broken" from "the data is broken".
     InvalidCommand,
-}
-
-/// Error returned by snapshot helpers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SnapshotError {
-    /// Chunk sequence number arrived out of order. Snapshot install
-    /// MUST be retried from the beginning; the partial state in the
-    /// installer is discarded.
-    ChunkOutOfOrder { expected: u32, observed: u32 },
-    /// Manifest record was missing or shorter than [`SNAPSHOT_MANIFEST_LEN`].
-    ManifestMissing { len: usize },
-    /// Manifest magic, partition_id, or commit index did not match
-    /// the expected value advertised to the installer.
-    ManifestMismatch,
-    /// Payload framing was malformed (length prefix lies, seq prefix
-    /// short, or a chunk was offered after the manifest finalized).
-    InvalidPayload,
-    /// Encode buffer too small for the manifest or chunk payload.
-    EncodeBufferTooSmall { needed: usize, actual: usize },
-    /// A chunk was offered after the manifest finalized; or a
-    /// manifest is being built before any chunks were emitted.
-    SnapshotAlreadyFinalized,
 }
 
 // ── Tagged proposal encoding ───────────────────────────────────────────────
@@ -469,6 +448,8 @@ const STATE_SUPERSEDED: u8 = 3;
 struct InflightSlot {
     /// 0 means the slot is empty.
     correlation_id: u64,
+    /// The partition whose log the entry was assigned in.
+    partition_id: u16,
     assigned_index: u64,
     assigned_term: u64,
     state: u8,
@@ -478,6 +459,7 @@ impl InflightSlot {
     const fn empty() -> Self {
         Self {
             correlation_id: 0,
+            partition_id: 0,
             assigned_index: 0,
             assigned_term: 0,
             state: STATE_PENDING,
@@ -489,7 +471,7 @@ impl InflightSlot {
 /// consumer maintains while waiting for its tagged proposals to commit.
 ///
 /// `N` is the maximum number of concurrent in-flight proposals. Picking
-/// `N` involves a memory / parallelism trade-off: each slot is 24 bytes,
+/// `N` involves a memory / parallelism trade-off: each slot is 32 bytes,
 /// and the table size is the most concurrent commits a consumer can wait
 /// on between calls to [`InflightTable::take_committed`]. Default to
 /// [`DEFAULT_INFLIGHT_CAPACITY`] for most workloads.
@@ -542,6 +524,7 @@ impl<const N: usize> InflightTable<N> {
         for s in self.slots.iter_mut() {
             if s.correlation_id == 0 {
                 s.correlation_id = correlation_id;
+                s.partition_id = 0;
                 s.assigned_index = 0;
                 s.assigned_term = 0;
                 s.state = STATE_PENDING;
@@ -552,17 +535,20 @@ impl<const N: usize> InflightTable<N> {
     }
 
     /// Bind a previously registered correlation to its entry, `wal_index`
-    /// in `term`. Returns `Some(wal_index)` if the assignment was
-    /// recorded, `None` if no matching slot existed (likely a duplicate
-    /// `MSG_PROPOSAL_ASSIGNED` after a retry).
+    /// in `term` of `partition_id`'s log (the fields of
+    /// [`decode_proposal_assigned`]). Returns `Some(wal_index)` if the
+    /// assignment was recorded, `None` if no matching slot existed (likely
+    /// a duplicate `MSG_PROPOSAL_ASSIGNED` after a retry).
     pub fn record_assignment(
         &mut self,
         correlation_id: u64,
+        partition_id: u16,
         wal_index: u64,
         term: u64,
     ) -> Option<u64> {
         for s in self.slots.iter_mut() {
             if s.correlation_id == correlation_id && s.state == STATE_PENDING {
+                s.partition_id = partition_id;
                 s.assigned_index = wal_index;
                 s.assigned_term = term;
                 s.state = STATE_ASSIGNED;
@@ -572,18 +558,27 @@ impl<const N: usize> InflightTable<N> {
         None
     }
 
-    /// The entry at `committed_index`, appended in `committed_term`, has
-    /// committed. Every assigned slot of the same term at or below that
-    /// index is committed with it: one leader assigns a term's entries,
-    /// and two logs that agree on an entry agree on everything before it.
-    /// A slot of another term at exactly that index was superseded — the
+    /// The entry at `committed_index` of `partition_id`'s log, appended in
+    /// `committed_term`, has committed. Every assigned slot of the same
+    /// partition and term at or below that index is committed with it:
+    /// one leader assigns a term's entries, and two logs that agree on an
+    /// entry agree on everything before it. A slot of the same partition
+    /// and another term at exactly that index was superseded — the
     /// position went to another leader's entry. A slot of another term
     /// below it is left for the commit of its own entry (or of a later
-    /// one in its term). Returns the count of newly committed slots.
-    pub fn record_commit(&mut self, committed_term: u64, committed_index: u64) -> usize {
+    /// one in its term). Another partition's slots are untouched: each
+    /// partition's indexes start at 1, so the same index names unrelated
+    /// entries. Returns the count of newly committed slots.
+    pub fn record_commit(
+        &mut self,
+        partition_id: u16,
+        committed_term: u64,
+        committed_index: u64,
+    ) -> usize {
         let mut n = 0;
         for s in self.slots.iter_mut() {
-            if s.correlation_id == 0 || s.state != STATE_ASSIGNED {
+            if s.correlation_id == 0 || s.state != STATE_ASSIGNED || s.partition_id != partition_id
+            {
                 continue;
             }
             if s.assigned_term == committed_term && s.assigned_index <= committed_index {
@@ -684,101 +679,112 @@ impl<const N: usize> Default for InflightTable<N> {
 
 // ── Committed subscriber ───────────────────────────────────────────────────
 
-/// Consumes `MSG_COMMITTED_BATCH` payloads (16 bytes, `[term:u64][index:u64]`)
-/// and enforces monotonic commit-order delivery. MSG_COMMITTED_BATCH
-/// carries the *current commit horizon*, not per-entry envelopes — so this
-/// subscriber tracks the watermark, not individual entries.
-///
-/// Same code path on single-replica and multi-replica clusters.
-pub struct CommittedSubscriber {
+/// One partition's delivery cursor.
+#[derive(Clone, Copy)]
+struct PartitionCursor {
+    partition_id: u16,
+    /// Highest index delivered (or armed by [`CommittedSubscriber::reset_to`]).
     cursor: u64,
     last_term: u64,
-    advanced_count: u64,
 }
 
-impl CommittedSubscriber {
-    /// Build a subscriber that has already observed everything up to
-    /// `start_after_index` (use 0 on fresh startup).
-    pub const fn new(start_after_index: u64) -> Self {
+/// Consumes `MSG_COMMITTED_ENTRY` payloads from `consensus.committed_entries`
+/// and enforces gap-free, strictly increasing delivery **per partition**.
+///
+/// One engine hosts K raft groups whose indexes each start at 1, and their
+/// entries interleave on the port, so a single cursor would call the second
+/// partition's first entry a regression. The subscriber keeps a fixed table
+/// of `P` `(partition, cursor)` entries: a partition takes one at its first
+/// entry (its cursor at 0, so that entry must be index 1) or when
+/// [`reset_to`](Self::reset_to) arms it after a snapshot install. `P = 1`
+/// suits a consumer the graph routes one partition to.
+///
+/// Same code path on single-replica and multi-replica clusters.
+pub struct CommittedSubscriber<const P: usize = 1> {
+    slots: [PartitionCursor; P],
+    used: usize,
+    delivered: u64,
+}
+
+impl<const P: usize> CommittedSubscriber<P> {
+    /// A subscriber that has delivered nothing: every partition's first
+    /// entry must be index 1 unless [`reset_to`](Self::reset_to) arms it.
+    pub const fn new() -> Self {
         Self {
-            cursor: start_after_index,
-            last_term: 0,
-            advanced_count: 0,
+            slots: [PartitionCursor {
+                partition_id: 0,
+                cursor: 0,
+                last_term: 0,
+            }; P],
+            used: 0,
+            delivered: 0,
         }
     }
 
-    /// Ingest a `MSG_COMMITTED_BATCH` payload. Returns the [`CommitAck`]
-    /// reported by `consensus`. If the horizon advanced strictly
-    /// past the cursor, the advance is recorded; if it equals the cursor
-    /// (idempotent retransmit) the call is a no-op. A horizon that
-    /// regresses BELOW the cursor returns
-    /// [`CommitOrderError::NonMonotonicIndex`] and the cursor is NOT
-    /// updated.
-    pub fn ingest_committed_batch(
-        &mut self,
-        payload: &[u8],
-    ) -> Result<CommitAck, CommitOrderError> {
-        if payload.len() < COMMITTED_BATCH_LEN {
-            return Err(CommitOrderError::MalformedBatch { len: payload.len() });
+    /// The most partitions this subscriber holds cursors for.
+    pub const fn capacity(&self) -> usize {
+        P
+    }
+
+    fn slot(&self, partition_id: u16) -> Option<usize> {
+        self.slots[..self.used]
+            .iter()
+            .position(|c| c.partition_id == partition_id)
+    }
+
+    /// The slot of `partition_id`, claiming a fresh one (cursor 0) when it
+    /// has none.
+    fn slot_or_claim(&mut self, partition_id: u16) -> Result<usize, CommitOrderError> {
+        if let Some(i) = self.slot(partition_id) {
+            return Ok(i);
         }
-        let term = u64::from_le_bytes([
-            payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
-            payload[7],
-        ]);
-        let index = u64::from_le_bytes([
-            payload[8],
-            payload[9],
-            payload[10],
-            payload[11],
-            payload[12],
-            payload[13],
-            payload[14],
-            payload[15],
-        ]);
-        if index < self.cursor {
-            return Err(CommitOrderError::NonMonotonicIndex {
-                cursor: self.cursor,
-                observed: index,
+        if self.used == P {
+            return Err(CommitOrderError::TooManyPartitions {
+                partition_id,
+                capacity: P,
             });
         }
-        if index > self.cursor {
-            self.advanced_count += index - self.cursor;
-            self.cursor = index;
-        }
-        self.last_term = term;
-        Ok(CommitAck { term, index })
+        let i = self.used;
+        self.slots[i] = PartitionCursor {
+            partition_id,
+            cursor: 0,
+            last_term: 0,
+        };
+        self.used += 1;
+        Ok(i)
     }
 
-    /// Highest commit index this subscriber has observed.
-    pub fn cursor(&self) -> u64 {
-        self.cursor
+    /// Highest index delivered for `partition_id` (0 when none).
+    pub fn cursor(&self, partition_id: u16) -> u64 {
+        self.slot(partition_id).map_or(0, |i| self.slots[i].cursor)
     }
 
-    /// Term of the most recently observed batch.
-    pub fn last_term(&self) -> u64 {
-        self.last_term
+    /// Term of `partition_id`'s most recently delivered entry (0 when none).
+    pub fn last_term(&self, partition_id: u16) -> u64 {
+        self.slot(partition_id)
+            .map_or(0, |i| self.slots[i].last_term)
     }
 
-    /// Cumulative count of entries the cursor has advanced past.
+    /// Entries delivered across every partition.
     pub fn delivered(&self) -> u64 {
-        self.advanced_count
+        self.delivered
     }
 
-    /// Ingest a `MSG_COMMITTED_ENTRY` payload (per-entry envelope from
-    /// `consensus.committed_entries`). Decodes into a borrowed
-    /// [`CommittedEntry`] view of the payload and advances the cursor.
+    /// Ingest a `MSG_COMMITTED_ENTRY` payload. Decodes into a borrowed
+    /// [`CommittedEntry`] view of the payload and advances its partition's
+    /// cursor.
     ///
-    /// Per-entry stream invariants enforced here:
+    /// Invariants enforced here, per partition:
     ///
     /// - `payload.len() >= COMMITTED_ENTRY_HDR` (returns
-    ///   [`CommitOrderError::MalformedBatch`] otherwise).
+    ///   [`CommitOrderError::MalformedEntry`] otherwise).
     /// - `index > cursor` (strictly monotonic). A duplicate index
     ///   returns [`CommitOrderError::NonMonotonicIndex`] — the
     ///   consumer's deterministic handler MUST NOT see the same entry
     ///   twice.
     /// - `index == cursor + 1` (no gaps). Gaps return
     ///   [`CommitOrderError::GapInPerEntryStream`] and the consumer
-    ///   MUST recover via snapshot install ([`SnapshotInstaller`]).
+    ///   MUST recover via snapshot install (`committed_core::Install`).
     ///
     ///   Falling behind is NOT one of the ways to reach this error.
     ///   `consensus.committed_entries` is lossless under backpressure:
@@ -788,9 +794,12 @@ impl CommittedSubscriber {
     ///   defence against a consumer rebound to a different producer,
     ///   or against a regression in that contract — it should never
     ///   fire because of load.
+    /// - A partition beyond the subscriber's `P` cursors returns
+    ///   [`CommitOrderError::TooManyPartitions`].
     ///
-    /// On success the cursor advances to `index` and `last_term` to
-    /// the entry's term. The returned [`CommittedEntry`] borrows from
+    /// Every refusal leaves every cursor unchanged. On success the entry's
+    /// partition cursor advances to `index` and its `last_term` to the
+    /// entry's term. The returned [`CommittedEntry`] borrows from
     /// `payload`, so the caller can hand it to a deterministic handler
     /// without copying the body.
     pub fn ingest_committed_entry<'a>(
@@ -798,233 +807,51 @@ impl CommittedSubscriber {
         payload: &'a [u8],
     ) -> Result<CommittedEntry<'a>, CommitOrderError> {
         let Some(entry) = CommittedEntry::decode(payload) else {
-            return Err(CommitOrderError::MalformedBatch { len: payload.len() });
+            return Err(CommitOrderError::MalformedEntry { len: payload.len() });
         };
-        if entry.index <= self.cursor {
+        // Check against the cursor a claim would create before claiming,
+        // so a refused entry takes no slot.
+        let cursor = self.cursor(entry.partition_id);
+        if entry.index <= cursor {
             return Err(CommitOrderError::NonMonotonicIndex {
-                cursor: self.cursor,
+                cursor,
                 observed: entry.index,
             });
         }
-        let expected = self.cursor + 1;
+        let expected = cursor + 1;
         if entry.index != expected {
             return Err(CommitOrderError::GapInPerEntryStream {
                 expected,
                 observed: entry.index,
             });
         }
-        self.cursor = entry.index;
-        self.last_term = entry.term;
-        self.advanced_count += 1;
+        let i = self.slot_or_claim(entry.partition_id)?;
+        self.slots[i].cursor = entry.index;
+        self.slots[i].last_term = entry.term;
+        self.delivered += 1;
         Ok(entry)
     }
 
-    /// Reset the cursor to `index` after a snapshot install. The
-    /// caller MUST have populated its local state to match this
-    /// snapshot before calling — subsequent
-    /// [`CommittedSubscriber::ingest_committed_entry`] calls will
-    /// require an entry at `index + 1`.
-    pub fn reset_to(&mut self, index: u64, term: u64) {
-        self.cursor = index;
-        self.last_term = term;
-    }
-}
-
-// ── Snapshot install / export ──────────────────────────────────────────────
-
-/// Stateful installer for follower catch-up. Verifies chunk ordering
-/// and that the trailing manifest matches the advertised commit index.
-///
-/// The consumer:
-///   1. Constructs the installer with the snapshot's target commit index.
-///   2. Calls [`SnapshotInstaller::ingest_chunk`] for each
-///      `MSG_SNAPSHOT_CHUNK` payload, applying the returned slice to
-///      its local state.
-///   3. Calls [`SnapshotInstaller::finalize`] with the trailing
-///      `MSG_SNAPSHOT_MANIFEST` payload. The returned [`CommitAck`] is
-///      the commit horizon the consumer's commit subscriber may now
-///      jump to.
-pub struct SnapshotInstaller {
-    expected_index: u64,
-    expected_partition: u16,
-    next_chunk_seq: u32,
-    bytes_received: u64,
-    finalized: bool,
-}
-
-impl SnapshotInstaller {
-    /// Build an installer expecting a snapshot anchored at
-    /// `expected_index` for partition `partition_id` (0 for legacy
-    /// single-partition graphs).
-    pub const fn new(partition_id: u16, expected_index: u64) -> Self {
-        Self {
-            expected_index,
-            expected_partition: partition_id,
-            next_chunk_seq: 0,
-            bytes_received: 0,
-            finalized: false,
-        }
-    }
-
-    /// Ingest the next chunk. Returns the unwrapped body bytes (caller
-    /// applies them to its local state machine / WAL).
-    ///
-    /// Wire shape: `[seq:u32 LE][len:u32 LE][bytes:len]`.
-    pub fn ingest_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<&'a [u8], SnapshotError> {
-        if self.finalized {
-            return Err(SnapshotError::SnapshotAlreadyFinalized);
-        }
-        if payload.len() < SNAPSHOT_CHUNK_HDR {
-            return Err(SnapshotError::InvalidPayload);
-        }
-        let seq = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-        let len = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
-        if seq != self.next_chunk_seq {
-            return Err(SnapshotError::ChunkOutOfOrder {
-                expected: self.next_chunk_seq,
-                observed: seq,
-            });
-        }
-        if SNAPSHOT_CHUNK_HDR + len > payload.len() {
-            return Err(SnapshotError::InvalidPayload);
-        }
-        self.next_chunk_seq = self.next_chunk_seq.saturating_add(1);
-        self.bytes_received += len as u64;
-        Ok(&payload[SNAPSHOT_CHUNK_HDR..SNAPSHOT_CHUNK_HDR + len])
-    }
-
-    /// Finalize the install with the trailing manifest payload.
-    /// Verifies magic, partition_id, and commit-index match what the
-    /// installer expects; returns the [`CommitAck`] the consumer may
-    /// now seed its commit cursor with.
-    pub fn finalize(&mut self, manifest: &[u8]) -> Result<CommitAck, SnapshotError> {
-        if manifest.len() < SNAPSHOT_MANIFEST_LEN {
-            return Err(SnapshotError::ManifestMissing {
-                len: manifest.len(),
-            });
-        }
-        let magic = u32::from_le_bytes([manifest[0], manifest[1], manifest[2], manifest[3]]);
-        if magic != SNAPSHOT_MAGIC {
-            return Err(SnapshotError::ManifestMismatch);
-        }
-        let partition_id = u16::from_le_bytes([manifest[4], manifest[5]]);
-        if partition_id != self.expected_partition {
-            return Err(SnapshotError::ManifestMismatch);
-        }
-        let term = u64::from_le_bytes([
-            manifest[8],
-            manifest[9],
-            manifest[10],
-            manifest[11],
-            manifest[12],
-            manifest[13],
-            manifest[14],
-            manifest[15],
-        ]);
-        let index = u64::from_le_bytes([
-            manifest[16],
-            manifest[17],
-            manifest[18],
-            manifest[19],
-            manifest[20],
-            manifest[21],
-            manifest[22],
-            manifest[23],
-        ]);
-        if index != self.expected_index {
-            return Err(SnapshotError::ManifestMismatch);
-        }
-        self.finalized = true;
-        Ok(CommitAck { term, index })
-    }
-
-    pub fn finalized(&self) -> bool {
-        self.finalized
-    }
-    pub fn bytes_received(&self) -> u64 {
-        self.bytes_received
-    }
-    pub fn chunks_received(&self) -> u32 {
-        self.next_chunk_seq
-    }
-}
-
-/// Stateful exporter that frames snapshot chunks for a peer. Used by
-/// the leader / durability when it answers a follower's snapshot
-/// install request.
-pub struct SnapshotExporter {
-    partition_id: u16,
-    target_index: u64,
-    next_chunk_seq: u32,
-    bytes_emitted: u64,
-    completed: bool,
-}
-
-impl SnapshotExporter {
-    pub const fn new(partition_id: u16, target_index: u64) -> Self {
-        Self {
-            partition_id,
-            target_index,
-            next_chunk_seq: 0,
-            bytes_emitted: 0,
-            completed: false,
-        }
-    }
-
-    /// Encode the next chunk into `dst`. Returns the number of bytes
-    /// written. The caller wraps in a `MSG_SNAPSHOT_CHUNK` envelope.
-    pub fn build_chunk(&mut self, dst: &mut [u8], bytes: &[u8]) -> Result<usize, SnapshotError> {
-        if self.completed {
-            return Err(SnapshotError::SnapshotAlreadyFinalized);
-        }
-        let needed = SNAPSHOT_CHUNK_HDR + bytes.len();
-        if dst.len() < needed {
-            return Err(SnapshotError::EncodeBufferTooSmall {
-                needed,
-                actual: dst.len(),
-            });
-        }
-        dst[0..4].copy_from_slice(&self.next_chunk_seq.to_le_bytes());
-        dst[4..8].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-        dst[8..needed].copy_from_slice(bytes);
-        self.next_chunk_seq = self.next_chunk_seq.saturating_add(1);
-        self.bytes_emitted += bytes.len() as u64;
-        Ok(needed)
-    }
-
-    /// Encode the trailing manifest into `dst`. Finalizes the
-    /// exporter so subsequent chunk calls error.
-    pub fn build_manifest(
+    /// Arm `partition_id`'s cursor at `index` after a snapshot install of
+    /// that partition. The caller MUST have populated its local state to
+    /// match the snapshot first — the partition's next entry must be
+    /// `index + 1`. Another partition's cursor is untouched.
+    pub fn reset_to(
         &mut self,
-        dst: &mut [u8],
+        partition_id: u16,
+        index: u64,
         term: u64,
-        dek_epoch: u32,
-    ) -> Result<usize, SnapshotError> {
-        if dst.len() < SNAPSHOT_MANIFEST_LEN {
-            return Err(SnapshotError::EncodeBufferTooSmall {
-                needed: SNAPSHOT_MANIFEST_LEN,
-                actual: dst.len(),
-            });
-        }
-        dst[0..4].copy_from_slice(&SNAPSHOT_MAGIC.to_le_bytes());
-        dst[4..6].copy_from_slice(&self.partition_id.to_le_bytes());
-        dst[6..8].copy_from_slice(&0u16.to_le_bytes()); // reserved
-        dst[8..16].copy_from_slice(&term.to_le_bytes());
-        dst[16..24].copy_from_slice(&self.target_index.to_le_bytes());
-        dst[24..28].copy_from_slice(&dek_epoch.to_le_bytes());
-        dst[28..32].copy_from_slice(&0u32.to_le_bytes()); // reserved
-        self.completed = true;
-        Ok(SNAPSHOT_MANIFEST_LEN)
+    ) -> Result<(), CommitOrderError> {
+        let i = self.slot_or_claim(partition_id)?;
+        self.slots[i].cursor = index;
+        self.slots[i].last_term = term;
+        Ok(())
     }
+}
 
-    pub fn completed(&self) -> bool {
-        self.completed
-    }
-    pub fn bytes_emitted(&self) -> u64 {
-        self.bytes_emitted
-    }
-    pub fn chunks_emitted(&self) -> u32 {
-        self.next_chunk_seq
+impl<const P: usize> Default for CommittedSubscriber<P> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -55,6 +55,10 @@ not say which replica. peer_router decides that
 - **Partition scope.** A bound peer's frames may name only the groups the
   graph hosts, as `partitions` declares; a frame naming another is dropped.
   Default 0 leaves the id unchecked.
+- **Same surface.** A bound link carries no raft record until the
+  peer's `MSG_PEER_SURFACE` digest has arrived and equals this build's;
+  one that differs refuses the link for its life
+  ([compatibility.md](compatibility.md#the-surface-digest)).
 
 Refusals and closes are counted on the `[pr] id` line. A compromised key
 is contained by removing its pin and anchor; there is no revocation
@@ -84,9 +88,14 @@ Identity resolution depends on the request origin:
   inherited across connection reuse. Without identity wired, wire
   commands evaluate as `default_role`.
 - **HTTP** requests carry no peer identity and always evaluate as
-  the module-wide `default_role`, which defaults to operator. A
-  deployment that must not accept HTTP admin sets `default_role` to
-  observer or ships the `headless` variant.
+  the module-wide `default_role`.
+
+`default_role` defaults to observer, which no admin command admits:
+unauthenticated admin fails closed. A graph that wants it, such as a
+dev or test template, sets `default_role: 1` (operator) explicitly, and
+`operations` then logs `[rbac] WARN default_role=operator: admin is
+unauthenticated` at boot. A deployment that must never offer HTTP
+admin ships the `headless` variant.
 
 Administrative commands are authorised when the resolved role
 carries `ROLE_OPERATOR` or `ROLE_BREAKGLASS`. Each evaluation emits
@@ -116,11 +125,14 @@ bound to. Sealing sits below the consumer facade: proposals,
 acknowledgements, read-backs, replay and snapshots carry the same bytes
 either way.
 
-| Record | Layout | Key |
-| --- | --- | --- |
-| WAL frame | v1 `0xA5` frame: epoch, 128-bit segment incarnation, frame sequence, ciphertext of `term ‖ index ‖ entry`, tag, CRC32C | `DERIVE(master, "clustor/wal", cluster ‖ partition ‖ replica ‖ epoch ‖ incarnation)` |
-| Snapshot body | v1 `FXSC` chunks of 4096 plaintext bytes, the last flagged final; the file header and CRC trailer stay in the clear | `DERIVE(master, "clustor/snapshot", cluster ‖ partition ‖ generation ‖ epoch)`, 128-bit random generation per snapshot |
-| Allocator state | `<wal_dir>/p<NNNN>_seal0`/`_seal1` A/B records: epoch, suite, reserved incarnation counter, live-epoch marks, HMAC-SHA256 | `DERIVE(master, "clustor/wal-state", cluster ‖ partition ‖ replica)` |
+Layouts are in [formats.md](formats.md#sealed-records). Each record has its
+own key, derived from the replica's master key:
+
+| Record | Key |
+| --- | --- |
+| WAL frame | `DERIVE(master, "clustor/wal", cluster ‖ partition ‖ replica ‖ epoch ‖ incarnation)` |
+| Snapshot chunk | `DERIVE(master, "clustor/snapshot", cluster ‖ partition ‖ generation ‖ epoch)`, with a random 128-bit generation per snapshot |
+| Allocator slot (HMAC) | `DERIVE(master, "clustor/wal-state", cluster ‖ partition ‖ replica)` |
 
 Keys live in the `key_vault` the graph composes; no key byte enters the module. Each
 group and replica has one persisted `KDF_KEY` master per key epoch,
@@ -134,9 +146,8 @@ a restart is refused.
 unique to one segment incarnation. Incarnations are `salt(8) ‖
 counter(8)`: the counter is reserved durably, ahead, in the allocator
 state; the salt is drawn from the platform CSPRNG at each writer start.
-Every segment and every suffix truncation opens a new incarnation; a
-recovering writer always appends to a new segment, so a sequence is
-never resumed; a staged frame is sealed once and a retry rewrites its
+Every segment, every truncation and every restart opens a new
+incarnation, so a sequence is never resumed; a staged frame is sealed once and a retry rewrites its
 exact bytes.
 
 **Replay.** A CRC mismatch, a short frame or an incomplete prefix is a
@@ -154,7 +165,11 @@ its epoch.
 
 **Scope.** Raft term/vote metadata, snapshot pointer slots and the
 floor sidecar are not sealed; only an encrypted durability root covers
-those. The `clustor_cli wal-scan` command reads unsealed segments only.
+those. `clustor_cli` has no vault. `wal-scan` stops at a sealed frame, exit
+1. `wal-ls`, `wal-dump` and `wal-verify` check each sealed frame's CRC32C and
+print its epoch and sequence, but its term and index are ciphertext, so
+`wal-verify` exits 4: intact as far as it can be read, not verifiable.
+`wal-truncate` refuses a sealed store.
 
 ## Encrypted durability root
 

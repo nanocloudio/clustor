@@ -108,9 +108,11 @@ index = 7
 content_type = "OctetStream"
 
 [observability]
-# Per-peer / per-client envelope routing over TCP. All four emitted as
-# typed MSG_METRIC_SAMPLE: connections_open gauge (active
-# conn-table slots), bytes_in counter (NMSG_DATA ingress), bytes_out
-# counter (send_to_conn egress), frames_dropped counter (unroutable or
-# over-budget frames in either direction). Node-level (partition 0).
-metrics = ["bytes_in", "bytes_out", "connections.open", "frames_dropped"]
+# On the kernel telemetry ring (`modules/common/ring_metrics.rs`): an id is a
+# position in this list, which is each component's `samples()` in turn.
+# `tests/ring_manifest.rs` holds the two to each other.
+metrics = [
+  # links to peers and clients
+  "connections_open", "bytes_in", "bytes_out", "frames_dropped", "tx_refused",
+  "client_refused", "surface_refused",
+]

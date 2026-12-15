@@ -293,6 +293,29 @@ pub fn replies_separable(su: &Surface, client_requests: i32) -> bool {
         || su.client_replies_unread
 }
 
+/// Readings in [`samples`].
+pub const METRICS: usize = 2;
+
+/// This component's counted losses (a count nobody can read is not
+/// counted loss), in the order the manifest lists them. The metrics
+/// channel and the telemetry ring both publish this.
+#[must_use]
+pub fn samples(s: &Surface) -> [(u16, u8, i64); METRICS] {
+    let kc = wire::METRIC_KIND_COUNTER;
+    [
+        (
+            wire::metric_ids::SURFACE_RESPONSES_DROPPED,
+            kc,
+            i64::from(responses_dropped(s)),
+        ),
+        (
+            wire::metric_ids::SURFACE_CLIENT_REPLIES_DISCARDED,
+            kc,
+            i64::from(client_replies_discarded(s)),
+        ),
+    ]
+}
+
 /// Responses dropped because the retry slot was still occupied.
 pub fn responses_dropped(su: &Surface) -> u32 {
     su.responses_dropped
@@ -380,7 +403,7 @@ pub unsafe fn send_response(
         frame[h + 5..h + 5 + inner_len].copy_from_slice(&payload[2..2 + inner_len]);
     }
     let wrote = if wire_channels::writable(sys, port) {
-        (sys.channel_write)(port, frame.as_ptr(), total)
+        wire_channels::write_record(sys, port, &frame[..total])
     } else {
         0
     };
@@ -418,7 +441,7 @@ unsafe fn flush_retry(su: &mut Surface, sys: &SyscallTable) -> bool {
     if !wire_channels::writable(sys, port) {
         return false;
     }
-    let wrote = (sys.channel_write)(port, su.retry_frame.as_ptr(), total);
+    let wrote = wire_channels::write_record(sys, port, &su.retry_frame[..total]);
     if wrote == total as i32 {
         su.retry_len = 0;
         su.responses_sent += 1;

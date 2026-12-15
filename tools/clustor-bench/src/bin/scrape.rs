@@ -16,6 +16,8 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use clustor_common::metric_names::{reading, source_name};
+
 use clustor_bench::{
     fnv1a64, http_get, json_str, parse_export, JsonObj, Snapshot, KIND_COUNTER, KIND_HISTOGRAM,
 };
@@ -146,9 +148,19 @@ fn main() {
         } else {
             s.value
         };
+        // A record from a build this table does not know keeps its numbers
+        // and has no name.
+        let source = source_name(mid).unwrap_or_default();
+        let reading = reading(mid, met);
+        let mut obj = JsonObj::new().str("source", source).str(
+            "name",
+            &reading.map_or_else(String::new, |r| r.name.to_lowercase()),
+        );
+        if let Some(index) = reading.and_then(|r| r.index) {
+            obj = obj.num("index", index);
+        }
         metric_objs.push(
-            JsonObj::new()
-                .num("module_id", mid)
+            obj.num("module_id", mid)
                 .num("partition_id", pid)
                 .num("metric_id", met)
                 .num("kind", s.kind)

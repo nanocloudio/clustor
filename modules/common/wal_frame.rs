@@ -1,10 +1,10 @@
 //! WAL on-disk frame contract — the single source of truth for the
 //! per-entry segment layout, shared by the durability module's
 //! replay / segment-scan / catch-up paths and the `clustor_cli`
-//! `wal-frame` / `wal-scan` commands. Because both sides compile this
-//! exact file, a `wal-scan` verdict on a segment image is the durable
-//! prefix a replica's replay would recover — by construction, not by
-//! convention.
+//! `wal-frame` / `wal-scan` commands. The verdicts over these frames
+//! (clean end, torn, corrupt, gap) live in `wal_walk.rs`, which replay
+//! and `wal-scan` both call, so a `wal-scan` verdict on a segment image is
+//! the durable prefix a replica's replay would recover, by construction.
 //!
 //! Layout, per entry:
 //!

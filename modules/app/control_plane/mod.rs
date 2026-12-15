@@ -32,6 +32,10 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../common/chan_seam.rs"]
+pub mod chan_seam;
+#[path = "../../common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/step_accounting.rs"]
 pub mod step_accounting;
 #[path = "../../common/wire.rs"]
@@ -78,6 +82,10 @@ fluxor_rt::define_params! {
     // drive it would be guessing.
     3, auto_topology, u8, 0
         => |s, d, len| { s.auto_topology = p_u8(d, len, 0, 0); };
+    // How often, in milliseconds, this module reports its metrics on the
+    // kernel telemetry ring. Costs nothing while nothing reads the ring.
+    4, metrics_interval_ms, u16, 5000
+        => |s, d, len| { s.ring.interval_ms = p_u16(d, len, 0, ring_metrics::INTERVAL_MS_DEFAULT); };
 }
 
 #[repr(C)]
@@ -156,6 +164,8 @@ struct ModuleState {
     /// batch goes out once rather than once per step while ACTIVE.
     cutover_migration: u64,
     cutovers: u32,
+    /// Frames consumed (step effect).
+    work: u32,
 
     /// Optional metrics port; carries only the §8 per-component step
     /// accounting (see the manifest's observability note).
@@ -164,6 +174,7 @@ struct ModuleState {
     /// dispatch table: [cp, placement].
     comp_step: [step_accounting::CompStepHist; 2],
     comp_step_last_ms: u64,
+    ring: ring_metrics::RingClock,
 }
 
 /// Leader hint (`[leader_id:u8]`), the input to the controller-
@@ -172,6 +183,16 @@ struct ModuleState {
 /// # Safety
 /// Caller must hold an exclusive `&mut ModuleState` and supply a valid
 /// `&SyscallTable` per the module ABI.
+/// Frames consumed plus records proposed and cutovers emitted: what the
+/// step-effect report compares across a step.
+fn work_count(s: &ModuleState) -> u32 {
+    s.work
+        .wrapping_add(s.cutovers)
+        .wrapping_add(s.epoch_records_proposed)
+        .wrapping_add(s.tenant_records_proposed)
+        .wrapping_add(s.shard_map_records_proposed)
+}
+
 unsafe fn drain_leader_state(s: &mut ModuleState, sys: &SyscallTable) {
     if s.in_leader_state < 0 {
         return;
@@ -182,6 +203,7 @@ unsafe fn drain_leader_state(s: &mut ModuleState, sys: &SyscallTable) {
         else {
             break;
         };
+        s.work = s.work.wrapping_add(1);
         if msg_type != wire::MSG_LEADER_HINT || (plen as usize) < 1 {
             continue;
         }
@@ -364,6 +386,7 @@ unsafe fn drain_committed_records(s: &mut ModuleState, sys: &SyscallTable, now: 
         else {
             continue;
         };
+        s.work = s.work.wrapping_add(1);
         let pl = plen as usize;
         // MSG_COMMITTED_ENTRY now leads with the partition id
         // (`wire::COMMITTED_ENTRY_HDR`); the control plane does not need
@@ -481,6 +504,7 @@ unsafe fn drain_migration_commands(s: &mut ModuleState, sys: &SyscallTable, now:
             if wire_channels::next_msg(sys, s.in_migration, &mut s.msg_buf).is_none() {
                 break;
             }
+            s.work = s.work.wrapping_add(1);
             s.migration_cmds_not_leader = s.migration_cmds_not_leader.wrapping_add(1);
         }
         return;
@@ -490,6 +514,7 @@ unsafe fn drain_migration_commands(s: &mut ModuleState, sys: &SyscallTable, now:
         else {
             break;
         };
+        s.work = s.work.wrapping_add(1);
         if msg_type != wire::MSG_MIGRATION_COMMAND || plen == 0 {
             continue;
         }
@@ -709,6 +734,7 @@ pub unsafe extern "C" fn module_new(
         // migration commands rather than assume it is the leader.
         s.leader_id = LEADER_UNKNOWN;
         s.migration_cmds_not_leader = 0;
+        s.work = 0;
         s.epoch_records_proposed = 0;
         s.topology_refused = 0;
         s.topology_auto_set = 0;
@@ -729,6 +755,7 @@ pub unsafe extern "C" fn module_new(
         // published in the .fmod but never applied, so a graph setting
         // `self_id` would be silently ignored and every node would
         // believe it is replica 0.
+        s.ring = ring_metrics::RingClock::new();
         set_defaults(s);
         if !params.is_null() && params_len >= 4 {
             parse_tlv(s, params, params_len);
@@ -771,6 +798,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let now = dev_millis(sys);
 
         let mut t0 = dev_micros(sys);
+        let work_before = work_count(s);
         cp::step(&mut s.cp, sys, now);
         let t1 = dev_micros(sys);
         s.comp_step[0].record(t1.wrapping_sub(t0));
@@ -967,6 +995,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             s.comp_step_last_ms = now;
             s.comp_step[0].emit(sys, s.out_metrics, wire::SOURCE_ID_CP, 0);
             s.comp_step[1].emit(sys, s.out_metrics, wire::SOURCE_ID_PLACEMENT, 0);
+        }
+        if let Some(report) = s.ring.due(sys, now, 1) {
+            for (i, hist) in s.comp_step.iter().enumerate() {
+                report.hist8(sys, i, hist.counts());
+            }
+        }
+        if work_count(s) != work_before {
+            dev_report_step_effect(sys, step_effect::WORK_DONE);
         }
         StepReturn::Continue
     }

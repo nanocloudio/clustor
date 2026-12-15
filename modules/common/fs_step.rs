@@ -18,10 +18,7 @@
 
 use fluxor_abi::answer;
 
-pub const OP_READ: u32 = crate::abi::registry::fs::READ;
-
-/// `provider_call`'s shape.
-pub type Call = unsafe extern "C" fn(i32, u32, *mut u8, usize, *mut u8, usize) -> i32;
+use super::fs_seam::{Fs, WriteOp};
 
 /// True when `rc` is not an answer yet: the caller keeps its request and
 /// asks again on a later step. Never a failure, an end of data, or an
@@ -45,25 +42,14 @@ pub enum Io {
     Fail(i32),
 }
 
-/// Read into `buf[*done..len]` from `file`'s current offset, advancing
+/// Read into `buf[*done..]` from `file`'s current offset, advancing
 /// `*done` by what moved. Asks again only while bytes keep moving, so the
-/// loop is bounded by `len`.
-///
-/// # Safety
-/// `buf` must be writable for `len` bytes; `call` must be the module's
-/// `provider_call`.
+/// loop is bounded by `buf.len()`.
 #[inline(never)]
-pub unsafe fn read_into(call: Call, file: i32, buf: *mut u8, len: usize, done: &mut usize) -> Io {
-    while *done < len {
-        let want = len - *done;
-        let rc = call(
-            file,
-            OP_READ,
-            core::ptr::null_mut(),
-            0,
-            buf.add(*done),
-            want,
-        );
+pub fn read_into<F: Fs>(fs: &F, file: i32, buf: &mut [u8], done: &mut usize) -> Io {
+    while let Some(rest) = buf.get_mut(*done..).filter(|r| !r.is_empty()) {
+        let want = rest.len();
+        let rc = fs.read(file, rest);
         if later(rc) {
             return Io::Later;
         }
@@ -79,33 +65,15 @@ pub unsafe fn read_into(call: Call, file: i32, buf: *mut u8, len: usize, done: &
     Io::Done
 }
 
-/// Write `buf[*done..len]` through `file` with `op` (WRITE or WRITE_ASYNC),
-/// advancing `*done` by what the provider accepted. A written prefix
-/// belongs to the provider from then on; the caller resumes after it.
-/// A zero count is backpressure, like `RETRY`.
-///
-/// # Safety
-/// `buf` must be readable for `len` bytes; `call` must be the module's
-/// `provider_call`.
+/// Write `buf[*done..]` through `file` with `op`, advancing `*done` by
+/// what the provider accepted. A written prefix belongs to the provider
+/// from then on; the caller resumes after it. A zero count is
+/// backpressure, like `RETRY`.
 #[inline(never)]
-pub unsafe fn write_from(
-    call: Call,
-    op: u32,
-    file: i32,
-    buf: *const u8,
-    len: usize,
-    done: &mut usize,
-) -> Io {
-    while *done < len {
-        let want = len - *done;
-        let rc = call(
-            file,
-            op,
-            core::ptr::null_mut(),
-            0,
-            buf.add(*done) as *mut u8,
-            want,
-        );
+pub fn write_from<F: Fs>(fs: &F, op: WriteOp, file: i32, buf: &[u8], done: &mut usize) -> Io {
+    while let Some(rest) = buf.get(*done..).filter(|r| !r.is_empty()) {
+        let want = rest.len();
+        let rc = fs.write(op, file, rest);
         if later(rc) || rc == 0 {
             return Io::Later;
         }

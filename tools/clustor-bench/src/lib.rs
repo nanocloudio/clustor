@@ -9,17 +9,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-/// `/metrics` binary export framing — mirrors `modules/common/wire.rs`:
+/// `/metrics` binary export framing (`wire::METRICS_EXPORT_MAGIC`):
 /// `[magic:u8=0xC7][version:u8][count:u16 LE]` then `count` × 14-byte records
 /// `[module_id:u8][partition_id:u16 LE][metric_id:u16 LE][kind:u8][value:i64 LE]`.
-pub const EXPORT_MAGIC: u8 = 0xC7;
-pub const EXPORT_HDR: usize = 4;
-pub const RECORD_LEN: usize = 14;
-
-/// Metric kinds (mirror `wire::METRIC_KIND_*`).
-pub const KIND_COUNTER: u8 = 0;
-pub const KIND_GAUGE: u8 = 1;
-pub const KIND_HISTOGRAM: u8 = 2;
+pub use clustor_common::wire::{
+    METRICS_EXPORT_HDR as EXPORT_HDR, METRICS_EXPORT_MAGIC as EXPORT_MAGIC,
+    METRICS_RECORD_LEN as RECORD_LEN, METRIC_KIND_COUNTER as KIND_COUNTER,
+    METRIC_KIND_GAUGE as KIND_GAUGE, METRIC_KIND_HISTOGRAM as KIND_HISTOGRAM,
+};
 
 /// One decoded metric record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

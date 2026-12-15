@@ -115,10 +115,11 @@ modules:
       wal_dir: ${param:wal_dir}
   - name: control_plane
   - name: admission
-  # The tenant type: `operations` less the node's `monitor` permission and
-  # its kernel step-time scrape, so a workload may include this stack.
+  # No kernel step times: they take the node's `monitor` grant, which a
+  # workload including this stack may not hold.
   - name: operations
-    type: operations_tenant
+    params:
+      kernel_steps: 0
 
 wiring:
   # peer_router → the group.
@@ -190,6 +191,21 @@ wiring:
     to: peer_router.peer_tx
   - from: durability.installed_local
     to: consensus.snapshot_installed
+  # On-demand install when a follower needs entries the leader no
+  # longer holds; without it a follower behind the compaction floor is
+  # never recovered.
+  - from: consensus.snapshot_request
+    to: durability.install_request
+  # The directory's state is the snapshot: durability asks it for a
+  # capture (local) or a portable copy (a lagging peer's install), and
+  # hands it images to install (a peer's catch-up, or this node's own
+  # snapshot at boot), which it acknowledges.
+  - from: durability.app_snapshot_ctl
+    to: session_directory.snapshot_ctl
+  - from: session_directory.snapshot_export
+    to: durability.app_snapshot_body
+  - from: session_directory.install_ack
+    to: durability.app_install_ack
 
   # Control plane.
   - from: control_plane.proof

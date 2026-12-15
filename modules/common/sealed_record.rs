@@ -65,8 +65,8 @@
 //! both are bound because the v1 AAD names both.
 
 use crate::abi::contracts::key_vault as kv;
-use crate::abi::SyscallTable;
 use crate::collections::Crc32c;
+use crate::vault_seam::Vault;
 
 use fluxor_abi::answer;
 
@@ -440,6 +440,87 @@ pub fn snap_parse_header(h: &[u8], max_ct: usize) -> Option<SnapHeader> {
     })
 }
 
+// ── WAL allocator state ─────────────────────────────────────────────────
+
+/// The seal allocator's slot record (`store_names::Record::Seal`), whose
+/// layout `modules/app/durability/wal_seal.rs` documents.
+pub const STATE_LEN: usize = 176;
+pub const STATE_MAC_OFF: usize = 144;
+pub const STATE_MAGIC: [u8; 4] = *b"CLWS";
+/// Epoch marks the allocator state carries: the live epochs of one
+/// group. A rotation that would need a ninth waits for compaction.
+pub const MAX_MARKS: usize = 8;
+
+/// A key epoch still live, and the first segment sealed under it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(C)]
+pub struct EpochMark {
+    pub epoch: u32,
+    pub first_segment: u32,
+}
+
+impl EpochMark {
+    pub const fn zero() -> Self {
+        Self {
+            epoch: 0,
+            first_segment: 0,
+        }
+    }
+}
+
+/// The fields of one allocator record.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SealState {
+    pub generation: u64,
+    pub epoch: u32,
+    pub suite: u16,
+    /// Incarnation counter reserved through (exclusive).
+    pub inc_reserved: u64,
+    pub cluster: [u8; CLUSTER_LEN],
+    pub partition: u64,
+    pub replica: u64,
+    pub oldest_epoch: u32,
+    pub marks: [EpochMark; MAX_MARKS],
+    pub mark_count: u8,
+}
+
+/// Parse an allocator record's fields: `None` on a wrong magic, non-zero
+/// reserved bytes or an impossible mark count. The caller checks that the
+/// identity is its own, and the MAC at `STATE_MAC_OFF`, which needs the
+/// vault.
+pub fn seal_state_decode(b: &[u8; STATE_LEN]) -> Option<SealState> {
+    let mark_count = get_u32(b, 68);
+    if b[0..4] != STATE_MAGIC
+        || get_u32(b, 4) != 0
+        || b[22] != 0
+        || b[23] != 0
+        || get_u64(b, 136) != 0
+        || mark_count as usize > MAX_MARKS
+    {
+        return None;
+    }
+    let mut marks = [EpochMark::zero(); MAX_MARKS];
+    for (i, m) in marks.iter_mut().enumerate().take(mark_count as usize) {
+        let at = 72 + i * 8;
+        m.epoch = get_u32(b, at);
+        m.first_segment = get_u32(b, at + 4);
+    }
+    let mut cluster = [0u8; CLUSTER_LEN];
+    cluster.copy_from_slice(&b[32..48]);
+    Some(SealState {
+        generation: get_u64(b, 8),
+        epoch: get_u32(b, 16),
+        suite: u16::from_le_bytes([b[20], b[21]]),
+        inc_reserved: get_u64(b, 24),
+        cluster,
+        partition: get_u64(b, 48),
+        replica: get_u64(b, 56),
+        oldest_epoch: get_u32(b, 64),
+        marks,
+        mark_count: mark_count as u8,
+    })
+}
+
 // ── Key labels ──────────────────────────────────────────────────────────
 
 /// Longest master label this file writes.
@@ -478,14 +559,17 @@ pub fn master_label(
 }
 
 // ── KEY_VAULT client ────────────────────────────────────────────────────
+//
+// Safe Rust over the [`Vault`] seam: each function encodes its request,
+// makes one vault call and parses the answer.
 
 /// Open epoch `epoch`'s persisted master (`KDF_KEY`), generating it when
 /// `create`. Returns the handle or a negative answer (`-NOT_FOUND` when
-/// absent and not created, [`answer::RETRY`] when the vault cannot answer yet).
-///
-/// # Safety
-/// `sys` must reach live kernel routines per the module ABI.
-pub unsafe fn open_master(sys: &SyscallTable, label: &[u8], create: bool) -> i32 {
+/// absent and not created, [`answer::RETRY`] when the vault cannot answer
+/// yet). The contract's `BUSY` for this op (another instance of this
+/// module type holds the key open) is answered as `RETRY` too: both mean
+/// ask again later, and every caller already does.
+pub fn open_master<V: Vault>(v: &V, label: &[u8], create: bool) -> i32 {
     if label.len() > MASTER_LABEL_CAP {
         return answer::INVALID;
     }
@@ -507,34 +591,25 @@ pub unsafe fn open_master(sys: &SyscallTable, label: &[u8], create: bool) -> i32
         kv::OPEN
     };
     // A KDF master has no public half: nothing comes back in `data`.
-    (sys.provider_call)(-1, op, arg.as_mut_ptr(), n, core::ptr::null_mut(), 0)
+    match arg.get_mut(..n).map(|a| v.call(-1, op, a, &mut [])) {
+        Some(answer::BUSY) => answer::RETRY,
+        Some(rc) => rc,
+        None => answer::INVALID,
+    }
 }
 
 /// Whether the vault will give `handle` back after a restart. A master
 /// that will not is refused: every record sealed under it would be
 /// unreadable at the next boot.
-///
-/// # Safety
-/// `sys` must reach live kernel routines per the module ABI.
-pub unsafe fn persisted(sys: &SyscallTable, handle: i32) -> bool {
+pub fn persisted<V: Vault>(v: &V, handle: i32) -> bool {
     let mut d = [0u8; kv::describe::ARG_LEN];
-    let rc = (sys.provider_call)(
-        handle,
-        kv::DESCRIBE,
-        d.as_mut_ptr(),
-        d.len(),
-        core::ptr::null_mut(),
-        0,
-    );
+    let rc = v.call(handle, kv::DESCRIBE, &mut d, &mut []);
     rc == kv::describe::ARG_LEN as i32
         && kv::describe::parse(&d).is_some_and(|k| k.persisted != kv::persisted::NO)
 }
 
 /// Destroy the persisted master filed under `label`.
-///
-/// # Safety
-/// `sys` must reach live kernel routines per the module ABI.
-pub unsafe fn destroy_label(sys: &SyscallTable, label: &[u8]) -> i32 {
+pub fn destroy_label<V: Vault>(v: &V, label: &[u8]) -> i32 {
     if label.len() > MASTER_LABEL_CAP {
         return answer::INVALID;
     }
@@ -542,23 +617,16 @@ pub unsafe fn destroy_label(sys: &SyscallTable, label: &[u8]) -> i32 {
     let Some(n) = kv::destroy_by_label::encode(&mut arg, label) else {
         return answer::INVALID;
     };
-    (sys.provider_call)(
-        -1,
-        kv::DESTROY_BY_LABEL,
-        arg.as_mut_ptr(),
-        n,
-        core::ptr::null_mut(),
-        0,
-    )
+    match arg.get_mut(..n) {
+        Some(a) => v.call(-1, kv::DESTROY_BY_LABEL, a, &mut []),
+        None => answer::INVALID,
+    }
 }
 
 /// `DERIVE` a purpose key from `master`: a fresh handle the caller owns
 /// and destroys.
-///
-/// # Safety
-/// `sys` must reach live kernel routines per the module ABI.
-pub unsafe fn derive(
-    sys: &SyscallTable,
+pub fn derive<V: Vault>(
+    v: &V,
     master: i32,
     suite: u16,
     usage: u32,
@@ -582,30 +650,16 @@ pub unsafe fn derive(
     ) else {
         return answer::INVALID;
     };
-    (sys.provider_call)(
-        master,
-        kv::DERIVE,
-        arg.as_mut_ptr(),
-        n,
-        core::ptr::null_mut(),
-        0,
-    )
+    match arg.get_mut(..n) {
+        Some(a) => v.call(master, kv::DERIVE, a, &mut []),
+        None => answer::INVALID,
+    }
 }
 
 /// Destroy a derived handle.
-///
-/// # Safety
-/// `sys` must reach live kernel routines per the module ABI.
-pub unsafe fn destroy(sys: &SyscallTable, handle: i32) {
+pub fn destroy<V: Vault>(v: &V, handle: i32) {
     if handle >= 0 {
-        (sys.provider_call)(
-            handle,
-            kv::DESTROY,
-            core::ptr::null_mut(),
-            0,
-            core::ptr::null_mut(),
-            0,
-        );
+        v.call(handle, kv::DESTROY, &mut [], &mut []);
     }
 }
 
@@ -619,40 +673,30 @@ pub enum Aead {
     Refused(i32),
 }
 
-/// The in-place buffer `aead` seals or opens: `len` bytes at `data`, and
-/// the 16-byte tag at `tag`.
-#[derive(Clone, Copy)]
-pub struct AeadBuf {
-    pub data: *mut u8,
-    pub len: usize,
-    pub tag: *mut u8,
-}
-
-/// Seal (`seal`) or open `len` bytes at `data` in place under `key`,
-/// the 16-byte tag at `tag`.
+/// Seal (`seal`) or open in place under `key` the first `len` bytes of
+/// `unit`, whose next 16 bytes are the tag: `unit` is `data ‖ tag`, as
+/// every sealed frame and chunk lays them out.
 ///
 /// One unit per call: the unit is the call's `data`, and the tag travels
 /// in `arg` (written by a seal, checked by an open).
-///
-/// # Safety
-/// `sys` must reach live kernel routines; `data` must be valid for `len`
-/// bytes and `tag` for 16, neither aliasing `aad` or `nonce`.
-pub unsafe fn aead(
-    sys: &SyscallTable,
+pub fn aead<V: Vault>(
+    v: &V,
     key: i32,
     seal: bool,
     nonce: &[u8; NONCE_LEN],
     aad: &[u8],
-    buf: AeadBuf,
+    unit: &mut [u8],
+    len: usize,
 ) -> Aead {
     use kv::units as u;
-    let AeadBuf { data, len, tag } = buf;
-    if len > u::MAX_UNIT {
+    if len > u::MAX_UNIT || unit.len() < len + u::TAG_LEN {
         return Aead::Refused(answer::INVALID);
     }
+    let (data, rest) = unit.split_at_mut(len);
+    let tag = &mut rest[..u::TAG_LEN];
     let mut t = [0u8; u::TAG_LEN];
     if !seal {
-        core::ptr::copy_nonoverlapping(tag, t.as_mut_ptr(), u::TAG_LEN);
+        t.copy_from_slice(tag);
     }
     let mut arg = [0u8; u::MAX_ARG];
     let Some(n) = u::encode(&mut arg, nonce, &t, aad) else {
@@ -663,13 +707,16 @@ pub unsafe fn aead(
     } else {
         kv::AEAD_OPEN_UNITS
     };
-    let rc = (sys.provider_call)(key, op, arg.as_mut_ptr(), n, data, len);
+    let Some(a) = arg.get_mut(..n) else {
+        return Aead::Refused(answer::INVALID);
+    };
+    let rc = v.call(key, op, a, data);
     if rc == 0 {
         if seal {
             let Some(sealed) = u::tag(&arg) else {
                 return Aead::Refused(answer::INVALID);
             };
-            core::ptr::copy_nonoverlapping(sealed.as_ptr(), tag, u::TAG_LEN);
+            tag.copy_from_slice(&sealed);
         }
         Aead::Ok
     } else if !seal && rc == answer::INVALID {
@@ -689,25 +736,14 @@ const HMAC_LEN: usize = 32;
 /// HMAC-SHA256 of `msg` under the HMAC handle `key` (`SIGN`, raw mode).
 /// The message is signed in place in a scratch span, the tag written over
 /// its head.
-///
-/// # Safety
-/// `sys` must reach live kernel routines per the module ABI.
-pub unsafe fn hmac(sys: &SyscallTable, key: i32, msg: &[u8], out: &mut [u8; 32]) -> bool {
+pub fn hmac<V: Vault>(v: &V, key: i32, msg: &[u8], out: &mut [u8; 32]) -> bool {
     if msg.len() > HMAC_MSG_CAP {
         return false;
     }
     let mut span = [0u8; HMAC_MSG_CAP];
     span[..msg.len()].copy_from_slice(msg);
     let mut arg = kv::sign::encode(kv::sign_mode::RAW, msg.len() as u32);
-    let rc = (sys.provider_call)(
-        key,
-        kv::SIGN,
-        arg.as_mut_ptr(),
-        arg.len(),
-        span.as_mut_ptr(),
-        span.len(),
-    );
-    if rc != HMAC_LEN as i32 {
+    if v.call(key, kv::SIGN, &mut arg, &mut span) != HMAC_LEN as i32 {
         return false;
     }
     out.copy_from_slice(&span[..HMAC_LEN]);
@@ -716,10 +752,7 @@ pub unsafe fn hmac(sys: &SyscallTable, key: i32, msg: &[u8], out: &mut [u8; 32])
 
 /// Check an HMAC-SHA256 tag inside the vault (`VERIFY` against the
 /// slot), so the comparison is the vault's constant-time one.
-///
-/// # Safety
-/// `sys` must reach live kernel routines per the module ABI.
-pub unsafe fn hmac_verify(sys: &SyscallTable, key: i32, msg: &[u8], tag: &[u8; 32]) -> bool {
+pub fn hmac_verify<V: Vault>(v: &V, key: i32, msg: &[u8], tag: &[u8; 32]) -> bool {
     if msg.len() > HMAC_MSG_CAP {
         return false;
     }
@@ -727,46 +760,19 @@ pub unsafe fn hmac_verify(sys: &SyscallTable, key: i32, msg: &[u8], tag: &[u8; 3
     span[..msg.len()].copy_from_slice(msg);
     span[msg.len()..msg.len() + HMAC_LEN].copy_from_slice(tag);
     let mut arg = kv::verify::encode(msg.len() as u32, HMAC_LEN as u16, 0);
-    (sys.provider_call)(
-        key,
-        kv::VERIFY,
-        arg.as_mut_ptr(),
-        arg.len(),
-        span.as_mut_ptr(),
-        msg.len() + HMAC_LEN,
-    ) == 1
+    v.call(key, kv::VERIFY, &mut arg, &mut span[..msg.len() + HMAC_LEN]) == 1
 }
 
 /// Whether the vault can hold keys of `vault_suite`: `DESCRIBE_SUITE` at
 /// that cursor answers the suite's own record.
-///
-/// # Safety
-/// `sys` must reach live kernel routines per the module ABI.
-pub unsafe fn suite_offered(sys: &SyscallTable, vault_suite: u16) -> bool {
+pub fn suite_offered<V: Vault>(v: &V, vault_suite: u16) -> bool {
     let mut q = kv::describe_suite::encode_cursor(vault_suite);
-    let rc = (sys.provider_call)(
-        -1,
-        kv::DESCRIBE_SUITE,
-        q.as_mut_ptr(),
-        q.len(),
-        core::ptr::null_mut(),
-        0,
-    );
+    let rc = v.call(-1, kv::DESCRIBE_SUITE, &mut q, &mut []);
     rc == kv::describe_suite::LEN as i32
         && kv::describe_suite::parse(&q).is_some_and(|r| r.suite == vault_suite)
 }
 
 /// Fill `out` from the platform CSPRNG.
-///
-/// # Safety
-/// `sys` must reach live kernel routines per the module ABI.
-pub unsafe fn random_fill(sys: &SyscallTable, out: &mut [u8]) -> bool {
-    (sys.provider_call)(
-        -1,
-        crate::abi::kernel_abi::RANDOM_FILL,
-        core::ptr::null_mut(),
-        0,
-        out.as_mut_ptr(),
-        out.len(),
-    ) == 0
+pub fn random_fill<V: Vault>(v: &V, out: &mut [u8]) -> bool {
+    v.random_fill(out) == 0
 }

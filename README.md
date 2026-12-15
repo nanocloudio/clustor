@@ -84,15 +84,58 @@ built as a host cargo binary:
 
 ```sh
 fluxor install packaging/applet/clustor/workload.toml     # one-time registration
-fluxor exec clustor -- help
-fluxor exec clustor -- crc <payload-hex>       # CRC32C of a payload
-fluxor exec clustor -- wal-frame <payload-hex> # frame a payload as a WAL entry
-fluxor exec clustor -- wal-scan <segment-hex>  # durable-prefix scan of a segment
+fluxor exec clustor -- --help                               # the verbs; `<verb> --help` for one
+fluxor exec clustor -- crc < payload.bin                    # CRC32C of the input
+fluxor exec clustor -- wal-frame < payload.bin              # frame the input as a WAL entry (hex)
+fluxor exec clustor -- wal-scan < segment.wal               # durable-prefix scan of a segment
+printf '%s' "$FRAME" | fluxor exec clustor -- wal-scan --input hex  # the same, from hex text
+fluxor exec clustor -- wal-verify wal/wal.store             # a whole store, as replay would walk it
+fluxor exec clustor -- wal-ls wal/wal.store                 # ... segment by segment
+fluxor exec clustor -- wal-tail -n 20 wal/wal.store         # its last entries (wal-dump: all of them)
+fluxor exec clustor -- meta-dump raft/meta.store            # both raft meta slots, and what boot would do
+fluxor exec clustor -- snapshot-verify wal/wal.store        # the snapshot pointer and the file it names
+fluxor exec clustor -- wal-truncate --at 1200 wal/wal.store # cut a STOPPED replica's log after index 1200
+fluxor exec clustor -- force-group --lost-majority --replica 1 --wal wal/wal.store raft/meta.store  # go on alone, a majority lost for good
+fluxor exec clustor -- frame-decode --input hex < frames    # name the messages in a channel capture
 ```
 
-`wal-scan` runs the same frame validation as the `durability`
-module's replay, so its verdict on a segment image is the durable
-prefix a replica would recover. Module source:
+The online verbs ask a running node over its HTTP admin surface:
+
+```sh
+fluxor exec clustor -- status --node 10.0.0.1:18180            # role, indexes, members, follower lag
+fluxor exec clustor -- add-learner 3 --node 10.0.0.1:18180     # start replicating to replica 3
+fluxor exec clustor -- add-voter 3 --node 10.0.0.1:18180       # promote it once it has caught up
+fluxor exec clustor -- remove-voter 1 --node 10.0.0.1:18180    # retire replica 1
+fluxor exec clustor -- transfer-leader 2 --node 10.0.0.1:18180 # also: remove-learner, snapshot, freeze, thaw
+```
+
+Membership commands go to the leader, which `status` names. The node must
+grant HTTP admin (`default_role`,
+[net_http.md](docs/guides/net_http.md#endpoints-and-method-handling)).
+
+The verbs are declared in the applet's `workload.toml`, and fluxor parses
+argv against them: it answers `--help` and refuses an unknown verb or
+option, or a value outside `--input binary|hex`, with exit 2 before
+anything runs. `crc`, `wal-frame`, `wal-scan` and `frame-decode` read
+standard input, at most 16 KiB.
+
+The store verbs take a file instead, and its name says what to read: a
+store marker (`wal.store`, `meta.store`; `WAL.STO`, `META.STO` on FAT32)
+or a partition's floor, reserve or seal slot names the whole store of its
+directory; a segment, snapshot or meta slot names that record.
+`--partition` picks the partition when the name carries none. They find
+and judge records through the code a booting node uses, so their verdict
+is the boot's.
+
+`wal-scan` decides through the same verdict functions as the
+`durability` module's replay (`modules/common/wal_walk.rs`), so its
+verdict on a segment image is the durable prefix a replica would
+recover. Exit codes, for every verb: 0 clean; 1 a stop that taints what
+follows (torn header, corrupt payload, index gap, with its offset and
+reason), a damaged record, a store a boot would refuse, or a
+node that refused the command; 2 a usage error; 3 a file that could not be
+read or written, or a node that did not answer; 4 intact, but sealed
+contents that need the vault. Module source:
 [`modules/app/clustor_cli/`](modules/app/clustor_cli/); packaging:
 [`packaging/applet/clustor/`](packaging/applet/clustor/).
 
@@ -100,7 +143,7 @@ prefix a replica would recover. Module source:
 
 | Path              | Contents |
 |-------------------|----------|
-| `modules/app/`    | `no_std` PIC modules: the seven substrate modules, `session_directory`, `directory_front`, `partition_router`, the `consensus_bench` / `nvme_bench` drivers, `example_consumer`, and `clustor_cli`. `fluxor modules build` packs each into a `.fmod`, plus one per declared variant (`durability` has a `volatile` variant, `operations` a `headless` one). `operations_tenant` is `operations` built for a tenant graph: no `monitor` permission, no kernel step-time scrape. |
+| `modules/app/`    | `no_std` PIC modules: the seven substrate modules, `session_directory`, `directory_front`, `partition_router`, the `consensus_bench` / `nvme_bench` drivers, `example_consumer`, and `clustor_cli`. `fluxor modules build` packs each into a `.fmod`, plus one per declared variant (`durability` has three `volatile` variants, `operations` a `headless` one). |
 | `modules/common/` | Shared types, wire constants, the WAL frame contract, the consumer facade, and the HTTP admin mapping. Pulled into each app module via `#[path]`. |
 | `crates/`         | `clustor-common`, the publishable cargo crate re-exporting the pure `no_std` subset of `modules/common/` for host consumers. |
 | `packaging/`      | Distribution packaging; `packaging/applet/clustor/` holds the CLI applet's graph and workload manifest. |
@@ -142,8 +185,9 @@ mod replica_facade;
 ```
 
 It provides `build_tagged_proposal`, `InflightTable`,
-`CommittedSubscriber`, `SnapshotInstaller` / `SnapshotExporter`,
-`MembershipView`, and `ReadGateInputs`. The normative contract is
+`CommittedSubscriber`, `MembershipView`, and `ReadGateInputs`;
+`committed_core` beside it applies the committed stream and handles app
+snapshot capture, export and install. The normative contract is
 [`docs/architecture/consumer_facade.md`](docs/architecture/consumer_facade.md).
 
 ## Status

@@ -68,6 +68,9 @@ pub struct Ledger {
     /// fsynced by the new configuration's quorum is durable now.
     reconfigured: bool,
 
+    /// The leadership the other replicas' `progress` was gathered under.
+    leader_term: Term,
+
     // Per-replica durable index tracking
     progress: [Index; MAX_NODES],
     /// Term each replica's ack carried when its `progress` slot last
@@ -77,7 +80,8 @@ pub struct Ledger {
     term_at: [Term; MAX_NODES],
 
     // Quorum state
-    committed_index: Index,
+    /// The index last proven durable by a quorum.
+    pub committed_index: Index,
     committed_term: Term,
     /// A quorum advance whose DurabilityProof has not yet been
     /// delivered (`out_quorum` full at emit time). Retried every step:
@@ -104,6 +108,7 @@ pub unsafe fn init(l: &mut Ledger) {
     l.sites = SiteMap::flat();
     l.configs_refused = 0;
     l.reconfigured = false;
+    l.leader_term = 0;
     l.progress = [0; MAX_NODES];
     l.term_at = [0; MAX_NODES];
     l.committed_index = 0;
@@ -125,7 +130,30 @@ pub fn on_quorum_config(l: &mut Ledger, c: &wire::QuorumConfig) -> bool {
     l.sites = SiteMap::new(c.site_map, c.min_sites);
     l.configured = true;
     l.reconfigured = true;
+    if c.leader_term > l.leader_term {
+        // This node took office. What the others had fsynced when it last
+        // led may have been replaced under another leader, so the quorum
+        // is proven again from the acks of this term. Its own fsyncs
+        // stand: a truncation takes them back (`on_truncate`).
+        l.leader_term = c.leader_term;
+        for i in 0..MAX_NODES {
+            if i != l.self_id as usize {
+                l.progress[i] = 0;
+                l.term_at[i] = 0;
+            }
+        }
+        l.committed_index = 0;
+        l.proof_pending = false;
+    }
     true
+}
+
+/// The WAL discarded everything after `keep`: what this node had fsynced
+/// there is no longer durable.
+pub fn on_truncate(l: &mut Ledger, keep: Index) {
+    if let Some(own) = l.progress.get_mut(l.self_id as usize) {
+        *own = keep.min(*own);
+    }
 }
 
 /// The durable high-water across the effective configuration: 0 until

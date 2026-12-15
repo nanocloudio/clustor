@@ -4,29 +4,32 @@ entry            = "mod.rs"
 hardware_targets = ["bcm2712", "linux"]
 timer_class      = "agnostic"
 
-# The clustor operator CLI as a fluxor cli-applet.
-# ONE PIC module dispatches clustor subcommands over the cli host surface.
-# Run: `fluxor exec clustor -- <cmd>`.
+# The clustor operator CLI as a fluxor cli-applet. Its verbs are declared
+# in packaging/applet/clustor/workload.toml and parsed by the fluxor CLI;
+# each verb's graph names it in `command`. Run:
+#   fluxor exec clustor -- <crc|wal-frame|wal-scan|frame-decode> [--input hex] < input
+#   fluxor exec clustor -- <wal-ls|wal-verify|wal-dump|wal-tail|wal-truncate|
+#                           meta-dump|snapshot-inspect|snapshot-verify> <store file>
 #
-#   clustor crc <hex>                  crc32c of the decoded bytes
-#   clustor wal-frame <payload_hex>    frame an entry as [len][crc32c][payload]
-#   clustor wal-scan <segment_hex>     walk a WAL segment image, replay-exact
-#   clustor help
+#   fluxor exec clustor -- <status|snapshot|freeze|thaw> --node <host:port>
+#   fluxor exec clustor -- <transfer-leader|add-learner|remove-learner|
+#                           add-voter|remove-voter> <replica> --node <host:port>
+#   fluxor exec clustor -- <admit|retire> <replica> --node <host:port> [--wait <s>]
 #
-# wal-frame/wal-scan run the SAME Crc32c core and frame validation the
-# durability module runs at replay (modules/common/collections.rs +
-# durability/wal.rs framing), so a green `wal-scan` here is exactly the
-# durable prefix a replica would recover.
+# wal-frame/wal-scan run the SAME Crc32c core and frame verdicts the
+# durability module runs at replay (modules/common/collections.rs,
+# wal_frame.rs, wal_walk.rs), so a green `wal-scan` here is exactly the
+# durable prefix a replica would recover. The store verbs read files with
+# the fs contract and decide through the same files consensus and
+# durability boot through (meta_slot.rs, snap_format.rs, store_names.rs).
 
-# argv after `--`, NUL-separated (from cli_in.args_out): [subcommand, args...].
-# Sized ≥ the module's ARGV_BUF (2×16 KiB hex + slack): a channel write is an
-# atomic single frame, so a smaller ring caps wal-scan input below the
-# module's own 16 KiB image buffer.
+# Standard input (from cli_in.stdin_out), in the terminal provider's
+# pieces of at most 1 KiB; the module reads it to its end.
 [[ports]]
-name         = "args"
+name         = "stdin"
 direction    = "input"
 content_type = "OctetStream"
-buffer_size  = 33024
+buffer_size  = 4096
 
 # stdout → cli_out.bytes_in.
 [[ports]]
@@ -42,6 +45,33 @@ index        = 1
 direction    = "output"
 content_type = "OctetStream"
 buffer_size  = 16
+
+# → http.request_in, the online verbs' requests, one at a time: `GET
+# /status` or `POST /admin/<op>`, each with its `host` the verb's `--node`.
+[[ports]]
+name         = "request_out"
+index        = 2
+direction    = "output"
+content_type = "ExchangeRequest"
+buffer_size  = 16384
+max_record   = 8192
+# The requests carry HTTP methods as their verbs.
+[ports.facts]
+binding = ["http"]
+
+# http.response_out →: the node's answer.
+[[ports]]
+name         = "response_in"
+index        = 1
+direction    = "input"
+content_type = "ExchangeResponse"
+buffer_size  = 16384
+max_record   = 8192
+
+# The store verbs open, read and (wal-truncate) rewrite a node's files.
+[[resources]]
+requires_contract = "fs"
+access = "write"
 
 [observability]
 exempt = "run-to-completion CLI applet; no steady-state throughput to observe"

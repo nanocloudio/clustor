@@ -108,8 +108,25 @@ impl Gate {
     }
 }
 
+/// What the router does with a record before it is routed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intercept {
+    /// Route it to its consensus input.
+    Route,
+    /// The router answered it itself (a link control record).
+    Consumed,
+    /// The link may not carry it yet: drop it whole and count it.
+    Held,
+}
+
 /// Where the walk's records go.
 pub trait Sink {
+    /// Look at each whole record (type, then payload) before anything
+    /// else, partition scope included: a link control record names no
+    /// partition. The default routes every record.
+    fn intercept(&mut self, _msg_type: u8, _payload: &[u8]) -> Intercept {
+        Intercept::Route
+    }
     /// Whether the record's partition is one this graph serves.
     fn admitted(&mut self, partition: u16) -> bool;
     /// The input a message type belongs on, or `None` for a shape no
@@ -142,6 +159,10 @@ pub struct Walked {
     pub partitions_refused: u32,
     pub untrusted: u32,
     pub shed: u32,
+    /// Link control records the router answered.
+    pub consumed: u32,
+    /// Records dropped because the link may not carry them yet.
+    pub held: u32,
 }
 
 /// Walk the whole records in `bytes`, at most `max_record` bytes each.
@@ -166,6 +187,19 @@ pub fn walk(
         }
         if left < rec_len {
             break;
+        }
+        match sink.intercept(bytes[off + 2], &bytes[off + HDR..off + rec_len]) {
+            Intercept::Route => {}
+            Intercept::Consumed => {
+                w.consumed += 1;
+                off += rec_len;
+                continue;
+            }
+            Intercept::Held => {
+                w.held += 1;
+                off += rec_len;
+                continue;
+            }
         }
         let partition = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
         if !sink.admitted(partition) {

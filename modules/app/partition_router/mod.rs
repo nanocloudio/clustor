@@ -47,6 +47,8 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../common/chan_seam.rs"]
+pub mod chan_seam;
 #[path = "../../common/wal_frame.rs"]
 pub mod wal_frame;
 #[path = "../../common/wire.rs"]
@@ -258,6 +260,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
+        // Any proposal consumed: the step's effect for the pacer.
+        let mut worked = false;
 
         // Untagged proposals (in[0]) — payload is the bare body.
         for _ in 0..16 {
@@ -270,6 +274,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             else {
                 break;
             };
+            worked = true;
             let plen = plen as usize;
 
             // Keyed: [shard_id:u32 LE][body]. Unkeyed: [body].
@@ -336,6 +341,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 else {
                     break;
                 };
+                worked = true;
                 let plen = plen as usize;
 
                 // Keyed: [shard_id:u32][correlation_id:u64][body].
@@ -395,6 +401,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
+        if worked {
+            dev_report_step_effect(sys, step_effect::WORK_DONE);
+        }
         StepReturn::Continue
     }
 }

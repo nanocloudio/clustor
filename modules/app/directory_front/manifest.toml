@@ -52,13 +52,10 @@ direction = "output"
 content_type = "OctetStream"
 
 [observability]
-# Heartbeat on `metrics` (MSG_METRICS, ~1s cadence): the counters below
-# and the requests in flight.
+# On the kernel telemetry ring (`modules/common/ring_metrics.rs`): an id is a
+# position in this list, which is each component's `samples()` in turn.
+# `tests/ring_manifest.rs` holds the two to each other.
 metrics = [
-  "admitted",
-  "refused",
-  "answered",
-  "resent",
-  "foreign",
-  "in_flight",
+  # requests
+  "admitted", "refused", "answered", "resent", "foreign", "in_flight",
 ]

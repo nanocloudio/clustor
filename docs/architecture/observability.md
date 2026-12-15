@@ -57,7 +57,7 @@ registers.
 | `clustor.raft.commit_latency_ms` | `consensus` (`raft.rs`) | leader append to commit, via a per-index timestamp ring |
 | `clustor.flow.apply_batch_latency_ms` | `consensus` (`apply.rs`) | per commit-apply pass that delivers at least one entry |
 | `clustor.snapshot.transfer_seconds` | `durability` (`snapshot.rs`) | first install chunk to `done` |
-| kernel scheduler step time | `operations` (`telemetry.rs`) | scraped over the monitor ABI (not by `operations_tenant`, which holds no `monitor`) |
+| kernel scheduler step time | `operations` (`telemetry.rs`) | scraped over the monitor ABI, with `kernel_steps` set |
 
 ### Step-time histograms
 
@@ -84,31 +84,42 @@ its own id range so the three families never collide within a module:
   the snapshot whole, and the cumulative counts re-publish complete on
   the next tick.
 
-### Kernel-ring histograms
+### Telemetry ring
 
-The four latency histograms above also go out on a second wire: the
-fluxor kernel's telemetry ring, as `METRIC_HISTOGRAM_16` records. The
-two wires read the SAME accumulators, so a deployment scrapes whichever
-its collector speaks and gets the same numbers either way — the channel
-export pushes `MSG_METRIC_SAMPLE` frames through the operations module,
-while the ring is a pull surface the kernel owns.
+Every metric also goes out on the fluxor kernel's telemetry ring, which
+is where a collector reads it: `observe: true` prints it, and
+`export_telemetry: udp` ships it to `fluxor-collect`, which serves
+Prometheus text (`standards/observability.md` §7). A graph turns these on
+under `platform.debug` and wires nothing.
 
-`consensus` and `durability` emit one record per hosted slot every 5 s,
-with the slot's partition id as the declared dimension. Both emits are
-gated on `dev_telemetry_enabled`, so a graph with no telemetry consumer
-subscribed pays nothing, and an all-zero row is skipped rather than
-sent — a follower that has never led reports no commit latencies.
+Each component lists its readings in one `samples()` function, and the
+metrics channel and the ring both publish that list, so the two carry the
+same values. What differs is how a metric is named. On the ring it is the
+position of the name in the module's manifest `[observability] metrics`
+list, which is the module's `samples()` lists laid end to end
+(`modules/common/ring_metrics.rs`). Names are the `wire::metric_ids`
+constant in lower case: `raft_commit_index`, `wal_entries_written`. A
+module with one component drops the prefix. Metrics of a hosted group
+carry its partition id as the `fluxor.slot` dimension, and
+`repl_follower_lag` carries the follower as `fluxor.replica` beside it.
 
-| Ring id | Metric | Producer | Ladder |
-|---|---|---|---|
-| 34 | `fsync_latency_us` | `durability` | `hist::FSYNC_LATENCY_US` |
-| 35 | `snapshot_transfer_us` | `durability` | `hist::SNAPSHOT_RING_US` |
-| 41 | `commit_latency_us` | `consensus` | `hist::COMMIT_LATENCY_RING_US` |
-| 42 | `apply_batch_us` | `consensus` | `hist::APPLY_BATCH_RING_US` |
+`metrics_interval_ms` (default 5000) sets how often a module reports. A
+module hosting several groups reports one of them per step, so a round
+over 64 groups neither overruns the ring nor the step. While nothing
+reads the ring a module pays one load per step.
 
-Each id is the metric's POSITION in its manifest `[observability]
-metrics` list, pinned in source as `*_HIST_RING_ID`; reordering that
-list renumbers the ids, so the constants are counted against it.
+The ring also carries four latency histograms and each component's step
+times (`step_raft_us`, `step_wal_us`):
+
+| Histogram | Producer | Ladder |
+|---|---|---|
+| `fsync_latency_us` | `durability` | `hist::FSYNC_LATENCY_US` |
+| `snapshot_transfer_us` | `durability` | `hist::SNAPSHOT_RING_US` |
+| `commit_latency_us` | `consensus` | `hist::COMMIT_LATENCY_RING_US` |
+| `apply_batch_us` | `consensus` | `hist::APPLY_BATCH_RING_US` |
+
+One that holds nothing is not sent: a follower that has never led reports
+no commit latencies.
 
 The ring's 16-bucket kind takes exactly 15 declared bounds.
 `FSYNC_LATENCY_US` already has 15 and is shared by both wires. The
@@ -122,8 +133,9 @@ sub-second low end and a 4096 s top (the `u32`-µs blob ceiling). The
 classify sites bucket twice, once per wire, at event rates where the
 second scan is noise.
 
-`tests/ring_parity.rs` is the gate: it prefix-sums a ring row and
-requires it to reproduce the binary row bucket for bucket.
+`tests/ring_manifest.rs` holds each manifest's list to the code that
+reports it, and `tests/ring_parity.rs` reads a live node both ways and
+requires the same values.
 
 ### Aggregation and export
 
@@ -169,6 +181,14 @@ that state as the gauge `RAFT_STRICT_FALLBACK_FLAG`, with the counter
 fallback held. The cache state is not exported as a metric of its
 own; the raft gauge is where it surfaces in `/metrics`.
 
+### Cluster epoch
+
+`RAFT_CLUSTER_EPOCH` is the epoch a replica takes part in, 0 until a
+[forced reconfiguration](lifecycle.md#forced-reconfiguration). Voters of one
+group that show different values are not one group. `RAFT_EPOCH_REFUSED` and
+`REPL_EPOCH_REFUSED` count the records dropped for naming another epoch,
+at raft and at the replicator.
+
 ---
 
 ## Heartbeat lines
@@ -199,7 +219,7 @@ and are what the integration harness waits on.
 
 ## HTTP surface
 
-The operations module's http component serves five routes
+The operations module's http component serves six routes
 (`operations/http.rs`), behind wave's `http` module on the dedicated
 diagnostic listener (see [../guides/net_http.md](../guides/net_http.md)):
 
@@ -207,15 +227,19 @@ diagnostic listener (see [../guides/net_http.md](../guides/net_http.md)):
 |---|---|
 | `GET /readyz` | One-byte body (0 or 1); status 200 when ready, 503 otherwise. Answered from a cached byte. |
 | `GET /why` | Three-byte body (`wire::WHY_LEN`): format version (`wire::WHY_VERSION` = 2); `timing_pause_reason` (`wire::TIMING_PAUSE_*`), why deterministic time production is paused on this node, 0 when producing; `raft_hold_reason` (`wire::RAFT_HOLD_*`, the highest any raft instance reports in its `RAFT_HOLD_REASON` gauge), why raft holds the node not ready, 0 when it does not. `RAFT_HOLD_META` (1) means raft refused to boot on its metadata ([concepts.md](concepts.md)); `RAFT_HOLD_REPAIRING` (2) means recovery lost entries this node may have acknowledged and it is waiting for the leader to repair it ([lifecycle.md](lifecycle.md)). |
+| `GET /status` | The build's surface digest, then one text line per partition: verdict, role, term, indexes, members, follower lag ([net_http.md](../guides/net_http.md)). Rendered when asked. |
 | `GET /metrics` | The cached binary export described above. |
 | `POST /propose` | Synchronous write bridge; the response is deferred until apply acknowledges the assigned WAL index. |
 | `POST /admin/<op>` | Staged through rbac to the admin component and answered with the op's outcome (200 / 409 / 421 / 501 / 503, 504 past 5 s; 202 where `admin_applied` is not wired; see [errors.md](errors.md#http-status-behaviour)). Recognised ops (`modules/common/http_admin.rs`): `freeze`, `thaw`, `transfer-leader`, `durability-mode`, `snapshot`. |
 
-Readiness is computed by the telemetry component from readiness
-sub-signals in the metric table: raft must report `RAFT_READY = 1`
+Readiness is computed per partition, and the node is ready when every
+partition is: raft must report `RAFT_READY = 1`
 (boot replay complete, metadata loaded, not repairing, consensus
 established) and
-every apply instance present must report `APPLY_CAUGHT_UP = 1`. A
+apply, where present, must report `APPLY_CAUGHT_UP = 1`. The readings are
+kept one row per partition (`operations/partitions.rs`), apart from the
+metric table, so nothing another partition reports can evict them; `/status`
+prints each partition's verdict as `ready=`. A
 minimum boot delay stops the node flipping ready before its first
 full scrape, and a staleness watchdog drops `/readyz` back to 503 if
 the underlying signals stop refreshing. The diagnostic caches are
@@ -232,13 +256,15 @@ text endpoint; `/metrics` is binary only.
 `tools/clustor-bench` is the off-DUT harness that consumes this
 surface. It is std-only with no external crates, so it builds on an
 offline driver host. The library decodes the binary export
-(`parse_export` mirrors the wire framing) and provides a minimal
+(`parse_export`, on `clustor-common`'s framing constants) and provides a minimal
 HTTP/1.1 client, a JSON writer, and a log-linear latency histogram
 with coordinated-omission-aware percentiles. Two binaries sit on top:
 
 - **`clustor-scrape`** scrapes `/metrics` at a window's start and
   end, computes counter deltas and final gauges, and writes a JSON
-  baseline record carrying run provenance (git SHA, config hash,
+  baseline record with every reading's `source`, `name` and, for a
+  histogram bucket or a per-replica gauge, `index`
+  (`clustor_common::metric_names`), carrying run provenance (git SHA, config hash,
   target, label, workload parameters).
 - **`clustor-loadgen`** drives the DUT over the real client path
   (`POST /propose` by default) at a fixed offered rate across worker

@@ -47,14 +47,19 @@ impl<const N: usize> SeamRing<N> {
     /// the free space, mirroring an atomic channel write against a
     /// full ring.
     pub fn push(&mut self, msg_type: u8, payload: &[u8]) -> bool {
-        let total = HDR + payload.len();
+        self.push2(msg_type, payload, &[])
+    }
+
+    /// [`push`](Self::push) a payload held in two parts.
+    pub fn push2(&mut self, msg_type: u8, first: &[u8], rest: &[u8]) -> bool {
+        let len = first.len() + rest.len();
+        let total = HDR + len;
         if total > N - self.used as usize {
             return false;
         }
-        let len = payload.len() as u16;
         let hdr = [msg_type, (len & 0xFF) as u8, (len >> 8) as u8];
         let mut w = (self.head as usize + self.used as usize) % N;
-        for &b in hdr.iter().chain(payload.iter()) {
+        for &b in hdr.iter().chain(first).chain(rest) {
             self.buf[w] = b;
             w = (w + 1) % N;
         }

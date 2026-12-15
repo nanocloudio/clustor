@@ -235,6 +235,28 @@ pub fn work_count(t: &Throttle) -> u32 {
     t.admitted_count.wrapping_add(t.rejected_count)
 }
 
+/// Readings in [`samples`].
+pub const METRICS: usize = 2;
+
+/// What this component reports, in the order the manifest lists it. The
+/// metrics channel and the telemetry ring both publish this.
+#[must_use]
+pub fn samples(t: &Throttle) -> [(u16, u8, i64); METRICS] {
+    let kc = wire::METRIC_KIND_COUNTER;
+    [
+        (
+            wire::metric_ids::THROTTLE_ADMITTED,
+            kc,
+            i64::from(t.admitted_count),
+        ),
+        (
+            wire::metric_ids::THROTTLE_REJECTED,
+            kc,
+            i64::from(t.rejected_count),
+        ),
+    ]
+}
+
 /// Emit admit/reject counters as typed samples. Node-level component, so
 /// partition_id is 0. Dropped under backpressure.
 unsafe fn emit_metrics(t: &mut Throttle, sys: &SyscallTable) {
@@ -248,23 +270,5 @@ unsafe fn emit_metrics(t: &mut Throttle, sys: &SyscallTable) {
     t.last_metrics_ms = now;
 
     let mid = wire::SOURCE_ID_THROTTLE;
-    let kc = wire::METRIC_KIND_COUNTER;
-    wire_channels::emit_metrics(
-        sys,
-        t.out_metrics,
-        mid,
-        0,
-        &[
-            (
-                wire::metric_ids::THROTTLE_ADMITTED,
-                kc,
-                i64::from(t.admitted_count),
-            ),
-            (
-                wire::metric_ids::THROTTLE_REJECTED,
-                kc,
-                i64::from(t.rejected_count),
-            ),
-        ],
-    );
+    wire_channels::emit_metrics(sys, t.out_metrics, mid, 0, &samples(t));
 }

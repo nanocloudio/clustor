@@ -51,6 +51,10 @@
 //!      ring (E5, ≤16/step), then the horizons, then the read path
 //!      (probe replies E8 from raft's queue).
 //!
+//!
+//! After the groups have stepped, every 50 ms, the engine reports the lag
+//! of the groups it leads on `lag_signal` (`emit_lag_signal`).
+//!
 //! Step effects are reported per component at their emitting sites;
 //! the module step itself always returns 0.
 //!
@@ -68,10 +72,16 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../common/chan_seam.rs"]
+pub mod chan_seam;
 #[path = "../../common/collections.rs"]
 pub mod collections;
+#[path = "../../common/lag_shape.rs"]
+pub mod lag_shape;
 #[path = "../../common/log_fmt.rs"]
 pub mod log_fmt;
+#[path = "../../common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/step_accounting.rs"]
 pub mod step_accounting;
 #[path = "../../common/types.rs"]
@@ -82,6 +92,12 @@ pub mod wal_frame;
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
 pub mod wire_channels;
+// The fs contract's syscall seam: the only place an fs opcode meets a
+// raw pointer (`module-disciplines.md` §3). Public at the root like the
+// other shared files, so the contract methods raft's meta store does not
+// call are part of the surface, not dead code.
+#[path = "../../common/fs_seam.rs"]
+pub mod fs_seam;
 
 mod apply;
 mod commit;
@@ -91,6 +107,19 @@ mod raft;
 mod replicator;
 mod seam;
 mod slot_route;
+// The non-blocking fs call helpers, the `meta_dir` param's validated
+// directory (shared with durability's `wal_dir`), the store names under
+// it and the store marker that guards it.
+#[path = "../../common/fs_step.rs"]
+pub mod fs_step;
+#[path = "../../common/meta_slot.rs"]
+pub mod meta_slot;
+#[path = "../../common/store_dir.rs"]
+pub mod store_dir;
+#[path = "../../common/store_marker.rs"]
+pub mod store_marker;
+#[path = "../../common/store_names.rs"]
+pub mod store_names;
 
 use slot_route::{Activation, Disposition, OnFull};
 
@@ -239,6 +268,10 @@ fluxor_rt::define_params! {
         => |s, d, len| { s.site_map = p_u32(d, len, 0, 0); };
     22, min_sites, u8, 1
         => |s, d, len| { s.min_sites = p_u8(d, len, 0, 1); };
+    // How often, in milliseconds, this module reports its metrics on the
+    // kernel telemetry ring. Costs nothing while nothing reads the ring.
+    24, metrics_interval_ms, u16, 5000
+        => |s, d, len| { s.ring.interval_ms = p_u16(d, len, 0, ring_metrics::INTERVAL_MS_DEFAULT); };
 }
 
 /// Compile-time ceiling on the Partition Raft Groups one `consensus`
@@ -283,12 +316,6 @@ fluxor_rt::define_params! {
 /// NOT bounded by fluxor's 16-ports-per-direction cap: the engine takes
 /// ONE partitioned input and demuxes on the envelope, so a graph wires
 /// `partition_router.proposals_p0` alone whatever K is.
-/// Ring ids of the two consensus histograms — their POSITIONS in this
-/// manifest's `[observability].metrics` list (26 raft + 6 replicator +
-/// 2 commit + 7 apply names precede them; count before reordering).
-const COMMIT_HIST_RING_ID: u16 = 41;
-const APPLY_HIST_RING_ID: u16 = 42;
-
 const K_MAX: usize = 64;
 
 /// One Partition Raft Group's complete state.
@@ -313,9 +340,86 @@ struct PrgSlot {
     apply: apply::Apply,
 }
 
+/// Where each component's readings start in the manifest's `metrics` list
+/// (`ring_metrics`).
+mod ring_at {
+    use super::{apply, commit, raft, replicator};
+
+    pub const RAFT: usize = 0;
+    pub const REPL: usize = RAFT + raft::METRICS;
+    pub const FOLLOWER_LAG: usize = REPL + replicator::METRICS;
+    pub const COMMIT: usize = FOLLOWER_LAG + 1;
+    pub const DURABLE_INDEX: usize = COMMIT + commit::METRICS;
+    pub const APPLY: usize = DURABLE_INDEX + 1;
+    pub const COMMIT_LATENCY: usize = APPLY + apply::METRICS;
+    pub const APPLY_BATCH: usize = COMMIT_LATENCY + 1;
+    /// One per component, in `comp_step` order.
+    pub const STEP: usize = APPLY_BATCH + 1;
+}
+
+/// Report one hosted group on the telemetry ring, and with the first the
+/// step times of the components all groups share.
+///
+/// # Safety
+/// `sys` must be the valid table the kernel gave this module.
+unsafe fn report_ring(s: &ModuleState, sys: &SyscallTable, report: &ring_metrics::Report) {
+    let slot = &s.slots[report.group];
+    let pid = slot.partition_id;
+    let dim = ring_metrics::group_dim(pid, K_MAX);
+    report.run(sys, ring_at::RAFT, dim, &raft::samples(&slot.raft));
+    report.run(sys, ring_at::REPL, dim, &replicator::samples(&slot.repl));
+    for replica in 0..types::MAX_NODES {
+        if let Some(lag) = replicator::follower_lag(&slot.repl, replica) {
+            report.run(
+                sys,
+                ring_at::FOLLOWER_LAG,
+                ring_metrics::replica_dim(pid, K_MAX, replica, types::MAX_NODES),
+                &[(
+                    wire::metric_ids::REPL_FOLLOWER_LAG,
+                    wire::METRIC_KIND_GAUGE,
+                    lag,
+                )],
+            );
+        }
+    }
+    report.run(sys, ring_at::COMMIT, dim, &commit::samples(&slot.commit));
+    if let Some(durable) = commit::durable_sample(&slot.commit) {
+        report.run(sys, ring_at::DURABLE_INDEX, dim, &[durable]);
+    }
+    report.run(sys, ring_at::APPLY, dim, &apply::samples(&slot.apply));
+    report.hist16(
+        sys,
+        ring_at::COMMIT_LATENCY,
+        dim,
+        &slot.raft.ring_commit_buckets,
+    );
+    report.hist16(
+        sys,
+        ring_at::APPLY_BATCH,
+        dim,
+        &slot.apply.ring_apply_buckets,
+    );
+    if report.group == 0 {
+        for (i, hist) in s.comp_step.iter().enumerate() {
+            report.hist8(sys, ring_at::STEP + i, hist.counts());
+        }
+    }
+}
+
 #[repr(C)]
 struct ModuleState {
     syscalls: *const SyscallTable,
+
+    /// out[8] `lag_signal`: one frame for the whole engine.
+    out_lag: i32,
+    last_lag_ms: u64,
+
+    /// The store marker check every slot's metadata load waits on (when
+    /// metadata persists). See `store_marker.rs`.
+    store_gate: store_marker::Gate,
+    store_gated: bool,
+    /// The answer holding the gate has been logged.
+    store_logged: bool,
 
     // Fan-in inputs demuxed by the dispatch table (two consumers each;
     // fluxor caps ports at 16 per direction, and these seams were
@@ -334,19 +438,17 @@ struct ModuleState {
     /// How many of `slots` this instance actually hosts, from the
     /// `partitions` param. Clamped to `1..=K_MAX`.
     active_slots: u8,
-    /// Throttle for the kernel-ring telemetry emit (`dev_millis` of the last
-    /// round). The commit-latency and apply-batch histograms go out on TWO
-    /// wires from one set of accumulators: the kernel telemetry ring, one
-    /// record per hosted slot with the partition id as the `fluxor.slot`
-    /// dimension, and the `MSG_METRIC_SAMPLE` channel export. The ring is a
-    /// pull surface and the channel export a push one, so a deployment can
-    /// scrape whichever its collector speaks.
-    last_ring_tlm_ms: u64,
+    /// The telemetry-ring round: one hosted group per step, its partition
+    /// id the `fluxor.slot` dimension.
+    ring: ring_metrics::RingClock,
 
     /// Frames whose envelope named a partition no slot hosts. Consumed
     /// and counted rather than left on the channel, where they would
     /// block every frame behind them.
     frames_misrouted: u32,
+    /// The graph is stopping (`module_drain`): the step answers `Done`
+    /// once every hosted group's metadata is settled.
+    draining: bool,
     /// RPC frames dropped because their group's inbox was full. Raft's
     /// RPCs are all safe to lose — a heartbeat, a vote or an
     /// AppendEntries is retransmitted by the protocol itself — whereas
@@ -381,10 +483,6 @@ struct ModuleState {
     /// reserved share and is never rotated out of first place.
     rr_offset: u8,
 
-    /// One held frame per demuxed channel (rpc, proposals_partitioned,
-    /// proposals_partitioned_tagged). Engine-wide, not per slot: a
-    /// carry belongs to the channel, not to a group.
-    carry: [Carry; 8],
     /// Shared durability-proof input, drained once per step by the
     /// engine and routed to the slot the proof names.
     durable_chan: i32,
@@ -460,19 +558,17 @@ pub unsafe extern "C" fn module_new(
         let sys = &*(syscalls as *const SyscallTable);
         s.syscalls = sys;
         s.active_slots = 1;
-        s.last_ring_tlm_ms = 0;
+        s.ring = ring_metrics::RingClock::new();
         s.slot_activations = 0;
         s.slot_activations_refused = 0;
         s.rr_offset = 0;
         s.frames_misrouted = 0;
+        s.draining = false;
         s.rpc_dropped_full = 0;
         s.rpc_demuxed = 0;
         s.prop_demuxed = 0;
         s.prop_held = 0;
         s.last_engine_log_ms = 0;
-        for c in s.carry.iter_mut() {
-            *c = Carry::empty();
-        }
         s.slots[0].self_id = 0;
         s.slots[0].voter_count = 1;
         s.slots[0].partition_id = 0;
@@ -527,13 +623,15 @@ pub unsafe extern "C" fn module_new(
         s.slots[0].raft.out_metrics = dev_channel_port(sys, 1, 3);
         s.slots[0].raft.out_proposal_assigned = dev_channel_port(sys, 1, 4);
         s.slots[0].raft.out_leader_state = dev_channel_port(sys, 1, 5);
+        s.slots[0].raft.out_membership_state = s.slots[0].raft.out_leader_state;
         s.slots[0].raft.out_admin_applied = dev_channel_port(sys, 1, 6);
         s.slots[0].raft.out_wal_compact = dev_channel_port(sys, 1, 7);
         // Same port: the retention floor is multiplexed onto
         // `log_maintenance` by message type (MSG_COMPACTION_FLOOR), which
         // freed the slot `durable_horizon` now occupies.
         s.slots[0].commit.out_retention_floor = dev_channel_port(sys, 1, 7);
-        s.slots[0].repl.out_lag = dev_channel_port(sys, 1, 8);
+        s.out_lag = dev_channel_port(sys, 1, 8);
+        s.last_lag_ms = 0;
         s.slots[0].repl.out_snapshot_import = dev_channel_port(sys, 1, 9);
         s.slots[0].repl.out_snapshot_request = dev_channel_port(sys, 1, 10);
         s.slots[0].repl.out_cross_durability_ack = dev_channel_port(sys, 1, 11);
@@ -577,6 +675,25 @@ pub unsafe extern "C" fn module_new(
             let m = b"[raft] persist_meta=0 refused: requires durability_mode=relaxed";
             dev_log(sys, 1, m.as_ptr(), m.len());
             return -22;
+        }
+        // The store marker, when metadata persists: before any slot reads
+        // `meta_dir`.
+        s.store_gated = false;
+        s.store_logged = false;
+        if s.slots[0].raft.persist_meta != 0 {
+            let r = &s.slots[0].raft;
+            let root = r.meta_root_path != 0;
+            let mut p = [0u8; store_marker::MARKER_PATH_MAX];
+            let n = store_names::encode(
+                0,
+                store_names::Record::MetaStoreMarker,
+                root,
+                &r.meta_dir,
+                &mut p,
+            );
+            let dir_len = if root { 0 } else { r.meta_dir.get().len() };
+            s.store_gate = store_marker::Gate::new(&p[..n], dir_len);
+            s.store_gated = true;
         }
         // A declared multi-site group: refused if no quorum can ever form
         // across its voters' sites, reported if one site's loss stops it.
@@ -623,8 +740,16 @@ pub unsafe extern "C" fn module_new(
         }
         // Post-param boot logic (each component emits its own init log).
         for i in 0..s.active_slots as usize {
+            s.slots[i].raft.store_gate = if s.store_gated {
+                raft::STORE_PENDING
+            } else {
+                raft::STORE_READY
+            };
             raft::arm(&mut s.slots[i].raft, sys);
             s.slots[i].raft.snapshot_port_wired = s.slots[i].repl.out_snapshot_request >= 0;
+            // A peer that missed three heartbeats is not asked an install.
+            s.slots[i].repl.peer_silent_ms =
+                u64::from(s.slots[i].raft.heartbeat_interval_ms.max(1)) * 3;
             replicator::arm(&mut s.slots[i].repl, sys);
             commit::arm(&mut s.slots[i].commit, sys);
             apply::arm(&mut s.slots[i].apply, sys);
@@ -646,40 +771,6 @@ fn slot_order(offset: u8, active: usize, pass: usize) -> usize {
     // `active - 1` slots rotate among passes 1..active.
     let n = active - 1;
     1 + ((pass - 1 + offset as usize) % n)
-}
-
-/// Largest frame the intake carry can hold: the shared entry-body cap
-/// plus envelope slack. `raft`'s own scratch is the same size, so a
-/// partitioned frame larger than this cannot reach these channels.
-const CARRY_MAX: usize = wal_frame::MAX_ENTRY_BODY + 64;
-
-/// One frame consumed from a shared channel but not yet placed, because
-/// its owning slot's inbox was full.
-///
-/// The demux reads a frame and HOLDS it when its owner has no room,
-/// rather than dropping it. The channel stops being read until the
-/// carry places, which
-/// backpressures the producer, while every other slot keeps draining
-/// what is already in its inbox.
-#[repr(C)]
-struct Carry {
-    active: bool,
-    partition_id: u16,
-    msg_type: u8,
-    len: u16,
-    buf: [u8; CARRY_MAX],
-}
-
-impl Carry {
-    const fn empty() -> Self {
-        Self {
-            active: false,
-            partition_id: 0,
-            msg_type: 0,
-            len: 0,
-            buf: [0u8; CARRY_MAX],
-        }
-    }
 }
 
 /// Index of the slot hosting `partition_id`, if any.
@@ -748,9 +839,10 @@ fn clone_slot_from_zero(
     // emission makes the existing single-value semantics correct by
     // construction instead of ambiguous.
     dst.raft.out_leader_state = -1;
+    // `MSG_MEMBERSHIP_STATE` names its partition, so every group sends one.
+    dst.raft.out_membership_state = src.raft.out_membership_state;
     dst.raft.out_admin_applied = src.raft.out_admin_applied;
     dst.raft.out_wal_compact = src.raft.out_wal_compact;
-    dst.repl.out_lag = src.repl.out_lag;
     dst.repl.out_snapshot_import = src.repl.out_snapshot_import;
     dst.repl.out_snapshot_request = src.repl.out_snapshot_request;
     dst.repl.out_cross_durability_ack = src.repl.out_cross_durability_ack;
@@ -799,6 +891,7 @@ fn fan_slot_identity(s: &mut ModuleState, i: usize) {
     sl.raft.voter_count = sl.voter_count;
     let sites = types::SiteMap::new(s.site_map, s.min_sites);
     let sl = &mut s.slots[i];
+    sl.raft.durability_mode = sl.commit.durability_mode;
     sl.raft.sites = sites;
     sl.commit.sites = sites;
     sl.raft.partition_id = sl.partition_id;
@@ -899,16 +992,16 @@ fn is_forward_type(msg_type: u8) -> bool {
     msg_type == wire::MSG_PROPOSAL_FORWARD || msg_type == wire::MSG_PROPOSAL_FORWARD_TAGGED
 }
 
-/// The inbox a frame belongs in: forwards on the rpc channel (carry
+/// The inbox a frame belongs in: forwards on the rpc channel (channel
 /// index 0) go to the group's forward inbox, everything else to the
 /// channel's own.
 fn inbox_for(
     sl: &mut PrgSlot,
-    carry_idx: usize,
+    chan_idx: usize,
     msg_type: u8,
     which: fn(&mut PrgSlot) -> &mut inbox::Inbox,
 ) -> &mut inbox::Inbox {
-    if carry_idx == 0 && is_forward_type(msg_type) {
+    if chan_idx == 0 && is_forward_type(msg_type) {
         &mut sl.raft.inbox_fwd
     } else {
         which(sl)
@@ -918,6 +1011,13 @@ fn inbox_for(
 /// Route one shared partitioned channel's frames into the owning slots'
 /// inboxes.
 ///
+/// Peek, place, discard: a frame leaves the channel only once it is
+/// placed, dropped or found to have no owner. A frame whose owner is full
+/// on a `Hold` channel stays at the channel head, so the producer feels
+/// backpressure in delivery order and no frame is held off-channel.
+/// `chan_idx` names the channel (0 rpc, 1 proposals, 2 tagged proposals,
+/// …) for its counters and the forward inbox.
+///
 /// # Safety
 ///
 /// Caller must supply a valid `&SyscallTable` per the module ABI.
@@ -925,7 +1025,7 @@ unsafe fn demux_partitioned(
     s: &mut ModuleState,
     sys: &SyscallTable,
     chan: i32,
-    carry_idx: usize,
+    chan_idx: usize,
     budget: usize,
     on_full: OnFull,
     which: fn(&mut PrgSlot) -> &mut inbox::Inbox,
@@ -933,53 +1033,17 @@ unsafe fn demux_partitioned(
     if chan < 0 {
         return;
     }
-    // Place a held frame before reading anything new — the order a
-    // channel delivers is the order its partition's log must see.
-    if s.carry[carry_idx].active {
-        let pid = s.carry[carry_idx].partition_id;
-        match slot_for(s, pid) {
-            None => {
-                s.carry[carry_idx].active = false;
-                s.frames_misrouted = s.frames_misrouted.wrapping_add(1);
-            }
-            Some(slot) => {
-                let mt = s.carry[carry_idx].msg_type;
-                if !inbox_for(&mut s.slots[slot], carry_idx, mt, which).has_room() {
-                    return;
-                }
-                let len = s.carry[carry_idx].len as usize;
-                let placed = {
-                    let (carry, slots) = (&s.carry[carry_idx], &mut s.slots);
-                    inbox_for(&mut slots[slot], carry_idx, mt, which).push(
-                        sys,
-                        mt,
-                        &carry.buf[..len],
-                    )
-                };
-                if !placed {
-                    // Arena exhausted; keep holding and retry next step.
-                    return;
-                }
-                s.carry[carry_idx].active = false;
-            }
-        }
-    }
-
     for _ in 0..budget {
         if !wire_channels::readable(sys, chan) {
             break;
         }
         let (partition_id, msg_type, plen) =
-            wire_channels::channel_read_partitioned(sys, chan, &mut s.msg_buf);
-        if plen == 0 && msg_type == 0 {
-            break;
-        }
-        if carry_idx == 0 {
-            s.rpc_demuxed = s.rpc_demuxed.wrapping_add(1);
-        } else if carry_idx == 1 || carry_idx == 2 {
-            s.prop_demuxed = s.prop_demuxed.wrapping_add(1);
-        }
-        let len = (plen as usize).min(s.msg_buf.len()).min(CARRY_MAX);
+            match wire_channels::peek_partitioned(sys, chan, &mut s.msg_buf) {
+                wire_channels::Read::Frame((pid, mt), n) => (pid, mt, n),
+                wire_channels::Read::Oversize(_) => continue,
+                wire_channels::Read::Empty => break,
+            };
+        let len = plen as usize;
         // A forwarded proposal is a client's WRITE, not a protocol RPC:
         // nothing retransmits it, so it is held like a proposal even on
         // a channel whose other traffic is dropped.
@@ -987,73 +1051,78 @@ unsafe fn demux_partitioned(
         let owner = slot_for(s, partition_id);
         let mut fate = slot_route::dispose(
             owner,
-            |slot| inbox_for(&mut s.slots[slot], carry_idx, msg_type, which).has_room(),
+            |slot| inbox_for(&mut s.slots[slot], chan_idx, msg_type, which).has_room(),
             on_full,
             is_forward,
         );
         if let Disposition::Place(slot) = fate {
             let placed = {
                 let (buf, slots) = (&s.msg_buf, &mut s.slots);
-                inbox_for(&mut slots[slot], carry_idx, msg_type, which).push(
+                inbox_for(&mut slots[slot], chan_idx, msg_type, which).push(
                     sys,
                     msg_type,
                     &buf[..len],
                 )
             };
             if placed {
+                wire_channels::discard_partitioned(sys, chan, plen);
+                count_demuxed(s, chan_idx);
                 continue;
             }
             // Room, but the arena is exhausted: treat it as full.
             fate = slot_route::dispose(owner, |_| false, on_full, is_forward);
         }
-        if fate == Disposition::Misrouted {
-            // No slot hosts this partition. Counted, not held: no step
-            // will ever make room for a frame nobody owns, so holding it
-            // would block the channel head for good.
-            s.frames_misrouted = s.frames_misrouted.wrapping_add(1);
-            continue;
-        }
-        if fate == Disposition::DropFull {
-            s.rpc_dropped_full = s.rpc_dropped_full.wrapping_add(1);
-            // Said once, then every 256th: a steady rate here means
-            // a group cannot keep up with its RPC intake, which is a
-            // step-budget problem, not a wire problem.
-            if s.rpc_dropped_full & 0xFF == 1 {
-                let mut line = [0u8; 64];
-                let mut pos =
-                    log_fmt::log_field(&mut line, 0, b"[raft] rpc dropped n=", s.rpc_dropped_full);
-                pos = log_fmt::log_field(&mut line, pos, b" p=", u32::from(partition_id));
-                pos = log_fmt::log_field(&mut line, pos, b" mt=", u32::from(msg_type));
-                dev_log(sys, 2, line.as_ptr(), pos);
+        match fate {
+            Disposition::Misrouted => {
+                // No slot hosts this partition. Taken and counted, not
+                // left: no step will ever make room for a frame nobody
+                // owns, so leaving it would block the channel head for
+                // good.
+                wire_channels::discard_partitioned(sys, chan, plen);
+                count_demuxed(s, chan_idx);
+                s.frames_misrouted = s.frames_misrouted.wrapping_add(1);
             }
-            continue;
+            Disposition::DropFull => {
+                wire_channels::discard_partitioned(sys, chan, plen);
+                count_demuxed(s, chan_idx);
+                s.rpc_dropped_full = s.rpc_dropped_full.wrapping_add(1);
+                // Said once, then every 256th: a steady rate here means
+                // a group cannot keep up with its RPC intake, which is a
+                // step-budget problem, not a wire problem.
+                if s.rpc_dropped_full & 0xFF == 1 {
+                    let mut line = [0u8; 64];
+                    let mut pos = log_fmt::log_field(
+                        &mut line,
+                        0,
+                        b"[raft] rpc dropped n=",
+                        s.rpc_dropped_full,
+                    );
+                    pos = log_fmt::log_field(&mut line, pos, b" p=", u32::from(partition_id));
+                    pos = log_fmt::log_field(&mut line, pos, b" mt=", u32::from(msg_type));
+                    dev_log(sys, 2, line.as_ptr(), pos);
+                }
+            }
+            Disposition::Hold(_) | Disposition::Place(_) => {
+                // The owner (or its arena) is backed up: the frame stays
+                // at the channel head and the channel waits for it.
+                if chan_idx == 1 || chan_idx == 2 {
+                    s.prop_held = s.prop_held.wrapping_add(1);
+                }
+                break;
+            }
         }
-        // The owner is backed up (or the arena is) and the frame is
-        // already off the channel — hold it.
-        if carry_idx == 1 || carry_idx == 2 {
-            s.prop_held = s.prop_held.wrapping_add(1);
-        }
-        let c = &mut s.carry[carry_idx];
-        c.active = true;
-        c.partition_id = partition_id;
-        c.msg_type = msg_type;
-        c.len = len as u16;
-        c.buf[..len].copy_from_slice(&s.msg_buf[..len]);
-        break;
     }
 }
 
-/// Fill every slot's inbox from the shared partitioned channels.
-///
-/// Gate-before-place. What happens on a full inbox is per channel
-/// (`OnFull`): a log-bearing stream is held so its producer feels
-/// backpressure, an RPC stream is dropped and counted because the
-/// protocol retransmits and a held RPC would stall every other group's
-/// heartbeats behind it.
-///
-/// # Safety
-///
-/// Caller must supply a valid `&SyscallTable` per the module ABI.
+/// Count a frame taken off a demuxed channel for the `[raft] eng` line.
+fn count_demuxed(s: &mut ModuleState, chan_idx: usize) {
+    if chan_idx == 0 {
+        s.rpc_demuxed = s.rpc_demuxed.wrapping_add(1);
+    } else if chan_idx == 1 || chan_idx == 2 {
+        s.prop_demuxed = s.prop_demuxed.wrapping_add(1);
+    }
+}
+
 /// Route durability proofs to the slots that own them.
 ///
 /// Not a `demux_partitioned`: the proof rides a BARE envelope and names
@@ -1110,6 +1179,17 @@ unsafe fn route_durability_proofs(s: &mut ModuleState, sys: &SyscallTable) {
     }
 }
 
+/// Fill every slot's inbox from the shared partitioned channels.
+///
+/// Gate-before-place. What happens on a full inbox is per channel
+/// (`OnFull`): a log-bearing stream is held so its producer feels
+/// backpressure, an RPC stream is dropped and counted because the
+/// protocol retransmits and a held RPC would stall every other group's
+/// heartbeats behind it.
+///
+/// # Safety
+///
+/// Caller must supply a valid `&SyscallTable` per the module ABI.
 unsafe fn intake_demux(s: &mut ModuleState, sys: &SyscallTable) {
     // Intake budgets scale with the number of hosted groups.
     //
@@ -1163,6 +1243,104 @@ unsafe fn intake_demux(s: &mut ModuleState, sys: &SyscallTable) {
     });
 
     route_durability_proofs(s, sys);
+}
+
+/// Every hosted group's metadata persist is settled (`raft::meta_settled`).
+fn meta_settled(s: &ModuleState) -> bool {
+    s.slots[..s.active_slots as usize]
+        .iter()
+        .all(|slot| raft::meta_settled(&slot.raft))
+}
+
+/// Tell admission how far behind the groups this node leads are: the worst
+/// over them of each lag, since one admission pool feeds them all. Nothing
+/// is written while there is none, and a frame the edge has no room for is
+/// dropped: the next one, a period later, says the same.
+///
+/// # Safety
+///
+/// `sys` must reach live kernel routines per the module ABI.
+unsafe fn emit_lag_signal(s: &ModuleState, sys: &SyscallTable, now: u64) {
+    if s.out_lag < 0 {
+        return;
+    }
+    let (mut replication, mut durability) = (0u64, 0u64);
+    for slot in &s.slots[..s.active_slots as usize] {
+        let (lead, _, committed) = raft::leader_hint(&slot.raft);
+        if !lead {
+            continue;
+        }
+        replication = replication.max(replicator::shaping_lag(&slot.repl, now));
+        if let Some(durable) = commit::durable_index(&slot.commit) {
+            durability = durability.max(lag_shape::durability_lag(
+                raft::log_tip(&slot.raft),
+                durable,
+                committed,
+            ));
+        }
+    }
+    if replication == 0 && durability == 0 {
+        return;
+    }
+    let mut buf = [0u8; wire::LAG_SIGNAL_LEN];
+    wire::encode_lag_signal(
+        &mut buf,
+        replication.min(u64::from(u32::MAX)) as u32,
+        durability.min(u64::from(u32::MAX)) as u32,
+    );
+    wire_channels::channel_write_msg(sys, s.out_lag, wire::MSG_LAG_SIGNAL, &buf);
+}
+
+/// The graph is stopping. Raft keeps running, so a vote or candidacy whose
+/// record is being made durable completes (or is refused) rather than being
+/// cut mid-write; the step answers `Done` once no group has a metadata
+/// persist under way or owed. Answers 1 when none has, else 0.
+#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
+#[link_section = ".text.module_drain"]
+pub extern "C" fn module_drain(state: *mut u8) -> i32 {
+    if state.is_null() {
+        return abi::answer::INVALID;
+    }
+    // SAFETY: as `module_step`.
+    let s = unsafe { &mut *(state as *mut ModuleState) };
+    s.draining = true;
+    i32::from(meta_settled(s))
+}
+
+/// One step of the store marker check, as the `raft::STORE_*` verdict
+/// every slot's metadata load reads. The slots log a refusal themselves
+/// (`meta refused`); the engine logs the marker it wrote and an answer
+/// that holds it.
+///
+/// # Safety
+///
+/// `sys` must reach live kernel routines per the module ABI.
+unsafe fn store_gate_step(s: &mut ModuleState, sys: &SyscallTable) -> u8 {
+    use store_marker::{Refusal, Verdict};
+    if !s.store_gated {
+        return raft::STORE_READY;
+    }
+    let v = match s.store_gate.verdict() {
+        Verdict::Pending => {
+            let v = s.store_gate.step(&fs_seam::SysFs(sys));
+            if v == Verdict::Ready && s.store_gate.created {
+                dev_log(sys, 3, b"[store] meta marker written".as_ptr(), 27);
+            }
+            if v == Verdict::Pending && s.store_gate.held != 0 && !s.store_logged {
+                s.store_logged = true;
+                let m = b"[store] meta marker check held: the fs answer proves nothing yet";
+                dev_log(sys, 2, m.as_ptr(), m.len());
+            }
+            v
+        }
+        v => v,
+    };
+    match v {
+        Verdict::Pending => raft::STORE_PENDING,
+        Verdict::Ready => raft::STORE_READY,
+        Verdict::Refused(Refusal::Foreign(_)) => raft::STORE_FOREIGN,
+        Verdict::Refused(Refusal::Damaged) => raft::STORE_DAMAGED,
+    }
 }
 
 #[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
@@ -1301,9 +1479,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         } else {
             0
         };
+        let store = store_gate_step(s, sys);
         for pass in 0..active {
             let i = slot_order(s.rr_offset, active, pass);
             let timed = i == timed_slot;
+            s.slots[i].raft.store_gate = store;
             // 1. raft. Consumes apply's E7 probe queue and E9 admin ring
             //    (filled during LAST step's apply dispatch → next-step
             //    timing preserved) and the E4 commit-horizon latch raised
@@ -1348,7 +1528,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             //     stop the moment raft leaves ROLE_LEADER.
             {
                 let (lead, term, commit) = raft::leader_hint(&s.slots[i].raft);
-                replicator::on_leader_state(&mut s.slots[i].repl, lead, term, commit);
+                let tip = raft::log_tip(&s.slots[i].raft);
+                let epoch = raft::cluster_epoch(&s.slots[i].raft);
+                replicator::on_leader_state(&mut s.slots[i].repl, lead, term, commit, tip, epoch);
+                commit::set_leading(&mut s.slots[i].commit, lead);
             }
 
             // 2. E10 voter-set latch → commit + replicator, in the step
@@ -1487,13 +1670,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             //    step because it dispatches first — the one-tick
             //    feedback and inflight-gate timing). E3/E6 horizons + the
             //    E6 RESET are handed to apply's step, which orders them
-            //    internally (reset first, bodies before horizons).
+            //    internally (reset and cut first, bodies before horizons).
             if let Some((term, index)) = s.slots[i].commit.raft_commit_out.take() {
                 s.slots[i].raft.commit_in.raise(term, index);
             }
             let raft_horizon = s.slots[i].raft.apply_horizon_out.take();
             let commit_horizon = s.slots[i].commit.horizon_out.take();
             let reset = s.slots[i].raft.apply_reset_out.take();
+            let cut = s.slots[i].raft.apply_cut_out.take();
 
             // 7. apply — reset first, then raft's E5 body ring, then the
             //    horizons, then the read path (E8 probe replies).
@@ -1504,6 +1688,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 now,
                 apply::Horizons {
                     reset,
+                    cut,
                     raft_horizon,
                     commit_horizon,
                 },
@@ -1542,51 +1727,19 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // delay the heartbeat that keeps this leader elected.
         }
 
-        // Kernel-ring histogram emit: one commit-latency and one apply-batch
-        // METRIC_HISTOGRAM_16 per hosted slot every 5 s, partition id as the
-        // declared dimension. Zero-cost when no consumer is subscribed;
-        // all-zero rows are skipped (a follower that never led has no commit
-        // latencies to report).
-        if dev_telemetry_enabled(sys) && now.wrapping_sub(s.last_ring_tlm_ms) >= 5000 {
-            s.last_ring_tlm_ms = now;
-            let me = dev_self_index(sys);
-            if me >= 0 {
-                let t = dev_micros(sys);
-                for i in 0..s.active_slots as usize {
-                    let pid = s.slots[i].partition_id;
-                    let dim = if (pid as usize) < K_MAX {
-                        pid
-                    } else {
-                        abi::contracts::telemetry::DIM_OTHER
-                    };
-                    let cb = &s.slots[i].raft.ring_commit_buckets;
-                    if cb.iter().any(|v| *v != 0) {
-                        dev_telemetry_histogram16(
-                            sys,
-                            -1,
-                            me as u16,
-                            t,
-                            COMMIT_HIST_RING_ID,
-                            dim,
-                            cb,
-                        );
-                    }
-                    let ab = &s.slots[i].apply.ring_apply_buckets;
-                    if ab.iter().any(|v| *v != 0) {
-                        dev_telemetry_histogram16(
-                            sys,
-                            -1,
-                            me as u16,
-                            t,
-                            APPLY_HIST_RING_ID,
-                            dim,
-                            ab,
-                        );
-                    }
-                }
-            }
+        if now.wrapping_sub(s.last_lag_ms) >= lag_shape::LAG_SIGNAL_PERIOD_MS {
+            s.last_lag_ms = now;
+            emit_lag_signal(s, sys, now);
         }
 
+        if let Some(report) = s.ring.due(sys, now, s.active_slots as usize) {
+            report_ring(s, sys, &report);
+        }
+
+        if s.draining && meta_settled(s) {
+            dev_log(sys, 3, b"[consensus] drained".as_ptr(), 19);
+            return StepReturn::Done;
+        }
         if s.slots[0].raft.meta_fs_step {
             StepReturn::Burst
         } else {

@@ -1,0 +1,23 @@
+# The clustor applet's `snapshot-verify` verb (workload.toml beside this file):
+# a store file → clustor_cli → standard output and the exit status.
+target: linux
+tick_us: 100
+
+platform:
+  cli: {}
+
+params:
+  path: {type: file, required: true, example: ../../samples/wal.store, description: The store file to read.}
+  partition: {type: integer, default: 0, min: 0, max: 65535}
+
+modules:
+  - name: clustor_cli
+    command: snapshot_verify
+    path: ${param:path}
+    partition: ${param:partition}
+
+wiring:
+  - from: clustor_cli.stdout
+    to: cli_out.bytes_in
+  - from: clustor_cli.exit
+    to: cli_out.exit_in

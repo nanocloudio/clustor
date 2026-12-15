@@ -21,7 +21,7 @@ use super::abi::SyscallTable;
 use super::inbox;
 use super::seam::SeamRing;
 use super::types::*;
-use super::{dev_log, dev_millis, wire, wire_channels};
+use super::{dev_log, dev_millis, lag_shape, wire, wire_channels};
 
 /// Drain the E2 match seam: copy the coalesced per-replica match
 /// indices into `out` and clear the dirty flag. Returns `false` (and
@@ -66,6 +66,18 @@ const MAX_PENDING_WAL_REQS: usize = 16;
 /// bounding what a NACK re-ships.
 const CATCHUP_WINDOW: u8 = 8;
 
+/// Steps a peer may owe an answer for what it was sent before the leader
+/// goes back to the last position the peer reported and sends again from
+/// there. Past a healthy round trip; a lost entry that anything follows is
+/// found sooner, by the peer's NACK.
+const UNANSWERED_STEPS: u16 = 100;
+
+/// Steps a peer's answers must have stood still before its NACK means the
+/// next entry was lost. A heartbeat names the leader's tip and travels on
+/// another channel than the entries, so one that overtakes them is denied
+/// by a peer that lacks nothing; under load that is every other step.
+const DENIED_STEPS: u16 = 20;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PeerState {
@@ -75,10 +87,21 @@ struct PeerState {
     /// gate deadlocks. ~500 steps ≈ 0.5 s at the 1 kHz metadata
     /// domain, comfortably past a healthy ack round-trip.
     inflight_age: u16,
+    /// The next entry to send: it moves when an entry is sent, not when
+    /// the peer answers, so an entry on its way is not read back and sent
+    /// again. An answer that denies it (`rewind`) moves it back.
+    next_index: Index,
+    /// The next entry by the peer's own last answer, `next_index`'s floor.
+    answered_next: Index,
+    /// Every live entry from here to `Repl::live_tip` was written to this
+    /// peer, in order, since it last denied one; 0 before any was.
+    stream_from: Index,
+    /// Steps `next_index` has been ahead of `answered_next` with no
+    /// answer that moved it.
+    unanswered: u16,
+    match_index: Index,
     /// Catch-up AppendEntries shipped and not yet answered, capped at
     /// `CATCHUP_WINDOW`.
-    next_index: Index,
-    match_index: Index,
     inflight: u8,
     active: bool,
     /// Joint-consensus catch-up flag. When a new voter joins via
@@ -100,6 +123,10 @@ struct PeerState {
     /// countdown re-arms the request for a peer whose link is down or
     /// whose install was lost.
     snapshot_hold: u16,
+    /// When this peer last answered an AppendEntries (ack, nack or
+    /// busy), in `dev_millis`; 0 before it has. An install is asked for
+    /// only for a peer heard within `Repl::peer_silent_ms`.
+    heard_ms: u64,
 }
 
 impl PeerState {
@@ -114,6 +141,9 @@ impl PeerState {
     const fn zero() -> Self {
         Self {
             next_index: 0,
+            answered_next: 0,
+            stream_from: 0,
+            unanswered: 0,
             match_index: 0,
             inflight: 0,
             inflight_age: 0,
@@ -122,6 +152,7 @@ impl PeerState {
             prev_log_index: 0,
             prev_log_term: 0,
             snapshot_hold: 0,
+            heard_ms: 0,
         }
     }
 }
@@ -175,6 +206,16 @@ const PENDING_WAL_REQ_TTL: u16 = 500;
 /// one routed frame per hold instead of one per step.
 const SNAPSHOT_REQUEST_HOLD: u16 = 500;
 
+/// Compile-time bound on `Repl`, held once per hosted group.
+/// The kernel allocates module state from its declared size and no linker
+/// output shows it, so growth is caught here. A little above the actual
+/// size (9_792 B): fields fit, another table does not.
+const REPL_FOOTPRINT_BUDGET: usize = 11 * 1024;
+const _: () = assert!(
+    core::mem::size_of::<Repl>() <= REPL_FOOTPRINT_BUDGET,
+    "Repl exceeds REPL_FOOTPRINT_BUDGET",
+);
+
 #[repr(C)]
 pub struct Repl {
     // Channels
@@ -185,7 +226,6 @@ pub struct Repl {
     pub in_ack: i32,              // in: responses from peers via peer_router
     pub in_snapshot_rx: i32,      // in: export chunks from the snapshot side
     pub out_net: i32,             // out: RPC frames to peer_router
-    pub out_lag: i32,             // out: lag signal to admission
     pub out_snapshot_import: i32, // out: import chunks to the snapshot side
     pub out_metrics: i32,         // out: metrics (shared module port)
     pub out_wal_request: i32,     // out: MSG_WAL_ENTRY_REQUEST to wal
@@ -237,6 +277,9 @@ pub struct Repl {
     /// preceding (term, index). Used to populate per-peer prev_log_*
     /// for catch-up AEs without forcing an immediate WAL read-back.
     last_emitted_index: Index,
+    /// The last entry raft appended that went to the peers as it was
+    /// appended, in this leadership (`PeerState::stream_from`); 0 before one.
+    live_tip: Index,
     last_emitted_term: Term,
     last_emitted_prev_index: Index,
     last_emitted_prev_term: Term,
@@ -245,9 +288,17 @@ pub struct Repl {
     /// catch-up AEs; also the reference for the E13 deposed-leader
     /// term hint below.
     current_term: Term,
+    /// raft's cluster epoch: what this group's peer frames carry, and the
+    /// only one whose frames it takes.
+    cluster_epoch: u32,
+    /// Peer frames dropped for another epoch.
+    epoch_refused: u32,
     /// Raft's commit index, from the E11 hint — the only legal
     /// `leader_commit` for catch-up AEs.
     commit_hint: Index,
+    /// Raft's log tip, from the same hint: what a follower's lag is
+    /// measured against.
+    log_tip: Index,
     /// E13 seam: highest response term seen above `current_term`.
     /// Drained by the dispatch table into `raft::on_peer_term` so a
     /// deposed leader steps down.
@@ -288,6 +339,16 @@ pub struct Repl {
     /// `snapshot_request` is unwired. Non-zero means some follower is beyond
     /// this WAL's read-back retention and CANNOT be recovered by this graph.
     snapshot_escalations_dropped: u32,
+    /// How long a peer may go unheard and still be asked an install for:
+    /// three heartbeat intervals (set at arm). A live follower answers
+    /// every heartbeat. One that has gone silent is down or unreachable,
+    /// and an install begun now is lost: peer_router has no link to carry
+    /// it, and with an app state machine durability does not begin
+    /// another for that peer until the first could have landed
+    /// (`XFER_INSTALL_MS`), so the rejoin would wait that long. The hold
+    /// still arms, so the request is raised from the first NOT_FOUND after
+    /// the peer answers again.
+    pub peer_silent_ms: u64,
     /// Failure responses due to follower WAL backpressure (busy), counted
     /// separately from divergence NACKs so the in-flight gauge stays exact
     /// and a backpressure storm doesn't masquerade as log divergence.
@@ -325,7 +386,6 @@ pub fn init(s: &mut Repl) {
     s.in_ack = -1;
     s.in_snapshot_rx = -1;
     s.out_net = -1;
-    s.out_lag = -1;
     s.out_snapshot_import = -1;
     s.out_metrics = -1;
     s.out_wal_request = -1;
@@ -344,9 +404,13 @@ pub fn init(s: &mut Repl) {
     s.peers = [PeerState::zero(); MAX_NODES];
     s.last_forwarded_durable = [0; MAX_NODES];
     s.last_emitted_index = 0;
+    s.live_tip = 0;
     s.last_emitted_term = 0;
     s.current_term = 0;
+    s.cluster_epoch = 0;
+    s.epoch_refused = 0;
     s.commit_hint = 0;
+    s.log_tip = 0;
     s.term_hint_out = None;
     s.snapshot_target = None;
     s.fwd_held = false;
@@ -364,6 +428,7 @@ pub fn init(s: &mut Repl) {
     s.tip_probe_cooldown = 0;
     s.tip_unresolved = 0;
     s.snapshot_escalations_dropped = 0;
+    s.peer_silent_ms = 450;
     s.backpressure_responses = 0;
     s.catchup_sent = 0;
     s.last_metrics_ms = 0;
@@ -407,11 +472,123 @@ pub unsafe fn arm(s: &mut Repl, sys: &SyscallTable) {
 /// stale term is rejected by followers already at the new term, which
 /// livelocks NACK/read-back on an idle cluster. `commit` is the ONLY value
 /// `leader_commit` may carry: shipping the log tip lets followers apply
-/// uncommitted entries the next leader may legally truncate.
-pub fn on_leader_state(s: &mut Repl, is_leader: bool, term: Term, commit: Index) {
+/// uncommitted entries the next leader may legally truncate. `tip` is
+/// raft's last log index, for the lag measures.
+/// `epoch` is the cluster epoch peer frames carry and must carry.
+pub fn on_leader_state(
+    s: &mut Repl,
+    is_leader: bool,
+    term: Term,
+    commit: Index,
+    tip: Index,
+    epoch: u32,
+) {
+    s.cluster_epoch = epoch;
+    if is_leader && !(s.is_leader && s.current_term == term) {
+        forget_progress(s);
+    }
     s.is_leader = is_leader;
     s.current_term = term;
     s.commit_hint = commit;
+    s.log_tip = tip;
+}
+
+/// Taking office: drop what was learned of the peers' logs under an
+/// earlier leadership. Another leader may since have replaced entries a
+/// peer had matched, so an old match index is not evidence in the new
+/// term, and the commit tally, which cleared its own copy, would be
+/// handed it again. `next_index` 0 waits for the peer's first answer to
+/// say where its log ends.
+fn forget_progress(s: &mut Repl) {
+    for p in s.peers.iter_mut() {
+        p.match_index = 0;
+        p.next_index = 0;
+        p.answered_next = 0;
+        p.stream_from = 0;
+        p.unanswered = 0;
+        p.inflight = 0;
+        p.inflight_age = 0;
+        p.snapshot_hold = 0;
+    }
+    s.live_tip = 0;
+    s.match_out = [0; MAX_NODES];
+    s.match_dirty = false;
+    s.learner_match_out = [0; MAX_NODES];
+    s.learner_match_dirty = false;
+    s.last_forwarded_durable = [0; MAX_NODES];
+}
+
+/// The peer holds everything through `index`. Live entries follow it
+/// unbroken from `stream_from`, so when that run starts no later than the
+/// next entry, all of it is on its way and none needs a read-back.
+fn note_answer(p: &mut PeerState, live_tip: Index, index: Index) {
+    let next = index.saturating_add(1);
+    if next > p.answered_next {
+        p.answered_next = next;
+        p.unanswered = 0;
+    }
+    p.next_index = p.next_index.max(next);
+    if p.stream_from != 0 && p.stream_from <= next {
+        p.next_index = p.next_index.max(live_tip.saturating_add(1));
+    }
+}
+
+/// Send again from `next`: the peer lacks it, so it refused, or will,
+/// every later entry already sent.
+fn rewind(p: &mut PeerState, live_tip: Index, next: Index) {
+    p.next_index = next;
+    p.answered_next = next;
+    p.stream_from = live_tip.saturating_add(1);
+    p.unanswered = 0;
+}
+
+/// The peer denied an append, its log ending before `next`. True when the
+/// entries from there are to be sent again: they never were, or the peer
+/// gave up ground, or it has stood still for `DENIED_STEPS` since.
+fn note_denied(p: &mut PeerState, live_tip: Index, next: Index) -> bool {
+    if next > p.answered_next {
+        p.unanswered = 0;
+        p.answered_next = next;
+    }
+    let on_its_way = p.next_index > next && next == p.answered_next;
+    if on_its_way && p.unanswered < DENIED_STEPS {
+        return false;
+    }
+    rewind(p, live_tip, next);
+    true
+}
+
+/// Live entry `index` was offered to the peer; `sent` when it was written.
+fn note_live(p: &mut PeerState, live_tip: Index, index: Index, sent: bool) {
+    if !sent {
+        p.stream_from = index.saturating_add(1);
+        return;
+    }
+    if p.stream_from == 0 || (index != live_tip && index != live_tip.saturating_add(1)) {
+        p.stream_from = index;
+    }
+    if p.next_index == index {
+        p.next_index = index.saturating_add(1);
+    }
+}
+
+/// The worst lag among the followers intake should wait for, in entries
+/// (`lag_shape::follower_lag`); 0 on a node that does not lead.
+pub fn shaping_lag(s: &Repl, now: u64) -> u64 {
+    if !s.is_leader {
+        return 0;
+    }
+    let mut worst = 0;
+    for p in s.peers.iter().filter(|p| p.active) {
+        let live = p.heard_ms != 0 && now.saturating_sub(p.heard_ms) <= s.peer_silent_ms;
+        worst = worst.max(lag_shape::follower_lag(
+            s.log_tip,
+            p.match_index,
+            p.voting,
+            live,
+        ));
+    }
+    worst
 }
 
 /// One replicator step. `ae` is raft's AppendEntries outbox ring (E1),
@@ -493,6 +670,7 @@ unsafe fn replicate_entries(s: &mut Repl, sys: &SyscallTable, ae: &mut SeamRing<
             continue;
         }
 
+        let mut live = 0;
         // Snapshot the AE header so we can record the per-peer
         // prev_log_* tip for catch-up retries.
         if let Some((_term, _leader, prev_idx, prev_term, _lc, ent_term, ent_idx)) =
@@ -500,6 +678,7 @@ unsafe fn replicate_entries(s: &mut Repl, sys: &SyscallTable, ae: &mut SeamRing<
         {
             // Heartbeat-style AE has ent_idx == 0 — don't bump our tip.
             if ent_idx != 0 {
+                live = ent_idx;
                 s.last_emitted_prev_index = prev_idx;
                 s.last_emitted_prev_term = prev_term;
                 s.last_emitted_index = ent_idx;
@@ -520,19 +699,26 @@ unsafe fn replicate_entries(s: &mut Repl, sys: &SyscallTable, ae: &mut SeamRing<
             if i == s.self_id as usize {
                 continue;
             }
-            let w = wire_channels::channel_write_routed_partitioned(
+            let w = wire_channels::channel_write_rpc(
                 sys,
                 s.out_net,
                 i as u8,
                 s.partition_id,
                 wire::MSG_APPEND_ENTRIES,
                 payload,
+                s.cluster_epoch,
             );
             if w > 0 {
                 s.rpcs_sent += 1;
             } else {
                 dev_log(sys, 3, b"[repl] send fail".as_ptr(), 16);
             }
+            if live != 0 {
+                note_live(&mut s.peers[i], s.live_tip, live, w > 0);
+            }
+        }
+        if live != 0 {
+            s.live_tip = live;
         }
     }
 }
@@ -574,6 +760,17 @@ unsafe fn process_acks(s: &mut Repl, sys: &SyscallTable) {
         if plen == 0 && msg_type == 0 {
             break;
         }
+        // Another epoch's replica is no member of this group
+        // (`raft::admit_epoch`): nothing it reports counts, and nothing it
+        // streams is installed.
+        let Some((plen, epoch)) = wire::split_rpc_epoch(&s.msg_buf[..plen as usize]) else {
+            continue;
+        };
+        if epoch != s.cluster_epoch {
+            s.epoch_refused = s.epoch_refused.wrapping_add(1);
+            continue;
+        }
+        let plen = plen as u16;
         if plen < 17 {
             continue;
         }
@@ -597,6 +794,10 @@ unsafe fn process_acks(s: &mut Repl, sys: &SyscallTable) {
                     );
                 }
 
+                if (replica as usize) < MAX_NODES {
+                    s.peers[replica as usize].heard_ms = dev_millis(sys);
+                }
+
                 // E13: a response term above ours means we are deposed
                 // (Raft §5.1). Latch the highest such term for raft — the
                 // dispatch table drains it at the top of the NEXT step,
@@ -607,6 +808,12 @@ unsafe fn process_acks(s: &mut Repl, sys: &SyscallTable) {
                         Some(t) if t >= term => {}
                         _ => s.term_hint_out = Some(term),
                     }
+                    continue;
+                }
+
+                // An answer from an earlier term is about the log this
+                // node led with then.
+                if term < s.current_term {
                     continue;
                 }
 
@@ -660,8 +867,8 @@ unsafe fn process_acks(s: &mut Repl, sys: &SyscallTable) {
                         peer.snapshot_hold = 0;
                         if index > peer.match_index {
                             peer.match_index = index;
-                            peer.next_index = index + 1;
                         }
+                        note_answer(peer, s.live_tip, index);
                         // Forward match update to commit ONLY when this peer
                         // is currently a voter. New voters joining via joint
                         // consensus catch up in non-voting state first;
@@ -701,15 +908,16 @@ unsafe fn process_acks(s: &mut Repl, sys: &SyscallTable) {
                         // Follower WAL backpressure, NOT log divergence: the
                         // entry was rejected only because the follower's WAL
                         // channel was momentarily full. Release the in-flight
-                        // slot and leave next_index UNCHANGED so the next
-                        // replication tick retries the SAME entry — rolling
-                        // back here would drive needless log repair / snapshot
-                        // recovery under load.
+                        // slot and send the SAME entry again: the one after
+                        // the peer's tip, when `next_index` had moved past it.
                         let peer = &mut s.peers[replica as usize];
                         if peer.inflight > 0 {
                             peer.inflight -= 1;
                         }
                         peer.inflight_age = 0;
+                        if peer.next_index > index.saturating_add(1) {
+                            rewind(peer, s.live_tip, index.saturating_add(1));
+                        }
                         s.backpressure_responses = s.backpressure_responses.saturating_add(1);
                     } else {
                         // NACK: follower's log doesn't agree with our
@@ -730,12 +938,13 @@ unsafe fn process_acks(s: &mut Repl, sys: &SyscallTable) {
                         peer.inflight_age = 0;
                         s.nacks_received = s.nacks_received.saturating_add(1);
                         let new_next = index.saturating_add(1).max(1);
-                        peer.next_index = new_next;
                         // Read back the entry the follower is MISSING — the one
                         // at next_index (the first it doesn't have), NOT
                         // next_index-1 (an entry it already holds, which would
                         // replay idempotently and never advance it).
-                        issue_wal_request(s, sys, replica, new_next);
+                        if note_denied(peer, s.live_tip, new_next) {
+                            issue_wal_request(s, sys, replica, new_next);
+                        }
                     }
                 }
             }
@@ -832,8 +1041,8 @@ unsafe fn drive_catchup(s: &mut Repl, sys: &SyscallTable) {
     }
 
     // Tip probe (see `tip_probe_cooldown`): every ~500 steps ask the WAL
-    // for tip+1. PROBE_PEER replies advance the tip; NotFound is the
-    // steady state at the true tip and costs one small round-trip.
+    // for tip+1. PROBE_PEER replies advance the tip; the true tip is
+    // answered "not here yet" and costs one small round-trip.
     if s.tip_probe_cooldown > 0 {
         s.tip_probe_cooldown -= 1;
     } else {
@@ -867,6 +1076,16 @@ unsafe fn drive_catchup(s: &mut Repl, sys: &SyscallTable) {
         if !s.peers[i].active {
             continue;
         }
+        let peer = &mut s.peers[i];
+        if peer.next_index > peer.answered_next {
+            peer.unanswered = peer.unanswered.saturating_add(1);
+            if peer.unanswered >= UNANSWERED_STEPS && peer.answered_next != 0 {
+                let from = peer.answered_next;
+                rewind(peer, s.live_tip, from);
+            }
+        } else {
+            peer.unanswered = 0;
+        }
         nudge_catchup(s, sys, i as u8);
     }
 }
@@ -895,7 +1114,9 @@ unsafe fn nudge_catchup(s: &mut Repl, sys: &SyscallTable, peer: u8) {
     if next == 0 || next > tip {
         return;
     }
-    let last = tip.min(next + u64::from(CATCHUP_WINDOW) - 1);
+    // What was shipped and not answered already fills part of the window.
+    let room = u64::from(CATCHUP_WINDOW.saturating_sub(state.inflight));
+    let last = tip.min((next + room).saturating_sub(1));
     let mut idx = next;
     while idx <= last {
         issue_wal_request(s, sys, peer, idx);
@@ -1017,6 +1238,9 @@ pub unsafe fn on_voter_set(
             // caught up.
             s.peers[i] = PeerState {
                 next_index: s.last_emitted_index.max(1),
+                answered_next: s.last_emitted_index.max(1),
+                stream_from: 0,
+                unanswered: 0,
                 match_index: 0,
                 inflight: 0,
                 inflight_age: 0,
@@ -1025,6 +1249,7 @@ pub unsafe fn on_voter_set(
                 prev_log_index: 0,
                 prev_log_term: 0,
                 snapshot_hold: 0,
+                heard_ms: 0,
             };
             dev_log(sys, 3, b"[repl] new peer".as_ptr(), 15);
         } else if !in_union && s.peers[i].active {
@@ -1177,6 +1402,12 @@ pub unsafe fn on_wal_reply(s: &mut Repl, sys: &SyscallTable, msg: &[u8], plen: u
         return;
     }
 
+    // Not in the log yet (term 0, index 0): the WAL has still to take the
+    // entry in. Nothing is lost, and the next nudge asks again.
+    if term == 0 && index == 0 {
+        return;
+    }
+
     // term == 0 (header-only NOT_FOUND reply) means the WAL doesn't have the
     // index. At or below this node's tip the entry has been retired and
     // snapshot install is the only recovery path: one request per hold,
@@ -1189,7 +1420,10 @@ pub unsafe fn on_wal_reply(s: &mut Repl, sys: &SyscallTable, msg: &[u8], plen: u
     if term == 0 {
         if index <= s.last_emitted_index && s.peers[peer as usize].snapshot_hold == 0 {
             s.peers[peer as usize].snapshot_hold = SNAPSHOT_REQUEST_HOLD;
-            request_snapshot_install(s, sys, peer);
+            let heard = s.peers[peer as usize].heard_ms;
+            if heard != 0 && dev_millis(sys).saturating_sub(heard) < s.peer_silent_ms {
+                request_snapshot_install(s, sys, peer);
+            }
         }
         return;
     }
@@ -1236,13 +1470,14 @@ pub unsafe fn on_wal_reply(s: &mut Repl, sys: &SyscallTable, msg: &[u8], plen: u
     if !wire_channels::writable(sys, s.out_net) {
         return;
     }
-    let w = wire_channels::channel_write_routed_partitioned(
+    let w = wire_channels::channel_write_rpc(
         sys,
         s.out_net,
         peer,
         s.partition_id,
         wire::MSG_APPEND_ENTRIES,
         &ae_buf[..total],
+        s.cluster_epoch,
     );
     if w > 0 {
         s.catchup_sent = s.catchup_sent.saturating_add(1);
@@ -1250,6 +1485,9 @@ pub unsafe fn on_wal_reply(s: &mut Repl, sys: &SyscallTable, msg: &[u8], plen: u
         s.peers[peer as usize].inflight = s.peers[peer as usize].inflight.saturating_add(1);
         s.peers[peer as usize].inflight_age = 0;
         let peer_state = &mut s.peers[peer as usize];
+        if peer_state.next_index == index {
+            peer_state.next_index = index.saturating_add(1);
+        }
         peer_state.prev_log_index = prev_idx;
         peer_state.prev_log_term = prev_term;
     }
@@ -1269,13 +1507,14 @@ unsafe fn forward_snapshots(s: &mut Repl, sys: &SyscallTable) {
     // A routed frame the link refused goes first; nothing more is taken
     // from durability until it lands.
     if s.fwd_held {
-        let n = wire_channels::channel_write_routed_partitioned(
+        let n = wire_channels::channel_write_rpc(
             sys,
             s.out_net,
             s.fwd_target,
             s.partition_id,
             wire::MSG_INSTALL_SNAPSHOT,
             &s.fwd_buf[..s.fwd_len as usize],
+            s.cluster_epoch,
         );
         if n <= 0 {
             return;
@@ -1299,13 +1538,14 @@ unsafe fn forward_snapshots(s: &mut Repl, sys: &SyscallTable) {
                 continue;
             }
             let target = s.msg_buf[0];
-            let n = wire_channels::channel_write_routed_partitioned(
+            let n = wire_channels::channel_write_rpc(
                 sys,
                 s.out_net,
                 target,
                 s.partition_id,
                 wire::MSG_INSTALL_SNAPSHOT,
                 &s.msg_buf[1..pl],
+                s.cluster_epoch,
             );
             if n <= 0 {
                 s.fwd_buf[..pl - 1].copy_from_slice(&s.msg_buf[1..pl]);
@@ -1339,13 +1579,14 @@ unsafe fn forward_snapshots(s: &mut Repl, sys: &SyscallTable) {
             && wire::decode_install_snapshot(&s.msg_buf[..plen as usize])
                 .is_some_and(|(_, _, _, _, done, _, _)| done);
         if wire_channels::writable(sys, s.out_net) {
-            let w = wire_channels::channel_write_routed_partitioned(
+            let w = wire_channels::channel_write_rpc(
                 sys,
                 s.out_net,
                 target,
                 s.partition_id,
                 msg_type,
                 &s.msg_buf[..plen as usize],
+                s.cluster_epoch,
             );
             if w > 0 && last_chunk {
                 s.snapshot_target = None;
@@ -1354,27 +1595,14 @@ unsafe fn forward_snapshots(s: &mut Repl, sys: &SyscallTable) {
     }
 }
 
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut Repl` (or shared
-/// `&Repl` where the signature uses one) and supply a valid
-/// `&SyscallTable` whose function pointers reach live kernel
-/// routines per the module ABI in `fluxor_abi`.
-unsafe fn emit_metrics(s: &mut Repl, sys: &SyscallTable) {
-    if s.out_metrics < 0 {
-        return;
-    }
-    let now = dev_millis(sys);
-    if now.wrapping_sub(s.last_metrics_ms) < METRICS_INTERVAL_MS {
-        return;
-    }
-    s.last_metrics_ms = now;
+/// Readings in [`samples`].
+pub const METRICS: usize = 9;
 
-    // Typed metric samples so the telemetry export table carries replicator
-    // counters. The MSG_METRICS envelope is still emitted below for
-    // observers that parse it.
-    let mid = wire::SOURCE_ID_REPLICATOR;
-    let pid = s.partition_id;
+/// What this component reports, in the order the manifest lists it. The
+/// metrics channel and the telemetry ring both publish this.
+/// [`follower_lag`] follows it there.
+#[must_use]
+pub fn samples(s: &Repl) -> [(u16, u8, i64); METRICS] {
     let kc = wire::METRIC_KIND_COUNTER;
     let kg = wire::METRIC_KIND_GAUGE;
     // saturation gauge: AppendEntries dispatched but not yet
@@ -1388,7 +1616,7 @@ unsafe fn emit_metrics(s: &mut Repl, sys: &SyscallTable) {
         .saturating_sub(s.acks_received)
         .saturating_sub(s.nacks_received)
         .saturating_sub(s.backpressure_responses);
-    let samples: [(u16, u8, i64); 8] = [
+    [
         (wire::metric_ids::REPL_RPCS_SENT, kc, i64::from(s.rpcs_sent)),
         (
             wire::metric_ids::REPL_ACKS_RECEIVED,
@@ -1425,8 +1653,61 @@ unsafe fn emit_metrics(s: &mut Repl, sys: &SyscallTable) {
             kc,
             i64::from(s.snapshot_escalations_dropped),
         ),
-    ];
-    wire_channels::emit_metrics(sys, s.out_metrics, mid, pid, &samples);
+        (
+            wire::metric_ids::REPL_EPOCH_REFUSED,
+            kc,
+            i64::from(s.epoch_refused),
+        ),
+    ]
+}
+
+/// How many entries each replica is behind, as the group's leader sees it;
+/// `None` for a replica this node does not lead.
+#[must_use]
+pub fn follower_lag(s: &Repl, replica: usize) -> Option<i64> {
+    let peer = s.peers.get(replica).filter(|p| s.is_leader && p.active)?;
+    let lag = s.log_tip.saturating_sub(peer.match_index);
+    Some(lag.min(i64::MAX as u64) as i64)
+}
+
+/// # Safety
+///
+/// Caller must hold an exclusive `&mut Repl` (or shared
+/// `&Repl` where the signature uses one) and supply a valid
+/// `&SyscallTable` whose function pointers reach live kernel
+/// routines per the module ABI in `fluxor_abi`.
+unsafe fn emit_metrics(s: &mut Repl, sys: &SyscallTable) {
+    if s.out_metrics < 0 {
+        return;
+    }
+    let now = dev_millis(sys);
+    if now.wrapping_sub(s.last_metrics_ms) < METRICS_INTERVAL_MS {
+        return;
+    }
+    s.last_metrics_ms = now;
+
+    // Typed metric samples so the telemetry export table carries replicator
+    // counters. The MSG_METRICS envelope is still emitted below for
+    // observers that parse it.
+    let mid = wire::SOURCE_ID_REPLICATOR;
+    let pid = s.partition_id;
+    let kg = wire::METRIC_KIND_GAUGE;
+    wire_channels::emit_metrics(sys, s.out_metrics, mid, pid, &samples(s));
+    for replica in 0..MAX_NODES {
+        if let Some(lag) = follower_lag(s, replica) {
+            wire_channels::emit_metrics(
+                sys,
+                s.out_metrics,
+                mid,
+                pid,
+                &[(
+                    wire::metric_ids::REPL_FOLLOWER_LAG + replica as u16,
+                    kg,
+                    lag,
+                )],
+            );
+        }
+    }
 
     // rpcs_sent(4) + acks_received(4) + nacks(4) + catchup(4) = 16 bytes
     let mut buf = [0u8; 16];

@@ -18,6 +18,17 @@ if [ -z "$(ls -A tests 2>/dev/null)" ] || [ -z "$(ls -A benches 2>/dev/null)" ];
   exit 1
 fi
 
+# packaging/ holds manifests and graphs. Test data belongs in
+# tests/fixtures/; the one exception is the example file the applet's
+# graph checks open (packaging/samples/README.md).
+stray=$(find packaging -type f ! -name '*.yaml' ! -name '*.toml' ! -name '*.md' \
+  ! -path packaging/samples/wal.store)
+if [ -n "$stray" ]; then
+  echo "ci-e2e: data files under packaging/; move them to tests/fixtures/:" >&2
+  echo "$stray" >&2
+  exit 1
+fi
+
 # Palette lint: shipped artefacts must describe the module palette as
 # it is. Cheap and fail-fast, so it runs before the expensive suites.
 "$(dirname "$0")/palette-lint.sh" "$(dirname "$0")/.."

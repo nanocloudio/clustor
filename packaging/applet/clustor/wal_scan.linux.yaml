@@ -1,0 +1,23 @@
+# The clustor applet's `wal-scan` verb (workload.toml beside this file):
+# standard input → clustor_cli → standard output and the exit status.
+target: linux
+tick_us: 100
+
+platform:
+  cli: {}
+
+params:
+  input: {type: string, default: binary, values: [binary, hex]}
+
+modules:
+  - name: clustor_cli
+    command: wal_scan
+    input: ${param:input}
+
+wiring:
+  - from: cli_in.stdin_out
+    to: clustor_cli.stdin
+  - from: clustor_cli.stdout
+    to: cli_out.bytes_in
+  - from: clustor_cli.exit
+    to: cli_out.exit_in

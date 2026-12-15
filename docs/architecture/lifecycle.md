@@ -26,7 +26,7 @@ Boot runs in two stages: snapshot restore, then WAL replay.
 
 **Snapshot restore** (`modules/app/durability/snapshot.rs`) reads the
 two CRC-protected pointer slots naming the durable local snapshot
-(`<p>SNAPPT<slot>.SNP` on FAT32, `<wal_dir>/p<NNNN>_snapptr<slot>.bin`
+(`<pp>SPTR<slot>.SNA` on FAT32, `<wal_dir>/p<NNNN>_snapptr<slot>.bin`
 otherwise; classified as in [concepts.md](concepts.md), and a refusal
 holds boot), loads and
 CRC-validates the file the highest valid
@@ -51,9 +51,13 @@ numbers so compaction gaps and fresh deployments both terminate the
 scan cleanly. Within a segment it verifies each frame's CRC32C against
 the shared frame contract (`modules/common/wal_frame.rs`) and stops at
 the first torn or corrupt frame; everything before it is the durable
-prefix. The write path later rewinds onto that tail and stages a
-zero-length terminator, so stale bytes beyond it are never replayed as
-valid. Startup verification is exactly this per-frame CRC walk — there
+prefix. Before the first append that follows, the WAL cuts the log
+there: a zero-length terminator goes over the bad frame and is fsynced,
+and every later segment is removed (`[wal] cut damaged end`). Otherwise
+the next replay would stop at the same frame and never reach what was
+appended since. The cut waits for an append, so a lone voter that lost
+entries, which takes no writes, keeps the damaged files for
+`clustor_cli` to read. Startup verification is exactly this per-frame CRC walk — there
 is no separate scrub pass, no index files to rebuild, and no
 quarantine state. With `aead` set the frames are sealed v1 records and
 replay also authenticates each one: a torn tail stops replay as above,
@@ -64,7 +68,13 @@ When replay finishes, the WAL freezes the recovered durable
 high-water, seeds the durability ledger with it (replay produces no
 fsync acks, and without the seed a recovered node's quorum tracking
 would sit at zero), and emits `MSG_WAL_REPLAY_COMPLETE` carrying the
-recovered `(term, index)` and a flags byte. This is the **boot handoff**: raft holds
+recovered `(term, index)`, a flags byte and the first index the log
+holds. Being on disk does not make an entry committed: the tail may be a
+former leader's that no other replica took, so nothing is applied until a
+leader names a commit index. A hole the snapshot accounts for (a replica
+given a snapshot past its log's end writes on from there) is where the
+log starts, and what is stored from before it is never read as the log
+again; any other is damage. This is the **boot handoff**: raft holds
 proposal intake closed and answers AppendEntries with `busy` until the
 signal lands, because appending at a stale persisted index hint would
 collide with the replayed index space. The signal is re-emitted on a
@@ -168,10 +178,9 @@ acknowledged durable; `1` enables group-fsync batching.
 
 <a id="3-monotone-epoch-enforcement"></a>
 Mode changes ride `ADMIN_OP_DURABILITY_MODE`, which is replicated
-through raft as an admin-magic proposal and applied at commit on every
-replica; the raft component records the applied mode, while the commit
-tracker's operating mode and the WAL's `fsync_mode` come from module
-parameters fixed at composition time. There is no durability-mode
+through raft as an admin-magic proposal. The log records the request and
+nothing more: the mode a group runs under, and the WAL's `fsync_mode`, are
+module parameters fixed at composition time. There is no durability-mode
 epoch, no mode-conflict RPC, and no io_uring writer-state machinery.
 Independently of the configured mode, strict fallback (below) forces
 the commit tracker's *effective* mode to strict.
@@ -247,12 +256,16 @@ current-term no-op fence, and conflict repair are described in
 Two flags modify a node's participation:
 
 - **Learner mode** — set when a committed configuration change removes
-  the node from the voter set. A learner never starts elections and
-  never grants votes, but keeps replicating so it can rejoin promptly
-  if re-added.
+  the node from the voter set. A learner never starts elections, but
+  keeps replicating so it can rejoin promptly if re-added. It answers
+  vote requests like any replica; the candidate counts the vote only if
+  the configuration it holds names the node.
 - **Frozen** — set by `ADMIN_OP_FREEZE`. Client proposals are dropped;
   admin-magic envelopes are exempt so the `THAW` that lifts the freeze
-  can itself commit.
+  can itself commit. The freeze is part of the group's configuration,
+  kept in raft's metadata and in every snapshot, so neither a restart nor
+  compaction lifts it. A second `FREEZE` or `THAW` is refused (409) while
+  a change to the configuration is still uncommitted.
 
 Followers serve linearizable reads through follower ReadIndex: the
 read is forwarded to the leader for a read index and released once the
@@ -280,8 +293,8 @@ Supported ops and their routes:
 | Op | Route | Effect |
 |---|---|---|
 | `FREEZE` / `THAW` | Replicated (admin-magic proposal, applied at commit) | Sets / clears the proposal-drop flag on every replica |
-| `DURABILITY_MODE` | Replicated | Records the requested mode (see [Durability modes](#durability-modes)); a byte other than strict / group_fsync / relaxed is `REJECTED` |
-| `TRANSFER_LEADER` | Local-only envelope to consensus | Leader sends `MSG_TIMEOUT_NOW` to the target and steps down; a follower forwards it to the leader. The target must be a current voter other than the leader (replica 0 included), else `REJECTED` |
+| `DURABILITY_MODE` | Replicated | Records the requested mode in the log and changes nothing (see [Durability modes](#durability-modes)); a byte other than strict / group_fsync / relaxed is `REJECTED` |
+| `TRANSFER_LEADER` | Local-only envelope to consensus | The leader holds new writes, waits until the target has its whole log, then sends it `MSG_TIMEOUT_NOW`; the target campaigns at once, without a pre-vote. The leader leads until the target's term deposes it. If that has not happened within `election_timeout_ms` it gives up and takes writes again, so `OK` means the transfer began: read `/status` to see who leads. The target must be a current voter other than the leader (replica 0 included), at most `catchup_lag_max` entries behind, else `REJECTED`. A follower forwards the op to the leader |
 | `SNAPSHOT` | Local-only; consensus sends `MSG_SNAPSHOT_TRIGGER` on the replicator's `snapshot_request` port | Durability captures this node's snapshot at its WAL high-water, as a rotation does. `OK` means the trigger is owed to durability, not that the snapshot has landed (one already in flight defers it). `UNSUPPORTED` where the graph does not wire `snapshot_request` |
 | `ADD_VOTER` / `REMOVE_VOTER` | Local-only envelope to consensus | Leader-only; queues a `CONFIG_CHANGE_OP_JOINT` entry so the transition itself travels through the log. A promotion must name an existing, caught-up learner, and only one transition may be in flight (see [membership](#membership-changes-and-joint-consensus)) |
 | `ADD_LEARNER` / `REMOVE_LEARNER` | Local-only envelope to consensus | Adds or drops a non-voting replica that receives the log but counts toward no quorum |
@@ -309,19 +322,20 @@ follower for `SNAPSHOT_REQUEST_HOLD` steps: the follower's read-backs
 pause while it stands, a successful ack releases it, and the hold
 expiring re-raises it, so an unreachable follower costs one routed
 manifest per hold rather than one per step. The request carries the
-leader's commit index, and durability ships a manifest no higher than
-it: a manifest marks the log position a rotation reached, which can run
-ahead of commit, and a follower adopts whatever index it installs as
-committed. A manifest at or below commit ships as it stands; one above
-it ships at the commit index, with the term the WAL holds for that
-entry, so the follower's log matching succeeds at the next append. The
-WAL answers that term from its entry-location ring while the index is
-in it and from its term-boundary table once it is not: the table holds
-the first index of each of the last `TERM_BOUNDARIES` terms, and a term
-changes only at an election, so a commit index any distance behind the
-append edge resolves. An index older than every boundary ships nothing
-and counts as `installs_unresolved` until commit moves. A snapshot
-carrying application state is at an applied index and needs no clamp. Every trigger passes the
+leader's term and commit index, and durability answers at that index: a
+follower adopts whatever index it installs as committed, while a
+manifest marks only the log position a rotation reached, which can run
+ahead of commit and later be rewritten. The frame names the term the WAL
+holds for the entry there, so the follower's log matching succeeds at the
+next append. The WAL answers that term from its entry-location ring while
+the index is in it and from its term-boundary table once it is not: the
+table holds the first index of each of the last `TERM_BOUNDARIES` terms,
+and a term changes only at an election, so a commit index any distance
+behind the append edge resolves. A log that starts after a snapshot has no
+entry there, and the snapshot's own term answers. Any other unknown term
+ships nothing and counts as `installs_unresolved` until commit moves. A
+snapshot carrying application state is at an applied index and needs no
+clamp. A snapshot is sent only in answer to a request, never pushed. Every trigger passes the
 retention-floor gate: a snapshot at index *n* implies compaction below
 *n*, so any registered consumer floor still below *n* defers the
 trigger.
@@ -390,11 +404,19 @@ commits (`modules/app/consensus/raft.rs`):
 - **`CONFIG_CHANGE_OP_LEARNER`** sets the learner set: replicas that
   receive the log and count toward no quorum. A replica named as a voter,
   current or joint, is never also a learner.
+- **`CONFIG_CHANGE_OP_FORCE`** records a [forced
+  reconfiguration](#forced-reconfiguration): its set becomes the voters,
+  with no joint phase and no learners, and a new cluster epoch opens. A
+  second one for the same epoch changes nothing.
 
 Under a multi-site map (`site_map`, `min_sites`) each of those
 majorities must also span `min_sites` sites — both configurations, in
 commit, durability, elections and ReadIndex alike
 ([multi_site.md](multi_site.md)).
+
+A membership, admin or timing entry is recognised by the bytes it starts
+with, so it always has a log entry to itself, whatever
+`proposal_batch_max` allows client writes.
 
 Every op's body carries the COMPLETE id set rather than a delta, so
 replaying an entry lands the configuration it names instead of applying
@@ -416,6 +438,35 @@ refused ([multi_site.md](multi_site.md)). There is no finalise window
 or rollback entry: the joint entry commits under both configurations
 and C_new follows it.
 
+### Forced reconfiguration
+
+When a majority of voters is lost for good, nothing the group can commit
+would let it go on: a change of voters needs the voters. `clustor
+force-group` does it from outside. On one stopped survivor it writes a
+metadata record that names that replica the only voter, at a term above any
+it knew, in the next **cluster epoch**. The replica then:
+
+1. leads alone and commits every entry its log holds, including any the old
+   group had not committed;
+2. appends a `CONFIG_CHANGE_OP_FORCE` entry as its first change, so that
+   whoever replays the log learns of it;
+3. takes new members as usual.
+
+Entries only the lost replicas held are gone, acknowledged or not. That is
+the price, and why a majority that can still be recovered should be.
+
+The cluster epoch keeps the two groups apart. Every raft record carries it
+and a receiver drops any but its own, so another replica of the old group
+that comes back, even with others enough for a majority, cannot mix with
+the new one. It can still lead its own old group, which is why its store
+must be wiped before it runs. With an empty log it joins the new epoch
+([wire](wire.md#raft-rpcs-0x010x0e)).
+
+`RAFT_CLUSTER_EPOCH` shows the epoch. `RAFT_EPOCH_REFUSED` and
+`REPL_EPOCH_REFUSED` count dropped records, and one that climbs means a
+replica from before is still running. The steps are in
+[operating](../guides/operating.md#a-majority-is-gone-for-good).
+
 ---
 
 ## Disk full
@@ -423,7 +474,7 @@ and C_new follows it.
 Compaction needs a snapshot and a snapshot needs disk, so a WAL that
 fills its disk cannot free it alone. The WAL keeps a **reserve** for
 this (`modules/app/durability/wal_reserve.rs`): a preallocated file,
-`<wal_dir>/p<NNNN>_reserve` (`<p>RSRV.WAL` at the FS root), made at boot
+`<wal_dir>/p<NNNN>_reserve` (`<pp>RSRV.WAL` at the FS root), made at boot
 and kept at `max(disk_reserve_bytes, 1 MiB, 2 × last snapshot body)`.
 
 When a segment write or a fixed-segment preallocation answers

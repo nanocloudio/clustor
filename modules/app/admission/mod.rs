@@ -7,8 +7,8 @@
 //!     publishes transitions and the strict-fallback signal.
 //!   - [`read_gate`]   — standing linearizable-read permits while the
 //!     cache is Fresh/Cached.
-//!   - [`flow`]        — dual-token PID admission controller driven by
-//!     replicator lag; publishes credits + envelope.
+//!   - [`flow`]        — the credit controller: moves the entry and byte
+//!     pools by the lag a leader reports, and publishes them.
 //!
 //! ## Dispatch table
 //!
@@ -21,9 +21,9 @@
 //!      latest-wins, one ladder evaluation, ≤1 transition emit.
 //!   2. `read_gate`   — standing permit from the freshest state.
 //!      Bound (`read_gate::step`): ≤1 permit emit.
-//!   3. `flow`        — lag drain, PID tick, credit emit. Bound
-//!      (`flow::step`): ≤8 lag frames latest-wins; PID + ≤1 credit
-//!      emit on the sample tick; two gauges on the metrics tick.
+//!   3. `flow`        — lag drain, controller sample, credit emit. Bound
+//!      (`flow::step`): ≤8 lag frames; one sample + ≤1 credit emit on
+//!      the sample tick; the gauges on the metrics tick.
 //!
 //! The dispatch table brackets every component step with `dev_micros`
 //! reads and publishes a per-component step-time histogram each
@@ -43,6 +43,12 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../common/chan_seam.rs"]
+pub mod chan_seam;
+#[path = "../../common/lag_shape.rs"]
+pub mod lag_shape;
+#[path = "../../common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/step_accounting.rs"]
 pub mod step_accounting;
 #[path = "../../common/types.rs"]
@@ -82,6 +88,15 @@ fluxor_rt::define_params! {
 
     6, grace_period_s, u16, 120
         => |s, d, len| { s.proof_cache.grace_period_ms = p_u16(d, len, 0, 120) as u64 * 1000; };
+
+    // The lag, in entries, intake is steered to: below it the pools grow
+    // back to their caps, above it they shrink towards their floors.
+    7, lag_target, u16, 1024
+        => |s, d, len| { s.flow.lag_target = u32::from(p_u16(d, len, 0, 1024)).max(1); };
+    // How often, in milliseconds, this module reports its metrics on the
+    // kernel telemetry ring. Costs nothing while nothing reads the ring.
+    8, metrics_interval_ms, u16, 5000
+        => |s, d, len| { s.ring.interval_ms = p_u16(d, len, 0, ring_metrics::INTERVAL_MS_DEFAULT); };
 }
 
 #[repr(C)]
@@ -95,6 +110,7 @@ struct ModuleState {
     /// dispatch table: [proof_cache, read_gate, flow].
     comp_step: [step_accounting::CompStepHist; 3],
     comp_step_last_ms: u64,
+    ring: ring_metrics::RingClock,
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
@@ -149,6 +165,7 @@ pub unsafe extern "C" fn module_new(
 
         s.comp_step = [step_accounting::CompStepHist::new(); 3];
         s.comp_step_last_ms = 0;
+        s.ring = ring_metrics::RingClock::new();
 
         set_defaults(s);
         if !params.is_null() && params_len >= 4 {
@@ -176,6 +193,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
         let now = dev_millis(sys);
+        // The read gate's standing permit is a level, re-sent every step,
+        // so it is not counted as work.
+        let work_before =
+            proof_cache::work_count(&s.proof_cache).wrapping_add(flow::work_count(&s.flow));
 
         // Dispatch table — see the module header for the ordering
         // contract.
@@ -209,6 +230,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             for (h, &id) in s.comp_step.iter().zip(COMP_IDS.iter()) {
                 h.emit(sys, s.flow.out_metrics, id, 0);
             }
+        }
+        if let Some(report) = s.ring.due(sys, now, 1) {
+            report.run(sys, 0, ring_metrics::NODE, &flow::samples(&mut s.flow, now));
+            for (i, hist) in s.comp_step.iter().enumerate() {
+                report.hist8(sys, flow::METRICS + i, hist.counts());
+            }
+        }
+        let work_after =
+            proof_cache::work_count(&s.proof_cache).wrapping_add(flow::work_count(&s.flow));
+        if work_after != work_before {
+            dev_report_step_effect(sys, step_effect::WORK_DONE);
         }
         StepReturn::Continue
     }

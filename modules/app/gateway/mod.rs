@@ -57,6 +57,10 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../common/chan_seam.rs"]
+pub mod chan_seam;
+#[path = "../../common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/step_accounting.rs"]
 pub mod step_accounting;
 #[path = "../../common/types.rs"]
@@ -93,7 +97,21 @@ fluxor_rt::define_params! {
     // clients.
     3, client_replies, u8, 1
         => |s, d, len| { s.surface.client_replies_unread = p_u8(d, len, 0, 1) == 0; };
+    // How often, in milliseconds, this module reports its metrics on the
+    // kernel telemetry ring. Costs nothing while nothing reads the ring.
+    4, metrics_interval_ms, u16, 5000
+        => |s, d, len| { s.ring.interval_ms = p_u16(d, len, 0, ring_metrics::INTERVAL_MS_DEFAULT); };
 }
+
+/// Compile-time bound on `ModuleState`, mostly its frame buffers.
+/// The kernel allocates module state from its declared size and no linker
+/// output shows it, so growth is caught here. A little above the actual
+/// size (14_824 B): fields fit, another table does not.
+const STATE_FOOTPRINT_BUDGET: usize = 16 * 1024;
+const _: () = assert!(
+    core::mem::size_of::<ModuleState>() <= STATE_FOOTPRINT_BUDGET,
+    "ModuleState exceeds STATE_FOOTPRINT_BUDGET",
+);
 
 #[repr(C)]
 struct ModuleState {
@@ -108,6 +126,7 @@ struct ModuleState {
     /// crossing components mid-section bills the section owner.
     comp_step: [step_accounting::CompStepHist; 3],
     comp_step_last_ms: u64,
+    ring: ring_metrics::RingClock,
 }
 
 // `applied` is read an envelope at a time whatever its size
@@ -181,6 +200,7 @@ pub unsafe extern "C" fn module_new(
 
         s.comp_step = [step_accounting::CompStepHist::new(); 3];
         s.comp_step_last_ms = 0;
+        s.ring = ring_metrics::RingClock::new();
 
         set_defaults(s);
         if !params.is_null() && params_len >= 4 {
@@ -332,26 +352,22 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             for (h, &id) in s.comp_step.iter().zip(COMP_IDS.iter()) {
                 h.emit(sys, s.throttle.out_metrics, id, 0);
             }
-            // The surface's counted losses: a count nobody can read is
-            // not counted loss.
             wire_channels::emit_metrics(
                 sys,
                 s.throttle.out_metrics,
                 wire::SOURCE_ID_SURFACE,
                 0,
-                &[
-                    (
-                        wire::metric_ids::SURFACE_RESPONSES_DROPPED,
-                        wire::METRIC_KIND_COUNTER,
-                        i64::from(surface::responses_dropped(&s.surface)),
-                    ),
-                    (
-                        wire::metric_ids::SURFACE_CLIENT_REPLIES_DISCARDED,
-                        wire::METRIC_KIND_COUNTER,
-                        i64::from(surface::client_replies_discarded(&s.surface)),
-                    ),
-                ],
+                &surface::samples(&s.surface),
             );
+        }
+
+        if let Some(report) = s.ring.due(sys, now, 1) {
+            let node = ring_metrics::NODE;
+            report.run(sys, 0, node, &throttle::samples(&s.throttle));
+            report.run(sys, throttle::METRICS, node, &surface::samples(&s.surface));
+            for (i, hist) in s.comp_step.iter().enumerate() {
+                report.hist8(sys, throttle::METRICS + surface::METRICS + i, hist.counts());
+            }
         }
 
         let work_after = surface::work_count(&s.surface)

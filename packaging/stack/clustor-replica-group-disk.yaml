@@ -1,0 +1,363 @@
+# clustor-replica-group-disk: one member of a Clustor replica group,
+# with its log on disk. The includer brings the state machine and the
+# transport; the stack is everything between them, wired:
+#
+#   commands ──▶ proposals ─▶ consensus ⇄ durability ─▶ committed ──▶ state machine
+#                                 ⇅                        snapshots ⇄ state machine
+#                            peer_router ⇅ net_in / net_out
+#
+# Each member is one include, in its own graph, with its own `self_id` and
+# the same peers.
+#
+# Posture. A write is acknowledged once a majority has it on disk, and a
+# member restarts from its own log: `consensus` runs `group_fsync` and
+# persists its term and vote, over the `disk` build of `durability`, which
+# syncs entries that arrive together as one batch. Keep `wal_dir` and
+# `meta_dir`, both on one storage, for as long as the member is.
+# `clustor-replica-group-volatile` is the same group with nothing on disk.
+# These settings are fixed together here and take no param, so a graph
+# cannot mix the postures.
+#
+# The state machine (`modules/common/committed_core.rs` is the core to build
+# it on, `example_consumer` the worked example):
+#
+#   committed      `MSG_COMMITTED_ENTRY`, every committed entry in order
+#   snapshot_ctl   capture requests, and images to install
+#   snapshot_body  the captured image
+#   install_ack    `MSG_APP_SNAPSHOT_INSTALLED` once an image is resident
+#
+# The last three go together: a member whose state machine cannot give or
+# take an image cannot be rebuilt once the log it needs has been compacted.
+#
+# Commands. `proposals` takes `MSG_CLIENT_PROPOSAL`; `proposals_tagged` the
+# same under a correlation id, which `assigned` answers with the entry's
+# index. `client_requests` / `client_responses` is the pair that proposes
+# and waits for the commit.
+# `rejected` is the gateway's refusals and `credits` its admission budget.
+# `leader` says who leads; `durable_horizon` how far the log is durable.
+#
+# Reads. `reads` asks for a linearizable read and `applied` grants it.
+#
+# One log. The group hosts partition 0 and no other: the snapshot ports'
+# frames name no partition, so they cannot serve a state machine over
+# several logs in one `durability`.
+#
+# Peers. `peer0`..`peer4` are the members' peer addresses (`host:port`) by
+# replica id; an id with no member keeps an empty address. Ids below
+# `voters` are the initial voters, and one at or above it is a learner slot.
+#
+# Transport. It is the includer's, and fails closed: `require_identity` is
+# `principal` unless set, so a peer binds only from a certificate naming
+# `principal_prefix` + its id, and a graph that wires the platform's sockets
+# straight to `net_in` / `net_out` elects nobody until it says
+# `require_identity: open`. For mutual TLS, put a `tls` server on
+# `net_in` / `net_out`, a `tls` client on `dial_in` / `dial_out` and both
+# their `peer_identity` ports on `peer_identity`, as
+# `clustor-directory-group` does.
+#
+# Operating. `admin_in` takes PRE-AUTHORIZED `MSG_ADMIN_COMMAND`s and
+# `admin_out` answers them: whatever is wired there may change the
+# membership, so it carries its own admission in front. `diag_in` /
+# `diag_out` is the HTTP surface (`/readyz`, `/why`, `/status`, `/metrics`,
+# `/propose`, `/admin/<op>`) for a wave `http` module of the includer's;
+# its admin is refused unless `default_role` is 1. `metrics` takes the
+# state machine's own samples.
+stack: clustor-replica-group-disk
+version: 0.1.0
+description: >-
+  One member of a Clustor replica group with its log on disk, for the
+  includer's own state machine: proposals in, committed entries and
+  snapshots out, over the includer's transport.
+
+params:
+  self_id:
+    type: integer
+    required: true
+    example: 0
+    min: 0
+    max: 4
+    description: This member's replica id (0..4)
+  voters:
+    type: integer
+    default: 3
+    min: 1
+    max: 5
+    description: >-
+      The initial voters: replica ids 0 .. voters-1. A member at or above it
+      is a learner slot.
+  listen_port:
+    type: integer
+    required: true
+    min: 1
+    max: 65535
+    example: 18790
+    description: This member's peer listener
+  peer0:
+    type: string
+    default: ""
+    description: Replica 0's peer address, host:port (empty, no member)
+  peer1:
+    type: string
+    default: ""
+    description: Replica 1's peer address, host:port (empty, no member)
+  peer2:
+    type: string
+    default: ""
+    description: Replica 2's peer address, host:port (empty, no member)
+  peer3:
+    type: string
+    default: ""
+    description: Replica 3's peer address, host:port (empty, no member)
+  peer4:
+    type: string
+    default: ""
+    description: Replica 4's peer address, host:port (empty, no member)
+  require_identity:
+    type: string
+    default: principal
+    description: >-
+      What binds a peer to a replica id: `principal` (its certificate names
+      it) or `open` (its word is taken; a network nobody else can reach)
+  principal_prefix:
+    type: string
+    default: ""
+    example: "spiffe://cluster.example/tenant/peers/device/replica-"
+    description: Under `principal`, what a replica's id completes (prefix + id)
+  heartbeat_interval_ms:
+    type: integer
+    default: 150
+    min: 10
+    max: 10000
+    description: How often the leader is heard from
+  election_timeout_ms:
+    type: integer
+    default: 1000
+    min: 50
+    max: 60000
+    description: How long a member waits for a leader before it stands
+  wal_dir:
+    type: string
+    default: wal
+    description: >-
+      The directory the WAL's segments and snapshots live in (absolute, or
+      relative to the working directory); up to 128 bytes, no `..`.
+  meta_dir:
+    type: string
+    default: raft
+    description: The election metadata's directory, on the same storage as `wal_dir`
+  default_role:
+    type: integer
+    default: 0
+    min: 0
+    max: 1
+    description: >-
+      The role an HTTP admin command runs as: 0 observer (refused), 1
+      operator (anyone who can reach `diag_in` administers the group)
+  kernel_steps:
+    type: integer
+    default: 0
+    min: 0
+    max: 1
+    description: >-
+      1 exports the kernel's step times too. It takes the node's `monitor`
+      grant, which a workload may not hold.
+
+exports:
+  committed: consensus.committed_entries
+  snapshot_ctl: durability.app_snapshot_ctl
+  snapshot_body: durability.app_snapshot_body
+  install_ack: durability.app_install_ack
+  retention_floor: durability.retention_floor
+  proposals: consensus.proposals
+  proposals_tagged: consensus.proposals_tagged
+  assigned: consensus.proposal_assigned
+  client_requests: gateway.client_requests
+  client_responses: gateway.client_responses
+  rejected: gateway.rejected
+  credits: admission.credits
+  leader: consensus.leader_state
+  durable_horizon: consensus.durable_horizon
+  reads: consensus.read
+  applied: consensus.applied
+  net_in: peer_router.net_in
+  net_out: peer_router.net_out
+  dial_in: peer_router.dial_in
+  dial_out: peer_router.dial_out
+  peer_identity: peer_router.tls_identity
+  admin_in: operations.admin_requests
+  admin_out: operations.admin_answers
+  diag_in: operations.request_in
+  diag_out: operations.response_out
+  metrics: operations.ingest
+
+modules:
+  - name: peer_router
+    params:
+      self_id: ${param:self_id}
+      peer_count: 5
+      listen_port: ${param:listen_port}
+      peer0: ${param:peer0}
+      peer1: ${param:peer1}
+      peer2: ${param:peer2}
+      peer3: ${param:peer3}
+      peer4: ${param:peer4}
+      require_identity: ${param:require_identity}
+      principal_prefix: ${param:principal_prefix}
+      voters: ${param:voters}
+      partitions: 1
+  - name: gateway
+    params:
+      self_id: ${param:self_id}
+  - name: consensus
+    params:
+      self_id: ${param:self_id}
+      voter_count: ${param:voters}
+      peer_count: ${param:voters}
+      heartbeat_interval_ms: ${param:heartbeat_interval_ms}
+      election_timeout_ms: ${param:election_timeout_ms}
+      durability_mode: group_fsync
+      persist_meta: fs
+      meta_dir: ${param:meta_dir}
+  - name: durability
+    variant: disk
+    params:
+      self_id: ${param:self_id}
+      voter_count: ${param:voters}
+      fsync_mode: 1
+      wal_dir: ${param:wal_dir}
+  - name: control_plane
+  - name: admission
+  - name: operations
+    params:
+      default_role: ${param:default_role}
+      kernel_steps: ${param:kernel_steps}
+
+wiring:
+  # peer_router → the group. A learner slot whose principal binds is added
+  # by the router itself.
+  - from: peer_router.peer_rx
+    to: consensus.ack
+    buffer_bytes: 16384
+  - from: peer_router.raft_rpc
+    to: consensus.rpc
+    buffer_bytes: 16384
+  - from: peer_router.cleartext
+    to: gateway.requests
+  - from: peer_router.learner_admin
+    to: operations.admin_requests
+  - from: gateway.admin_req
+    to: operations.admin_req
+  - from: gateway.responses
+    to: peer_router.client_resp
+
+  # Proposals: the gateway's beside the includer's, frame-atomic fan-in.
+  - from: gateway.proposals_tagged
+    to: consensus.proposals_tagged
+  - from: consensus.proposal_assigned
+    to: gateway.proposal_assigned
+  - from: consensus.leader_state
+    to: gateway.leader_state
+  - from: admission.credits
+    to: gateway.credit_supply
+
+  # HTTP `/propose`, answered when the entry commits.
+  - from: operations.proposal
+    to: gateway.proposals
+    rate: transaction
+  - from: consensus.proposal_assigned
+    to: operations.proposal_assigned
+  - from: gateway.rejected
+    to: operations.proposal_rejected
+    rate: transaction
+  - from: consensus.applied
+    to: operations.applied
+    rate: transaction
+
+  # Replication.
+  - from: consensus.net_out
+    to: peer_router.repl_tx
+    buffer_bytes: 16384
+  - from: consensus.rpc_out
+    to: peer_router.peer_tx
+    buffer_bytes: 16384
+  - from: consensus.lag_signal
+    to: admission.lag
+
+  # Persistence.
+  - from: consensus.log_append
+    to: durability.entries
+  - from: durability.replay_complete
+    to: consensus.wal_replay_complete
+    rate: transaction
+    buffer_bytes: 16384
+  - from: consensus.log_maintenance
+    to: durability.compact_before
+  - from: durability.flushed
+    to: consensus.wal_flushed
+  - from: consensus.cross_durability_ack
+    to: durability.ack
+  - from: durability.quorum_durable
+    to: consensus.durable
+
+  # Entries no longer in memory: apply's gaps and a follower catching up.
+  - from: consensus.entry_request
+    to: durability.entry_request
+    buffer_bytes: 8192
+  - from: durability.entry_reply
+    to: consensus.entry_reply
+    buffer_bytes: 8192
+
+  # Reads.
+  - from: gateway.reads
+    to: consensus.read
+  - from: consensus.applied
+    to: gateway.applied
+  - from: admission.permits
+    to: consensus.read_permits
+
+  # Snapshots. The last edge is the on-demand install: without it a
+  # follower behind the compaction floor is never recovered.
+  - from: durability.export_chunks
+    to: consensus.snapshot_rx
+  - from: consensus.snapshot_import
+    to: durability.import_chunks
+  - from: durability.manifest_auth
+    to: peer_router.peer_tx
+  - from: durability.installed_local
+    to: consensus.snapshot_installed
+  - from: consensus.snapshot_request
+    to: durability.install_request
+
+  # Control plane.
+  - from: control_plane.proof
+    to: admission.proof
+  - from: control_plane.routing
+    to: gateway.placement
+  - from: admission.cache_state
+    to: consensus.cp_state
+  - from: admission.strict_fallback
+    to: consensus.cp_state
+
+  # Admin.
+  - from: operations.denied
+    to: gateway.admin_responses
+  - from: operations.raft_commands
+    to: consensus.admin_proposals
+  - from: consensus.admin_applied
+    to: operations.admin_applied
+  - from: operations.responses
+    to: gateway.admin_responses
+  - from: operations.raft_proposal
+    to: consensus.proposals
+
+  # Telemetry.
+  - from: consensus.metrics
+    to: operations.ingest
+  - from: durability.metrics
+    to: operations.ingest
+  - from: admission.metrics
+    to: operations.ingest
+  - from: peer_router.metrics
+    to: operations.ingest
+  - from: gateway.metrics
+    to: operations.ingest

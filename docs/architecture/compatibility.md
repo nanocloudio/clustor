@@ -16,9 +16,72 @@ in a cluster run the same build, and the module ABI is digest-pinned
 through fluxor epochs: `fluxor.toml` declares
 `[required] fluxor = { abi = 1 }`, and the toolchain refuses to load
 modules whose ABI digest disagrees with the runtime. There is no
-cross-version
-negotiation, no feature-gate handshake, and no wire-extension
-mechanism.
+cross-version negotiation and no wire-extension mechanism; what there
+is, is a check that the builds really are the same.
+
+### The surface digest
+
+`modules/common/surface.rs` pins `CLUSTOR_SURFACE_DIGEST`, the SHA-256
+of clustor's contract surface: every public constant of `wire`,
+`wal_frame`, `replica_facade`, `sealed_record`, `committed_core`, `registry`, `dedup_core` and `proposer_core`, the raft meta and
+snapshot-pointer layout constants, and a token hash of each codec and
+on-disk name builder. `tests/surface_digest.rs` generates that stream
+from the sources and checks it against the labelled
+`modules/common/surface.lock`, so a change to any contract item fails
+the build, naming the item, until the lock and pin are regenerated
+(`CLUSTOR_SURFACE_REGEN=1 cargo test --test surface_digest`) and
+committed with the change. Comments and formatting do not move it.
+
+Two places use it:
+
+- **Peer links.** Once a link to replica N is bound (after its TLS
+  identity, under the pinned policy), each end sends its digest as one
+  `MSG_PEER_SURFACE` record: the dialler first, the acceptor in answer
+  to it, so nothing ever rides behind the acceptor's identity reply
+  (a dialler still waiting on its TLS report must refuse a claim with
+  frames behind it). Until the peer's digest has arrived and
+  equals ours, the link carries no raft record in either direction:
+  inbound ones are dropped whole, outbound ones are not sent. A digest
+  that differs, or a malformed record, refuses the link for its life,
+  logs `[pr] peer surface differs; link refused p=N` and counts on the
+  `[pr] id` line (`surface_refused=`) and as `PEER_SURFACE_REFUSED`. A
+  peer that sends nothing, an older build, is never admitted. A new
+  link starts the check again, so a node replaced with the right build
+  rejoins on its next dial. Mixed-build clusters therefore fail closed,
+  as unreachable peers, rather than misparsing each other.
+- **Consumers.** A sibling built against `clustor-common` can pin the
+  digest it was written against and assert it at build time, so a
+  clustor change to the surface it uses is a compile error there, not
+  a runtime surprise.
+
+### The store markers
+
+Records on disk are found by name, so a build that renamed them would
+leave an older build finding nothing and starting fresh on a full
+store: a raft node that forgets its vote, a WAL that appends over its
+log. Each store directory therefore holds a marker whose name never
+changes (`modules/common/store_marker.rs`):
+durability's `<wal_dir>/wal.store` and consensus's
+`<meta_dir>/meta.store` (`WAL.STO` / `META.STO` at the FS root). The
+record is in [formats.md](formats.md#store-markers).
+Before either module touches anything else in its directory:
+
+- A marker of this build's format id lets boot go on.
+- A marker whose CRC verifies but whose magic, id or reserved bytes do
+  not refuses the store. Durability logs `[store] REFUSED: another
+  build wrote this store, format id=N` and starts no slot; raft logs
+  `[raft] meta refused p=… reason=5`. The node is never ready.
+- A torn or damaged marker (1 to 15 bytes, or a failing CRC) refuses
+  the same way (`[store] REFUSED: the store marker is damaged`, raft
+  `reason=6`). The marker is written once, when the store is created,
+  so this is a creation cut short or media damage. The store's other
+  records are this build's, and deleting the marker by hand lets the
+  next boot write it again.
+- A marker proved absent (`NOT_FOUND`, and only that) means a new store,
+  and is created and made durable, name included. An empty marker
+  (created, never written) counts as absent.
+- Any other answer proves nothing and holds the boot, asked again each
+  step (`[store] marker check held`).
 
 Every message uses a 3-byte envelope `[msg_type:u8][len:u16 LE]`
 followed by the payload, so the maximum payload is 0xFFFF bytes.

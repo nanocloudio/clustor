@@ -516,6 +516,26 @@ the same way (the `clustor-directory` stack takes both params). Keep
 both on the same storage: a log that outlives the term and vote it was
 written under lets a restarted replica vote twice in one term.
 
+### Stopping a node
+
+Stop a node with SIGTERM or Ctrl-C. fluxor drains the graph before it
+exits. Durability stops taking entries and finishes what it has in
+flight: the staged batch is written, fsynced and acknowledged, and any
+truncation, segment rotation or floor-sidecar write is completed. Then it
+logs `[durability] drained`. Consensus waits until no vote or candidacy
+is still waiting on its durable record, then logs `[consensus] drained`.
+A restart replays a tail of whole frames whose high-water is the last
+acknowledged index. Entries still queued for durability at the stop were
+never acknowledged and are not on disk.
+
+A second signal from the same sender, or the drain deadline passing,
+stops at once, as SIGKILL does. That is a crash: an entry acknowledged
+before it is still on disk, but a staged batch is lost and the tail may
+end in a torn frame, which replay discards.
+
+Restarting a whole group, replacing a node and troubleshooting are in
+[operating](operating.md).
+
 ## Reading the graph
 
 The embedded configs are the canonical graph definitions: the module
@@ -529,6 +549,20 @@ the wiring below it is the substrate's actual topology.
 [architecture/modules.md](../architecture/modules.md) explains each
 edge group.
 
+Some edges are required: a graph that leaves one out still builds,
+but fails at boot or leaves a liveness hole. Each consensus/durability
+pair needs the WAL replay handoff and the entry refetch pair. A
+multi-voter pair also needs `consensus.snapshot_request ->
+durability.install_request`, or a follower that falls behind the
+leader's retention is never recovered. A multi-voter disk pair that is
+not `relaxed` also needs the cross-node durability pair. Durability's
+three app snapshot edges go all together or not at all, and a session
+directory beside a durability needs them. The init posture rules
+(`persist_meta`, `skip_replay`, `root_path`) also apply.
+`tests/config_check.rs` checks every shipped graph and stack against
+these rules. To check a graph of your own, add it under `configs/`
+and run `cargo test --test config_check`.
+
 ## The diagnostic HTTP surface
 
 Each node's `operations` module serves, on `__HTTP_PORT__`:
@@ -536,12 +570,18 @@ Each node's `operations` module serves, on `__HTTP_PORT__`:
 | Route              | Behaviour |
 |--------------------|-----------|
 | `GET /readyz`      | 200 when ready, 503 otherwise; one-byte body |
+| `GET /status`      | text: role, term, indexes, members and follower lag, one line per partition |
 | `GET /why`         | three bytes: version (2), timing-pause reason, raft hold reason |
 | `GET /metrics`     | binary metrics export (see [architecture/observability.md](../architecture/observability.md)) |
 | `POST /propose`    | submits the body (≤ 1 KiB) as a replicated entry; answers `committed` when applied, 503 on timeout or reject |
 | `POST /admin/<op>` | admin commands (`freeze`, `thaw`, …); see [architecture/modules.md](../architecture/modules.md) |
 
-HTTP admin is admitted as the `default_role` (operator by default)
-because HTTP carries no peer identity. Deployments that must not
-accept HTTP admin set an observer `default_role` or select the
-`headless` variant of `operations`; the templates note this too.
+HTTP admin is judged as the `default_role` because HTTP carries no
+peer identity. `default_role` is observer unless a graph sets it, so
+HTTP admin is refused 403 by default. The test templates
+(`single.yaml`, `multi-3node.yaml`, the `single-throughput*` set,
+`multi-3node-volatile.yaml`, `single-pi5-throughput.yaml`) opt in with
+`default_role: 1` (operator), and `operations` then logs
+`[rbac] WARN default_role=operator: admin is unauthenticated` at boot.
+A deployment leaves it unset, pins operator keys for wire admin, or
+selects the `headless` variant of `operations`.

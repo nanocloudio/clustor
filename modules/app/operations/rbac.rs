@@ -46,9 +46,14 @@
 //! - **HTTP** (delivered by the [`http`](super::http) component, ids
 //!   minted by the HTTP listener) — the binding table is never
 //!   consulted; HTTP callers carry no peer identity and always
-//!   evaluate as `default_role`. A deployment that must not accept
-//!   HTTP admin sets `default_role` to observer or ships the
-//!   `headless` variant.
+//!   evaluate as `default_role`.
+//!
+//! `default_role` is observer unless a graph sets it: an observer is
+//! refused every admin command, so HTTP admin, and wire admin with
+//! identity unwired, fail closed. A graph that wants either sets
+//! `default_role: 1` (operator) explicitly, a visible opt-in, and the
+//! composite logs `[rbac] WARN default_role=operator` at boot whenever
+//! that leaves admin unauthenticated.
 //!
 //! Per-step budget: 8 identity envelopes + 4 wire commands, plus at
 //! most 4 HTTP-origin evaluations delivered by `http` (bounded by its
@@ -159,13 +164,23 @@ pub struct Rbac {
     msg_buf: [u8; 1024],
 }
 
+/// Whether `default_role` grants operator to a caller no identity
+/// vouches for: every HTTP-origin command, and wire commands when no
+/// `identity` input is wired. Such a graph has an unauthenticated
+/// operator surface; the composite warns at boot.
+pub fn unauthenticated_operator(r: &Rbac, http_wired: bool) -> bool {
+    let operator = r.default_role & (ROLE_OPERATOR | ROLE_BREAKGLASS) != 0;
+    let wire_unvouched = r.in_requests >= 0 && r.in_identity < 0;
+    operator && (http_wired || wire_unvouched)
+}
+
 pub unsafe fn init(r: &mut Rbac) {
     r.in_requests = -1;
     r.in_identity = -1;
     r.out_denied = -1;
     r.out_audit = -1;
     r.out_authorized = -1;
-    r.default_role = ROLE_OPERATOR;
+    r.default_role = ROLE_OBSERVER;
     r.admin_prefix = [0u8; SVID_PREFIX_MAX];
     r.admin_prefix_len = 0;
     r.observer_prefix = [0u8; SVID_PREFIX_MAX];

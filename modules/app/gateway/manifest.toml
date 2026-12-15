@@ -123,8 +123,10 @@ name = "proposals_tagged"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 8192
-# Envelope (3) + correlation id (8) + client record (up to 2037).
-max_record = 2048
+# Envelope (3) + `[correlation_id:u64][body]`, which the codec caps at
+# `wal_frame::MAX_ENTRY_BODY` (2048) whole: 2051. Held to the codec by
+# `tests/consumer_limits.rs`.
+max_record = 2051
 rate_class_max = "transaction"
 
 [[ports]]
@@ -137,7 +139,9 @@ name = "reads"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 8192
-max_record = 2048
+# Envelope (3) + `[correlation_id:u64][body]`, capped at
+# `wal_frame::MAX_ENTRY_BODY` whole, as on `proposals_tagged`: 2051.
+max_record = 2051
 rate_class_max = "transaction"
 
 [[ports]]
@@ -162,8 +166,21 @@ rate_class_default = "transaction"
 max_record = 256
 
 [observability]
-# Admission counters from the throttle component, and the surface's
-# counted losses: responses dropped while the retry slot was held, and
-# replies discarded because their `client_requests` producers read none.
-# Surface/codec flow itself is published on data ports, not telemetry.
-metrics = ["requests_admitted", "requests_rejected", "responses_dropped", "client_replies_discarded"]
+# On the kernel telemetry ring (`modules/common/ring_metrics.rs`): an id is a
+# position in this list, which is each component's `samples()` in turn.
+# `tests/ring_manifest.rs` holds the two to each other.
+metrics = [
+  # throttle
+  "throttle_admitted", "throttle_rejected",
+  # surface: counted losses — responses dropped while the retry slot was
+  # held, replies discarded because their producers read none
+  "surface_responses_dropped", "surface_client_replies_discarded",
+  # step time of each component, µs
+  "step_surface_us", "step_codec_us", "step_throttle_us",
+]
+# What a reader needs beyond the name: kind, dimensions, histogram bounds.
+instrument = [
+  { name = "step_surface_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
+  { name = "step_codec_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
+  { name = "step_throttle_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
+]

@@ -31,7 +31,7 @@ absent so that "absent here is a bug" stays a checkable claim:
   registered symbol is the row; the derivation belongs in its Reason.
   Current cases: `PENDING_BODY_CAP`, `PROPOSAL_BATCH_CAP`,
   `MEMORY_ENTRY_BODY_CAP`, `PROPOSAL_BUF` and `MSG_BUF` are each
-  `wal_frame::MAX_ENTRY_BODY`, and `CARRY_MAX` is that plus a frame
+  `wal_frame::MAX_ENTRY_BODY`, and `DEMUX_BUF` is that plus a frame
   header; `CMD_MAX` derives from `ENV_BUF`, `EXPORT_BUDGET` and
   `METRICS_CACHE` from `SAFE_EXPORT_MAX` (via the named
   `METRICS_CACHE_SLACK` delta, kept so the cap has one source rather
@@ -70,13 +70,13 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | Snapshot chunk per channel frame | `MAX_CHUNK_BODY` | modules/app/durability/snapshot.rs | 4096 | Wire pacing: one install-transfer chunk per frame; totals are unbounded because the stream is chunked. |
 | Retention-floor table (distinct kpg ids) | `RETENTION_FLOOR_SLOTS` | modules/app/durability/wal.rs | 64 | Fail-closed: the compile-time ceiling of the table; the `floor_slots` param (default `FLOOR_SLOTS_DEFAULT` = 32) picks how many are used. A floor arriving for a kpg the table cannot hold sets the overflow latch, and while it is set the lowest floor answers 0, so compaction retires nothing. Evicting a slot instead would widen the compaction window past a live floor. The latch clears itself once a whole `floor_republish_ms` passes with no floor going unrecorded; publishers release floors with `u64::MAX` (`FLOOR_RELEASE`). |
 | Floor republish period default | `FLOOR_REPUBLISH_MS_DEFAULT` | modules/app/durability/wal.rs | — | Semantic; typed value 5000 (`u16`, ms). Default of `floor_republish_ms`, the period within which every floor publisher re-sends its floor; an overflowed table settles after one such period with nothing unrecorded. |
-| Command body through the replica facade | `MAX_COMMAND_BYTES` | modules/common/replica_facade.rs | 4096 | Policy: clustor orders metadata, not bulk; larger bodies are refused with `ProposeError::CommandTooLarge` (see interaction note below). |
+| Command body through the replica facade | `MAX_COMMAND_BYTES` | modules/common/replica_facade.rs | 2048 | Policy: clustor orders metadata, not bulk; larger bodies are refused with `ProposeError::CommandTooLarge`. It is `MAX_ENTRY_BODY` by definition, so the facade and raft refuse the same bodies (see interaction note below). |
 | WAL entry body | `MAX_ENTRY_BODY` | modules/common/wal_frame.rs | 2048 | Frame contract: an oversize AppendEntries entry is refused as structurally invalid, and replay treats a larger length as a torn frame. |
 | Channel envelope payload | `MAX_PAYLOAD` | modules/common/wire.rs | — | The envelope's u16 length field caps payloads at 0xFFFF; every encoder refuses rather than truncates. |
 | Replicas per partition | `MAX_NODES` | modules/common/types.rs | 7 | Topology policy: `voter_count` is clamped at init and higher replica ids are dropped. |
 | Partition Raft Groups per `consensus` instance | `K_MAX` | modules/app/consensus/mod.rs | 64 | Capacity: compile-time slot array bound. Hosting K groups in one instance keeps the graph's edge count independent of K; the live count comes from the `partitions` param, clamped to `1..=K_MAX` and held in `active_slots`. A graph asking for more gets the ceiling rather than a silent misroute. Slot state is allocated at `K_MAX` whatever `active_slots` is, so the module-state cost is paid unconditionally and is what bounds this number, not the port budget. |
 | Partition Raft Groups per `durability` instance | `K_MAX` | modules/app/durability/mod.rs | 64 | Capacity: mirrors the `consensus` ceiling, and must — a K>1 engine wired to K separate durability instances multiplies edges just the same. Each slot carries a full `wal::Wal`, so `WAL_FOOTPRINT_BUDGET` is a PER-SLOT figure and the module's state is K multiples of it. |
-| Partition ids a root-layout store names | `ROOT_LAYOUT_PARTITIONS` | modules/common/types.rs | 16 | Semantic: `root_path = 1` names files by one hex digit of partition id, so ids 16 and above would collide with 0..15. Refused at construction (a hosted range reaching past 15) and at runtime activation (logged, counted in `slot_activations_refused`), never a collision. The directory layout (`root_path = 0`) names four hex digits and is unbounded here. Widening the root names is a format change scheduled with the store-name unification (`rfc_upgrade_compat.md` §6 F3). |
+| Partition ids a root-layout store names | `ROOT_LAYOUT_PARTITIONS` | modules/common/types.rs | 256 | Semantic: `root_path = 1` names files by two hex digits of partition id, so ids 256 and above would collide with 0..255. Refused at construction (a hosted range reaching past 255) and at runtime activation (logged, counted in `slot_activations_refused`), never a collision. The directory layout (`root_path = 0`) names four hex digits and is unbounded here. |
 | Queued frames per slot inbox | `INBOX_DEPTH` | modules/common/frame_inbox.rs | 16 | Backpressure, not loss: the demux holds an unplaceable frame in its per-channel `carry` and stops draining that channel until the inbox has room, so pressure propagates upstream instead of dropping a frame. Components drain up to 16 frames per step, so a full inbox is one step's work. |
 | Per-module frame arena | `ARENA_BYTES` | modules/app/consensus/mod.rs | — | Capacity; typed value 262144 (`256 * 1024`, `u32`). Backs the per-slot inboxes so queued frames cost heap in proportion to what is actually in flight, rather than `K * INBOX_DEPTH * MAX_FRAME` of fixed module state. Exhaustion is backpressure — the demux keeps holding the frame and retries — and is counted in `arena_exhausted`. Without the arena export the kernel grants no heap and every push fails closed. |
 | Per-module frame arena | `ARENA_BYTES` | modules/app/durability/mod.rs | — | Capacity; typed value 262144. Same role and exhaustion contract as the `consensus` arena. |
@@ -99,8 +99,8 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | WAL-unacknowledged entries | `MAX_WAL_UNACKED` | modules/app/consensus/raft.rs | — | Typed value 256. Raft stops admission when the WAL falls behind; a stalled WAL becomes backpressure rather than unbounded divergence. |
 | Pending WAL requests in replicator | `MAX_PENDING_WAL_REQS` | modules/app/consensus/replicator.rs | 16 | Backpressures further work while WAL request/reply state is occupied. |
 | Catch-up resend window | `CATCHUP_WINDOW` | modules/app/consensus/replicator.rs | — | Pacing; typed value 8 entries. What a NACK re-ships to a lagging peer in one round: enough to keep its stream pipelined while the leader appends hundreds a second (one entry per round trip never caught up), bounded so a NACK never re-ships the whole tail. Past it the peer NACKs again and is fed the next window. |
-| Configuration entries above the base | `CFG_LOG` | modules/common/wire.rs | 16 | Shape: Raft takes one membership change at a time, so all but the newest one or two are committed; when the list is full the oldest is folded into the configuration base. Nothing is refused. |
-| Shard-ownership override map | `SHARD_MAP_MAX_ENTRIES` | modules/common/wire.rs | 256 | Wire contract: the producer never emits a larger map, because a consumer that dropped the tail would resolve those shards to their baseline owner while other nodes used the override — split ownership. Quantum's `edge_routing_core::MAX_SHARD_OVERRIDES` is sized to match. |
+| Configuration entries above the base | `CFG_LOG` | modules/common/wire_config.rs | 16 | Shape: Raft takes one membership change at a time, so all but the newest one or two are committed; when the list is full the oldest is folded into the configuration base. Nothing is refused. |
+| Shard-ownership override map | `SHARD_MAP_MAX_ENTRIES` | modules/common/wire_shards.rs | 256 | Wire contract: the producer never emits a larger map, because a consumer that dropped the tail would resolve those shards to their baseline owner while other nodes used the override — split ownership. Quantum's `edge_routing_core::MAX_SHARD_OVERRIDES` is sized to match. |
 | ReadIndex seam queue | `PROBE_QUEUE_SLOTS` | modules/app/consensus/seam.rs | 8 | Pacing, lossless: the E7 request and E8 reply queues between apply and Raft. Apply takes a read off its channel only when its probe fits E7 and a pending slot is free, so a full queue is backpressure to the reader, never a read served at a submission-time horizon. A reply that finds E8 full waits in Raft's reply backlog and moves in at the next step. |
 | ReadIndex replies Raft may owe apply | `PROBE_REPLIES_OWED_MAX` | modules/app/consensus/raft.rs | — | Typed value `2 * MAX_INFLIGHT_PROBES` (64): local probe slots plus forwarded reads plus queued and backlogged replies. Raft takes no further read off E7 while this many are owed, which is what keeps the reply backlog (this size) from ever overflowing: every read it took gets its confirmation or refusal, none is dropped into the 5 s timeout. |
 | Client correlation ids in flight | `CORR_RING` | modules/app/gateway/codec.rs | 64 | Lossy capacity: correlation ids held between proposal submission and commit. Overflow evicts the oldest entry; that client's response is then dropped and counted. Fail-open by design — a dropped response never becomes a misrouted one. |
@@ -112,6 +112,7 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | Conflict-repair truncation hold | `TRUNCATE_HOLD_TIMEOUTS` | modules/app/consensus/raft.rs | — | Semantic; typed value 3 (election timeouts). While held, the node NACKs every AppendEntries, refuses candidacy and suspends the no-op. A WAL that never answers — latched failure, unopenable segment, only one direction of the pair wired — would otherwise take the node out of replication permanently, so the request is abandoned at this bound. Wide enough that ordinary fsync latency and a re-sent request never reach it. |
 | Non-voter auto-promotion lag | `VOTING_LAG_THRESHOLD` | modules/app/consensus/replicator.rs | — | Semantic; typed value 64 entries. How far behind a non-voting peer may be before it promotes to voting, which is when its `match_index` starts counting toward quorum. Smaller completes a joint transition sooner; larger biases toward "the new voter is genuinely caught up". |
 | Cached small HTTP envelopes | `ENVELOPE_CACHE` | modules/app/operations/http.rs | 1024 | Shape: bounds the cached `/readyz` and `/why` envelopes, which carry a single status byte. |
+| `/status` text | `STATUS_MAX` | modules/app/operations/http.rs | 4096 | Shape: one line per partition, rendered on request. A node whose partitions do not fit (about twenty ordinary lines) ends the text with `truncated=1`; `/readyz` still answers for them all. |
 | Snapshot verify read granularity | `SNAP_VERIFY_CHUNK` | modules/app/durability/snapshot.rs | 1024 | Shape: read granularity for the finalise-time CRC pass and the boot-time integrity check. A stack buffer, not module state — snapshot bodies are streamed, never held whole. |
 | Session-directory snapshot chunk | `SNAP_CHUNK` | modules/app/session_directory/mod.rs | 1024 | Shape: export chunk body. The image streams one record per live slot per namespace (~300 bytes a session, ~230 a flow, ~1.2 KiB a VIP binding) plus the timing section, so an idle rig exports in one chunk and a profile-sized export spans steps; the staging buffer is one chunk plus one unit, independent of the profile. |
 | Peer authority | `PEER_AUTHORITY_MAX` | modules/app/peer_router/mod.rs | 64 | Shape: the longest `host[:port]` a `peerN` parameter carries. A 63-byte DNS label with a port fits, which is the longest single label the wire allows; a longer value leaves that peer unconfigured rather than truncated, because a prefix of a name is a different host. One buffer per peer in module state, so the cost is `MAX_NODES × 64` B. |
@@ -124,7 +125,7 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | Disk-full snapshot re-trigger | `TRIGGER_MS` | modules/app/durability/wal_reserve.rs | — | Semantic; typed value 1000 (`u64`, ms). While the disk is full no rotation comes to fire a snapshot, and one trigger can be deferred, so it is re-fired on this cadence. |
 | Reserve creation retry | `RETRY_MS` | modules/app/durability/wal_reserve.rs | — | Semantic; typed value 1000 (`u64`, ms). Pause after a failed reserve creation (`NO_SPACE` included). |
 | Disk-full signal re-send | `NO_SPACE_RESEND_MS` | modules/app/durability/wal.rs | — | Semantic; typed value 1000 (`u64`, ms). `MSG_WAL_NO_SPACE` is sent on every change and re-sent on this cadence while full, since one frame can be lost across the bridge. |
-| WAL replay segment-gap tolerance | `REPLAY_GAP_TOLERANCE` | modules/app/durability/wal.rs | — | Semantic; typed value 16. Consecutive missing segment sequence numbers replay probes before declaring the log ended, which bounds startup cost on an empty WAL. It covers INTERIOR gaps left by compaction. The leading-gap case — a long-lived log whose first surviving segment sits far past seq 1 — is not left to this budget: replay consults the persisted floor sidecar once per pass and starts from it, because exhausting the miss budget before reaching the survivors would orphan the whole durable log. |
+| WAL replay segment-gap tolerance | `REPLAY_GAP_TOLERANCE` | modules/common/wal_walk.rs | — | Semantic; typed value 16. Consecutive missing segment sequence numbers replay probes before declaring the log ended, which bounds startup cost on an empty WAL. It covers INTERIOR gaps left by compaction. The leading-gap case — a long-lived log whose first surviving segment sits far past seq 1 — is not left to this budget: replay consults the persisted floor sidecar once per pass and starts from it, because exhausting the miss budget before reaching the survivors would orphan the whole durable log. |
 | App-snapshot capture wait | `APP_CAPTURE_TIMEOUT_TICKS` | modules/app/durability/snapshot.rs | — | Semantic; typed value 2000 (~2 s at the rig's 1 ms tick). On expiry the capture is abandoned and counted in `app_captures_timed_out`, so a wedged app costs one rotation's snapshot rather than stalling the snapshot engine. |
 | Admin envelope staging | `ENV_BUF` | modules/app/operations/admin.rs | 1024 | Shape: every envelope staging buffer in the admin component, matching the 1 KiB channel-message scratch. The longest command it can carry is `CMD_MAX = ENV_BUF - 12`, because the replicated form prepends `ADMIN_MAGIC` (8) and `command_id` (4) inside the same buffer. |
 | HTTP request body accepted | `MAX_EXT_BODY` | modules/app/operations/http.rs | 1024 | The exchange `Collector`'s body bound: a larger body, inline or across BODY records, is answered 413, never truncated. Wire-side body/connection bounds are wave's (`max_body_kib`, per-target slot tables). |
@@ -136,20 +137,28 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | HTTP admin outcome wait | `ADMIN_TIMEOUT_MS` | modules/app/operations/http.rs | — | Semantic; typed value 5000 (`u64`, ms). an admin exchange with no outcome by then is answered 504 `admin outcome unknown` and its slot freed; the op may still apply, and a late outcome is dropped. |
 | HTTP-origin admin answers awaiting the surface | `HTTP_ANSWERS` | modules/app/operations/admin.rs | 16 | Backpressure, lossless: admin outcomes for HTTP-origin commands, handed to the http component each step. While full they stay in `OWED_ANSWERS`, which then holds the admin component's intake. Twice `ADMIN_INFLIGHT`, leaving room for outcomes that arrive after their exchange timed out (the surface drops those). |
 | Admin op body via HTTP | `ADMIN_BODY_MAX` | modules/common/http_admin.rs | 1021 | Capacity: the 1 KiB `admin_env` staging buffer less the 3-byte envelope header (`conn_id:u16 LE` + `op_code`). An oversize admin POST is answered 503 before any work is staged, and counted in `admin_dropped`. |
-| Volatile WAL retention window | `VOLATILE_RETENTION_SLOTS` | modules/app/durability/wal.rs | 256 | Lossy capacity: how far back a volatile replica can serve a random-access refetch. Sizes both WAL rings on that variant, so it is also the knob that sets its module-state cost (2064 B per slot). An index below the floor answers NOT_FOUND and escalates to snapshot install. |
+| Volatile WAL retention window | `VOLATILE_RETENTION_SLOTS` | modules/app/durability/wal.rs | — | 256 on the `volatile` build, 64 on `volatile_64`, 1024 on `volatile_1024`. Lossy capacity: how far back a volatile replica can serve a random-access refetch. Sizes both WAL rings on that variant, so it is also the knob that sets its module-state cost (2064 B per slot). An index below the floor answers NOT_FOUND and escalates to snapshot install. |
 | Retained proposal bodies | `MEMORY_RING_SIZE` | modules/app/durability/wal.rs | — | Variant-dependent: `VOLATILE_RETENTION_SLOTS` on a volatile build, 1 on a disk build, which never populates the ring (`no_fs`, its only write gate, is never set there). |
 | WAL entry-location map | `ENTRY_LOC_RING_SIZE` | modules/app/durability/wal.rs | — | Variant-dependent lossy capacity: 8192 on a disk build, `VOLATILE_RETENTION_SLOTS` on a volatile one. On disk an index below the floor still resolves through a bounded segment scan, so the bound is not a recovery ceiling; on volatile there are no segments to scan and the floor is the retention edge. |
 | WAL staged write batch | `WRITE_BUF_SIZE` | modules/app/durability/wal.rs | 16384 | Capacity, sized to hold `group_max_pending=4` full frames so a group becomes one provider write rather than merely a grouped fsync. A frame that does not fit the REMAINING space flushes the batch first, and is stashed for the next step if the flush cannot drain. A frame larger than the whole buffer is a hard mis-sizing: it is refused and counted in `write_errors` rather than stashed, because retrying it would spin. `MAX_ENTRY_LEN` (2064) keeps that branch unreachable in a correctly composed graph. |
-| `Wal` module-state footprint | `WAL_FOOTPRINT_BUDGET` | modules/app/durability/wal.rs | — | Variant-dependent compile-time assertion, not a runtime ceiling: 320 KiB on a disk build, 600 KiB on a volatile one, each a little above the actual size. Module state comes from `module_state_size()` rather than BSS, so a ring re-inflated past the budget fails the build instead of silently costing every replica half a megabyte. |
+| `Wal` module-state footprint | `WAL_FOOTPRINT_BUDGET` | modules/app/durability/wal.rs | — | Variant-dependent compile-time assertion, not a runtime ceiling: 320 KiB on a disk build, 72 KiB and 2,112 B per retained entry on a volatile one (204 KiB, 600 KiB and 2.1 MiB for the three), each a little above the actual size. Module state comes from `module_state_size()` rather than BSS, so a ring re-inflated past the budget fails the build instead of silently costing every replica half a megabyte. |
+| `Raft` state footprint | `RAFT_FOOTPRINT_BUDGET` | modules/app/consensus/raft.rs | — | Compile-time assertion like the WAL's, held once per hosted group: 40 776 B today. |
+| `Repl` state footprint | `REPL_FOOTPRINT_BUDGET` | modules/app/consensus/replicator.rs | — | Compile-time assertion like the WAL's, held once per hosted group: 9 792 B today. |
+| `Apply` state footprint | `APPLY_FOOTPRINT_BUDGET` | modules/app/consensus/apply.rs | — | Compile-time assertion like the WAL's, held once per hosted group: 9 256 B today. |
+| `Snapshot` state footprint | `SNAPSHOT_FOOTPRINT_BUDGET` | modules/app/durability/snapshot.rs | — | Compile-time assertion like the WAL's, held once per hosted group: 22 536 B today. |
+| `peer_router` state footprint | `STATE_FOOTPRINT_BUDGET` | modules/app/peer_router/mod.rs | — | Compile-time assertion like the WAL's, nearly all of it the `MAX_CONNS` table: 3 609 144 B today. |
+| `gateway` state footprint | `STATE_FOOTPRINT_BUDGET` | modules/app/gateway/mod.rs | — | Compile-time assertion like the WAL's, mostly its frame buffers: 14 824 B today. |
+| `operations` state footprint | `STATE_FOOTPRINT_BUDGET` | modules/app/operations/mod.rs | — | Compile-time assertion like the WAL's, mostly its frame and export buffers: 94 656, and 44 680 without HTTP B today. |
+| `session_directory` state footprint | `STATE_FOOTPRINT_BUDGET` | modules/app/session_directory/mod.rs | — | Compile-time assertion like the WAL's, one per profile: 144 KiB, 8 MiB (`pi5`), 144 MiB (`server`). |
 | WAL durability-fence ring | `FENCE_RING_MAX` | modules/app/durability/wal.rs | 8 | `fence_depth` is clamped to this capacity. A full ring delays issue/acknowledgement; it must not overwrite an unacknowledged fsync fence. |
 | WAL term boundaries | `TERM_BOUNDARIES` | modules/app/durability/wal.rs | 32 | Capacity: the first index of each of this many recent terms, so the term of an index that has left the location ring is still known — what an install clamped to a lagging commit index needs. A term changes only at an election, so 32 covers 32 leader changes; past that, a clamped install waits for commit to move. |
 | WAL segment starts | `SEGMENT_STARTS` | modules/app/durability/wal.rs | 64 | Capacity: the first index of each of this many recent segment files, so a walk for an index below the location ring opens the segment holding it rather than the oldest retained one. Past it, an older index walks from the retained floor: correct, slower. |
-| Sealed-WAL live key epochs per group | `MAX_MARKS` | modules/app/durability/wal_seal.rs | 8 | Capacity (sealed WAL only): the allocator state records the first segment of each epoch still named by a retained segment. A rotation that would need a ninth is refused and counted in `rotations_refused`; the WAL keeps sealing under the current epoch until compaction retires one — except when the allocator is stale, where appends are held (fail-closed) because the current epoch may repeat a nonce. |
+| Sealed-WAL live key epochs per group | `MAX_MARKS` | modules/common/sealed_record.rs | 8 | Capacity (sealed WAL only): the allocator state records the first segment of each epoch still named by a retained segment. A rotation that would need a ninth is refused and counted in `rotations_refused`; the WAL keeps sealing under the current epoch until compaction retires one — except when the allocator is stale, where appends are held (fail-closed) because the current epoch may repeat a nonce. |
 | Sealed-WAL incarnation reservation stride | `INCARNATION_STRIDE` | modules/app/durability/wal_seal.rs | — | Semantic; typed value 64. Incarnation counters are reserved durably this many at a time, so one allocator-state write covers 64 segment opens or truncations. A restart abandons the unused rest of a range; the counter never wraps (exhaustion asks for a new epoch). |
 | Older-epoch masters held open for reading | `MASTER_CACHE` | modules/app/durability/wal_seal.rs | 4 | Capacity: vault handles for epochs other than the current one, opened on demand by replay, read-back and the scan. A fifth evicts (destroys the handle of) the lowest epoch; the persisted master is untouched and reopens on next use. Bounds the vault slots one group holds to current + 4 + two derived keys. |
 | Replay's incarnation-reappearance window | `SEEN_INCARNATIONS` | modules/app/durability/wal_seal.rs | 16 | Lossy detection capacity: replay remembers the last 16 incarnations it walked past to catch one reappearing in a later segment (a nonce-domain conflict). Older ones are forgotten; the allocator's never-reuse rule, not this window, is the guarantee. |
-| Raft metadata copies | `META_SLOTS` | modules/app/consensus/raft.rs | 2 | Two alternating metadata records provide recoverable publication; this is redundancy policy, not user capacity. |
-| Snapshot pointer copies | `SNAP_PTR_SLOTS` | modules/app/durability/snapshot.rs | 2 | Two alternating pointer records provide recoverable publication; this is redundancy policy, not user capacity. |
+| Raft metadata copies | `META_SLOTS` | modules/common/meta_slot.rs | 2 | Two alternating metadata records provide recoverable publication; this is redundancy policy, not user capacity. |
+| Snapshot pointer copies | `SNAP_PTR_SLOTS` | modules/common/snap_format.rs | 2 | Two alternating pointer records provide recoverable publication; this is redundancy policy, not user capacity. |
 | State directory named by a param | `STORE_DIR_MAX` | modules/common/store_dir.rs | 128 | Shape: the longest `wal_dir` (durability) or `meta_dir` (consensus), once trailing `/` are dropped. A longer value — like one with a `..` component, a NUL, `/` alone, or any value beside `root_path = 1` — fails the module's construction rather than placing state elsewhere. Every path a module builds is this directory plus its own name, so the path staging buffers derive from it: `WAL_PATH_MAX` and `SNAP_PATH_MAX` are `STORE_DIR_MAX + 32` (the longest name, `p<NNNN>_snap_<NNNNNNNN>.bin` with a pointer's slot digit, is 24 bytes), `META_PATH_MAX` is `STORE_DIR_MAX + 16` (`/p<NNNN>/meta<slot>`, 12); a builder writes the whole path or none of it, never a truncated name. The longest path, 152 bytes, sits inside the platform fs contract's 255. |
 | Concurrent peer + client connections | `MAX_CONNS` | modules/app/peer_router/mod.rs | 16384 | A full connection table drops the accept; overflow clients never complete a handshake. This is the FIRST ceiling every client connection meets, so it must stay at or above the broker-side per-protocol tables it fronts (quantum's `protocol` MAX_CONNS / KCONNS / ACONNS) — a smaller value here silently caps the broker whatever those tables allow. Sized for a 7-node cluster's peer links plus a 10k-client broker. A `Conn` is 72 B and holds no payload buffer, so per-connection BYTES live in the protocol modules — but the table is 1152 KiB of module state at this size, paid whether or not a client ever connects, which makes it the peer_router's dominant fixed cost. Hard ceiling 65536: the slot index is the app-facing `wire::ConnId` (u16). |
 | Transport conn-id reverse index | `CONN_ID_SPACE` | modules/app/peer_router/mod.rs | 65536 | Envelope, not a reachable ceiling: transport conn ids are u16, so `slot_by_conn` is sized to the whole id space and every per-frame conn-id lookup is O(1) rather than a walk of the table. It is a FLAT 128 KiB of module state independent of `MAX_CONNS` — raising `MAX_CONNS` does not move it, and lowering `MAX_CONNS` does not recover it. |
@@ -162,6 +171,7 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | Partitions a router will route to | `MAX_ROUTED_PARTITIONS` | modules/app/partition_router/mod.rs | 64 | Capacity: tracks the engine's `K_MAX`, and `num_partitions` is clamped to it at init. Deliberately not clamped to the port count — that would silently give a graph asking for 64 partitions four groups and leave sixty idle. |
 | Node-set identifier width | `NODE_SET_CAPACITY` | modules/common/types.rs | — | Typed value 8. This is the bitset envelope; active voters remain capped at `MAX_NODES` (7). |
 | Consumer facade default in-flight requests | `DEFAULT_INFLIGHT_CAPACITY` | modules/common/replica_facade.rs | 64 | Per-consumer backpressure table. Callers may select another capacity but must size correlation state and retry policy together. |
+| Exactly-once window per proposer | `WINDOW` | modules/common/dedup_core.rs | 64 | Shape: the dedup table keeps a high-water mark plus a 64-bit map per proposer, so a proposer never has more than 64 commands between its oldest unfinished one and its newest. `proposer_core::Outbox::submit` refuses `SubmitError::Window` past it; an entry further ahead is judged `Expired`, never applied. The number of proposers a table holds is the consumer's `Dedup<N>`; at a full table the proposer whose last applied entry is oldest is evicted, and its later entries are `Expired`. |
 | Session arena, RP2350 profile | `SR_PROFILE_RP2350` | modules/common/session_registry.rs | 64 | Capacity: the `rp2350` variant's static arena; a BIND past the admitted count is refused `SR_ST_NO_CAPACITY`. The `profile` parameter admits at most the variant's arena. |
 | Session arena, Pi 5 profile | `SR_PROFILE_PI5` | modules/common/session_registry.rs | 4096 | Capacity: the `pi5` variant's arena, one group's share of the Pi 5 paired-anchor envelope. |
 | Session arena, server profile | `SR_PROFILE_SERVER` | modules/common/session_registry.rs | 65536 | Capacity: the `server` variant's arena, one group's share of the server envelope. |
@@ -218,7 +228,8 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | RBAC connection identities | `IDENTITY_SLOTS` | modules/app/operations/rbac.rs | 32 | Fail-closed capacity: a full table evicts its oldest binding, and with identity wired a connection with no binding is denied (never judged as `default_role`); the eviction is counted. Bindings die with their slot's revoke, so the table holds only connections that reported a verified identity and are still open. |
 | RBAC role keys | `ROLE_KEYS_MAX` | modules/app/operations/rbac.rs | 4 | Key fingerprints pinned per role (`operator_keyN`, `observer_keyN`); a fifth pins nothing. |
 | RBAC SVID prefix | `SVID_PREFIX_MAX` | modules/app/operations/rbac.rs | 64 | Identity matching sees at most this prefix; longer identities are truncated for role matching and require collision-safe provisioning. |
-| Telemetry metric slots | `METRIC_SLOTS` | modules/app/operations/telemetry.rs | 320 | LRU-evicts the oldest metric and increments an eviction counter. This can remove readiness/diagnostic evidence under high-cardinality instrumentation. |
+| Telemetry metric slots | `METRIC_SLOTS` | modules/app/operations/telemetry.rs | 360 | LRU-evicts the oldest metric and increments an eviction counter, so `/metrics` from a node hosting several partitions is incomplete; the telemetry ring carries them all. `/readyz`, `/why` and `/status` do not read this table. |
+| Partitions a node answers readiness for | `PARTITION_ROWS` | modules/app/operations/partitions.rs | 64 | Fail-closed capacity: tracks the engine's `K_MAX`. A partition past it has no row, and the node then answers `/readyz` 503 and names it in `/status` as `untracked=`. |
 | Metrics export payload | `SAFE_EXPORT_MAX` | modules/app/operations/telemetry.rs | 7400 | The export must fit one atomic channel frame; records past the budget are dropped and counted in the eviction metric. |
 
 ## Notes
@@ -234,12 +245,12 @@ stores. This is what keeps snapshot install able to close an arbitrary
 catch-up gap, which is the path a replica falls back to once the
 leader's log has been compacted past its position.
 
-Interaction: on the replicated path the tighter ceiling binds first.
-`MAX_ENTRY_BODY` (2048) caps what one WAL entry can carry, so a
-facade-legal command near `MAX_COMMAND_BYTES` (4096) is refused at
-the gateway's staging bound (2048); the HTTP `/propose` bridge caps
-bodies at 1024 via `MAX_EXT_BODY`. The facade cap governs the
-direct consumer path only up to what the entry frame admits.
+Interaction: `MAX_COMMAND_BYTES` and `MAX_ENTRY_BODY` are one limit
+(2048): the facade refuses exactly the bodies raft would, held together
+by `tests/consumer_limits.rs` and a `const` assertion in each module
+that mounts both. Two paths are tighter by their own choice: the client
+wire caps `[correlation_id][body]` at 2048 whole (a 2040-byte body),
+and the HTTP `/propose` bridge caps bodies at 1024 via `MAX_EXT_BODY`.
 
 Duplicates: `MAX_NODES` and `MAX_PAYLOAD` are re-declared in
 `modules/common/replica_facade.rs` for host-side consumers and must
@@ -326,13 +337,13 @@ the machine-checked list and the human one cannot become two registers.
 
 ```limit-register
 CATCHUP_WINDOW | modules/app/consensus/replicator.rs | 8
-CFG_LOG | modules/common/wire.rs | 16
-SHARD_MAP_MAX_ENTRIES | modules/common/wire.rs | 256
+CFG_LOG | modules/common/wire_config.rs | 16
+SHARD_MAP_MAX_ENTRIES | modules/common/wire_shards.rs | 256
 MAX_CHUNK_BODY | modules/app/durability/snapshot.rs | 4 * 1024
 RETENTION_FLOOR_SLOTS | modules/app/durability/wal.rs | 64
 FLOOR_SLOTS_DEFAULT | modules/app/durability/wal.rs | 32
 FLOOR_REPUBLISH_MS_DEFAULT | modules/app/durability/wal.rs | 5_000
-MAX_COMMAND_BYTES | modules/common/replica_facade.rs | 4096
+MAX_COMMAND_BYTES | modules/common/replica_facade.rs | 2048
 MAX_ENTRY_BODY | modules/common/wal_frame.rs | 2048
 MAX_PAYLOAD | modules/common/wire.rs | 0xFFFF
 XFER_CHUNK_BODY | modules/common/wire.rs | 2048
@@ -375,6 +386,7 @@ MAX_ACTIVE | modules/app/control_plane/migration.rs | 1
 TRUNCATE_HOLD_TIMEOUTS | modules/app/consensus/raft.rs | 3
 VOTING_LAG_THRESHOLD | modules/app/consensus/replicator.rs | 64
 ENVELOPE_CACHE | modules/app/operations/http.rs | 1024
+STATUS_MAX | modules/app/operations/http.rs | 4096
 REQ_SLOTS | modules/app/operations/http.rs | 4
 SNAP_VERIFY_CHUNK | modules/app/durability/snapshot.rs | 1024
 SNAP_CHUNK | modules/app/session_directory/mod.rs | 1024
@@ -388,7 +400,7 @@ RESERVE_FLOOR_BYTES | modules/app/durability/wal_reserve.rs | 1 << 20
 REMAKE_AFTER_MS | modules/app/durability/wal_reserve.rs | 10_000
 TRIGGER_MS | modules/app/durability/wal_reserve.rs | 1_000
 RETRY_MS | modules/app/durability/wal_reserve.rs | 1000
-REPLAY_GAP_TOLERANCE | modules/app/durability/wal.rs | 16
+REPLAY_GAP_TOLERANCE | modules/common/wal_walk.rs | 16
 APP_CAPTURE_TIMEOUT_TICKS | modules/app/durability/snapshot.rs | 2000
 ENV_BUF | modules/app/operations/admin.rs | 1024
 MAX_EXT_BODY | modules/app/operations/http.rs | 1024
@@ -396,16 +408,24 @@ MAX_EXT_TARGET | modules/app/operations/http.rs | 256
 MAX_EXT_META | modules/app/operations/http.rs | 2048
 HTTP_INFLIGHT | modules/app/operations/http.rs | 64
 ADMIN_BODY_MAX | modules/common/http_admin.rs | 1021
-VOLATILE_RETENTION_SLOTS | modules/app/durability/wal.rs | 256
+VOLATILE_RETENTION_SLOTS | modules/app/durability/wal.rs | if cfg!(feature = "retain-64") { 64 } else if cfg!(feature = "retain-1024") { 1024 } else { 256 }
 MEMORY_RING_SIZE | modules/app/durability/wal.rs | if VOLATILE { VOLATILE_RETENTION_SLOTS } else { 1 }
 ENTRY_LOC_RING_SIZE | modules/app/durability/wal.rs | if VOLATILE { VOLATILE_RETENTION_SLOTS } else { 8192 }
 WRITE_BUF_SIZE | modules/app/durability/wal.rs | 16 * 1024
-WAL_FOOTPRINT_BUDGET | modules/app/durability/wal.rs | if VOLATILE { 600 * 1024 } else { 320 * 1024 }
+WAL_FOOTPRINT_BUDGET | modules/app/durability/wal.rs | if VOLATILE { 72 * 1024 + VOLATILE_RETENTION_SLOTS * 2112 } else { 320 * 1024 }
+RAFT_FOOTPRINT_BUDGET | modules/app/consensus/raft.rs | 44 * 1024
+REPL_FOOTPRINT_BUDGET | modules/app/consensus/replicator.rs | 11 * 1024
+APPLY_FOOTPRINT_BUDGET | modules/app/consensus/apply.rs | 10 * 1024
+SNAPSHOT_FOOTPRINT_BUDGET | modules/app/durability/snapshot.rs | 24 * 1024
+STATE_FOOTPRINT_BUDGET | modules/app/peer_router/mod.rs | 4 * 1024 * 1024
+STATE_FOOTPRINT_BUDGET | modules/app/gateway/mod.rs | 16 * 1024
+STATE_FOOTPRINT_BUDGET | modules/app/operations/mod.rs | if cfg!(feature = "http") { 96 * 1024 } else { 48 * 1024 }
+STATE_FOOTPRINT_BUDGET | modules/app/session_directory/mod.rs | if cfg!(feature = "profile-server") { 144 * 1024 * 1024 } else if cfg!(feature = "profile-pi5") { 8 * 1024 * 1024 } else { 144 * 1024 }
 FENCE_RING_MAX | modules/app/durability/wal.rs | 8
 TERM_BOUNDARIES | modules/app/durability/wal.rs | 32
 SEGMENT_STARTS | modules/app/durability/wal.rs | 64
-META_SLOTS | modules/app/consensus/raft.rs | 2
-SNAP_PTR_SLOTS | modules/app/durability/snapshot.rs | 2
+META_SLOTS | modules/common/meta_slot.rs | 2
+SNAP_PTR_SLOTS | modules/common/snap_format.rs | 2
 STORE_DIR_MAX | modules/common/store_dir.rs | 128
 MAX_CONNS | modules/app/peer_router/mod.rs | 16384
 CONN_ID_SPACE | modules/app/peer_router/mod.rs | 65536
@@ -417,6 +437,7 @@ MAX_LOCAL_PARTITIONS | modules/app/partition_router/mod.rs | 4
 MAX_ROUTED_PARTITIONS | modules/app/partition_router/mod.rs | 64
 NODE_SET_CAPACITY | modules/common/types.rs | 8
 DEFAULT_INFLIGHT_CAPACITY | modules/common/replica_facade.rs | 64
+WINDOW | modules/common/dedup_core.rs | 64
 SR_PROFILE_RP2350 | modules/common/session_registry.rs | 64
 SR_PROFILE_PI5 | modules/common/session_registry.rs | 4096
 SR_PROFILE_SERVER | modules/common/session_registry.rs | 65536
@@ -473,14 +494,15 @@ TM_MAX_OWNERS | modules/common/timing.rs | 4
 IDENTITY_SLOTS | modules/app/operations/rbac.rs | 32
 ROLE_KEYS_MAX | modules/app/operations/rbac.rs | 4
 SVID_PREFIX_MAX | modules/app/operations/rbac.rs | 64
-METRIC_SLOTS | modules/app/operations/telemetry.rs | 320
+METRIC_SLOTS | modules/app/operations/telemetry.rs | 360
+PARTITION_ROWS | modules/app/operations/partitions.rs | 64
 SAFE_EXPORT_MAX | modules/app/operations/telemetry.rs | 7400
 MAX_ENTRY_PUMP_RECORDS | modules/app/durability/wal.rs | 8
 MAX_SYNC_FSYNC_RECORDS | modules/app/durability/wal.rs | 4
 REPLAY_FRAMES_PER_STEP | modules/app/durability/wal.rs | 4
 SCAN_RECORDS_PER_STEP | modules/app/durability/wal.rs | 16
 COMPACT_UNLINKS_PER_STEP | modules/app/durability/wal.rs | 4
-MAX_MARKS | modules/app/durability/wal_seal.rs | 8
+MAX_MARKS | modules/common/sealed_record.rs | 8
 INCARNATION_STRIDE | modules/app/durability/wal_seal.rs | 64
 MASTER_CACHE | modules/app/durability/wal_seal.rs | 4
 SEEN_INCARNATIONS | modules/app/durability/wal_seal.rs | 16
@@ -498,11 +520,21 @@ someone stopped reading the report.
 ```limit-register-exempt
 # Telemetry metric ids whose names end in a capacity word: a number naming a
 # series, not a bound anything reaches.
-APPLY_QUEUE_DEPTH | modules/common/wire.rs | -
-REPL_INFLIGHT_DEPTH | modules/common/wire.rs | -
-TIMING_DUE_DEPTH | modules/common/wire.rs | -
-WAL_PENDING_DEPTH | modules/common/wire.rs | -
-RAFT_REPLAY_LOST_ENTRIES | modules/common/wire.rs | -
+APPLY_QUEUE_DEPTH | modules/common/wire_metrics.rs | -
+REPL_INFLIGHT_DEPTH | modules/common/wire_metrics.rs | -
+TIMING_DUE_DEPTH | modules/common/wire_metrics.rs | -
+WAL_PENDING_DEPTH | modules/common/wire_metrics.rs | -
+RAFT_REPLAY_LOST_ENTRIES | modules/common/wire_metrics.rs | -
+# How many readings a component reports: the length of its own list.
+METRICS | modules/app/consensus/apply.rs | -
+METRICS | modules/app/consensus/raft.rs | -
+METRICS | modules/app/consensus/replicator.rs | -
+METRICS | modules/app/durability/snapshot.rs | -
+METRICS | modules/app/durability/wal.rs | -
+METRICS | modules/app/operations/http.rs | -
+METRICS | modules/app/operations/telemetry.rs | -
+METRICS | modules/app/peer_router/mod.rs | -
+METRICS | modules/app/session_directory/mod.rs | -
 # A message type byte (the Raft AppendEntries RPC), not an entry count.
 MSG_APPEND_ENTRIES | modules/common/wire.rs | -
 # The modulus of apply's dedup watermarks (an index's residue picks its
@@ -512,16 +544,21 @@ DEDUP_SHARDS | modules/app/consensus/apply.rs | -
 
 # Wire and on-disk record widths: a layout, not a ceiling anything reaches.
 META_FLAT_SIZE | modules/app/consensus/raft.rs | -
-META_SLOT_SIZE | modules/app/consensus/raft.rs | -
+META_SLOT_SIZE | modules/common/meta_slot.rs | -
 SNAP_PTR_FLAT_SIZE | modules/app/durability/snapshot.rs | -
-SNAP_PTR_SIZE | modules/app/durability/snapshot.rs | -
+SNAP_PTR_SIZE | modules/common/snap_format.rs | -
+# Scratch for labels, contexts and MAC input this file writes itself; every
+# caller's length is fixed at build time, so nothing at run time reaches them.
+MASTER_LABEL_CAP | modules/common/sealed_record.rs | -
+LABEL_CAP | modules/common/sealed_record.rs | -
+CONTEXT_CAP | modules/common/sealed_record.rs | -
+HMAC_MSG_CAP | modules/common/sealed_record.rs | -
 
 # Derived from a registered symbol, so they track it in source. A second
 # row here would be a second place to update and one to forget.
 PENDING_BODY_CAP | modules/app/consensus/apply.rs | -
 PROPOSAL_BATCH_CAP | modules/app/consensus/raft.rs | -
-CARRY_MAX | modules/app/consensus/mod.rs | -
-CARRY_MAX | modules/app/durability/mod.rs | -
+DEMUX_BUF | modules/app/durability/mod.rs | -
 FSYNC_DIM_MAX | modules/app/durability/mod.rs | -
 MEMORY_ENTRY_BODY_CAP | modules/app/durability/wal.rs | -
 SEALED_FRAME_MAX | modules/app/durability/wal.rs | -
@@ -568,5 +605,5 @@ SR_EXPORT_TIMING_ENTRIES | modules/common/session_registry.rs | -
 # Phase tags. The convention keys on the NAME, and a phase named for what
 # it loads reads as a slot count — this is a state value, and nothing is
 # bounded by it.
-ML_SLOTS | modules/app/consensus/raft.rs | -
+ML_SLOTS | modules/app/consensus/raft_meta.rs | -
 ```

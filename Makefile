@@ -81,7 +81,8 @@ e2e:
 	# a tests/harness sub-workspace, which this project does not have).
 	cargo test --test raft_meta --test wal_scan --test wal_truncate \
 	  --test snap_pointer --test name_fence --test wire_codec_truncation \
-	  --test sealed_records --test sealed_wal --test close_owed --test store_dir
+	  --test sealed_records --test sealed_wal --test close_owed --test store_dir \
+	  --test lag_shape --test linearizability
 	# The fault matrix mounts several nodes' composites in one crate
 	# against a process-global mock kernel: one test at a time.
 	cargo test --test raft_fault_matrix -- --test-threads=1
@@ -94,6 +95,8 @@ e2e:
 	CLUSTOR_REQUIRE_E2E=1 cargo test --test partition -- --test-threads=$(E2E_THREADS)
 	CLUSTOR_REQUIRE_E2E=1 cargo test --test chaos -- --test-threads=$(E2E_THREADS)
 	CLUSTOR_REQUIRE_E2E=1 cargo test --test cluster -- --test-threads=$(E2E_THREADS)
+	CLUSTOR_REQUIRE_E2E=1 cargo test --test flow_control_e2e --test cli_online_e2e \
+	  --test partition_e2e --test recovery_e2e --test linearizable_chaos_e2e -- --test-threads=1
 	# volatile_cluster binds real ports per test and its deep-catch-up
 	# case drives hundreds of proposals through one 3-node cluster:
 	# serialise the binary like the other port-heavy suites.
@@ -101,6 +104,7 @@ e2e:
 	CLUSTOR_REQUIRE_E2E=1 cargo test --test session_directory_e2e --test timing_cluster_e2e --test site_loss_e2e -- --test-threads=1
 	# Four members of the published multi-voter stack, one test.
 	CLUSTOR_REQUIRE_E2E=1 cargo test --test directory_group_e2e -- --test-threads=1
+	CLUSTOR_REQUIRE_E2E=1 cargo test --test replica_group_e2e -- --test-threads=1
 	# ring_parity proves the kernel-ring and channel histogram wires agree.
 	# Its export hook is env-driven, and env is process-global, so it is
 	# its own binary rather than a case in cluster.rs.

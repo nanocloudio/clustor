@@ -24,6 +24,11 @@ pub const ADMIN_OP_THAW: u8 = 0x02;
 pub const ADMIN_OP_TRANSFER_LEADER: u8 = 0x03;
 pub const ADMIN_OP_DURABILITY_MODE: u8 = 0x04;
 pub const ADMIN_OP_SNAPSHOT: u8 = 0x05;
+/// Membership: each body is `[replica_id:u8]`. See `wire::ADMIN_OP_*`.
+pub const ADMIN_OP_ADD_VOTER: u8 = 0x06;
+pub const ADMIN_OP_REMOVE_VOTER: u8 = 0x07;
+pub const ADMIN_OP_ADD_LEARNER: u8 = 0x0C;
+pub const ADMIN_OP_REMOVE_LEARNER: u8 = 0x0D;
 /// `POST /propose` client-write bridge — see `wire::ADMIN_OP_PROPOSE`.
 pub const ADMIN_OP_PROPOSE: u8 = 0x08;
 /// Shard migration control — see `wire::ADMIN_OP_MIGRATE_*`.
@@ -59,6 +64,14 @@ pub fn admin_op_code(name: &[u8]) -> Option<u8> {
         Some(ADMIN_OP_DURABILITY_MODE)
     } else if name == b"snapshot" {
         Some(ADMIN_OP_SNAPSHOT)
+    } else if name == b"add-learner" {
+        Some(ADMIN_OP_ADD_LEARNER)
+    } else if name == b"remove-learner" {
+        Some(ADMIN_OP_REMOVE_LEARNER)
+    } else if name == b"add-voter" {
+        Some(ADMIN_OP_ADD_VOTER)
+    } else if name == b"remove-voter" {
+        Some(ADMIN_OP_REMOVE_VOTER)
     } else if name == b"migrate-begin" {
         Some(ADMIN_OP_MIGRATE_BEGIN)
     } else if name == b"migrate-phase-done" {
@@ -78,8 +91,8 @@ pub fn admin_op_code(name: &[u8]) -> Option<u8> {
 
 /// Whether a body of `body_len` bytes fits inside the admin envelope's
 /// fixed-size buffer. The http component's enqueue path checks this
-/// before doing any work and short-circuits with `false` (→ HTTP 503)
-/// when it doesn't fit.
+/// before doing any work and short-circuits with `false` (→ HTTP 413,
+/// as every size refusal) when it doesn't fit.
 #[inline]
 pub const fn admin_body_fits(body_len: usize) -> bool {
     body_len <= ADMIN_BODY_MAX

@@ -107,7 +107,12 @@ impl CompStepHist {
         }
         // Result unchecked: a full channel drops the whole snapshot,
         // which the next tick re-publishes complete.
-        (sys.channel_write)(chan, frames.as_ptr(), frames.len());
+        super::wire_channels::write_record(sys, chan, &frames);
+    }
+
+    /// One count per bucket, as the telemetry ring carries them.
+    pub fn counts(&self) -> &[u32; COMP_STEP_BUCKETS] {
+        &self.buckets
     }
 
     /// Cumulative bucket values for message-shaped in-module delivery

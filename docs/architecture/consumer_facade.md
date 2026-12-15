@@ -33,6 +33,7 @@ module build and a host-side `std` build unchanged.
 3. [Channel envelope](#channel-envelope)
 4. [Propose lifecycle](#propose-lifecycle)
 5. [Per-entry committed stream](#per-entry-committed-stream)
+   - [Applying the committed stream](#applying-the-committed-stream)
 6. [Membership and topology invariance](#membership-and-topology-invariance)
 7. [Leader change](#leader-change)
 8. [Snapshot install and export](#snapshot-install-and-export)
@@ -69,27 +70,27 @@ pub trait ReplicaGroup {
 
 The implementation expresses each method as a
 channel-driven exchange. Each consumer module owns its own
-`InflightTable`, `CommittedSubscriber`,
-`SnapshotInstaller` / `SnapshotExporter`, `MembershipView`, and
+`InflightTable`, `CommittedSubscriber`, `MembershipView`, and
 `ReadGateInputs`. The helpers in
 `modules/common/replica_facade.rs` define the encode/decode and
-bookkeeping that step-mode poll loops use.
+bookkeeping that step-mode poll loops use. Snapshot capture, export
+and install are `committed_core`'s (`modules/common/committed_core.rs`).
 
 There is no `Future`-typed return value — work completes when the
 consumer's step observes the matching wire message — but the
 **semantic** contract holds:
 
 - `propose(command)` returns on commit, where "commit" means
-  "the consumer observed a `MSG_COMMITTED_BATCH` whose
-  `index ≥ assigned_index`".
+  "the consumer observed a `MSG_COMMITTED_ENTRY` of the proposal's
+  partition and term whose `index ≥ assigned_index`".
 - For a single-replica group, commit is reached as soon as local
   durability acks. For an N-replica group, commit is reached when
   quorum durability acks. **Same code path** in the consumer.
 - `subscribe_committed` delivers strictly in commit order on every
-  replica.
+  replica, per partition.
 - Snapshot install is atomic: chunk receipt is observable, but the
-  consumer's commit cursor only jumps after
-  `SnapshotInstaller::finalize` returns success.
+  consumer's commit cursor only jumps on the image's last chunk
+  (`committed_core::Install::Reset`).
 - `read_inputs` reflects the consumer's most recent view of
   the CP cache state and durability / commit indexes.
 
@@ -97,10 +98,15 @@ consumer's step observes the matching wire message — but the
 
 ## Bounded, opaque commands
 
-The maximum opaque command size is `MAX_COMMAND_BYTES = 4096` bytes,
-enforced by `replica_facade::build_tagged_proposal`. Bodies above
+The maximum opaque command size is `MAX_COMMAND_BYTES = 2048` bytes,
+enforced by `replica_facade::build_tagged_proposal`. It is
+`wal_frame::MAX_ENTRY_BODY` by definition: the body limit raft checks
+once the tagged and keyed prefixes are stripped, so the facade and raft
+give the same verdict on every body (`tests/consumer_limits.rs`; modules
+that mount both files also assert it at compile time). Bodies above
 this cap are rejected at the consumer boundary; oversized commands
-never reach `consensus`'s proposal ports.
+never reach `consensus`'s proposal ports. Mirror the constant from the
+`clustor-common` mount rather than restating it.
 
 The cap is intentionally small — clustor orders identity-bearing
 metadata, never bulk content. Object bodies, EC shards, cache
@@ -191,7 +197,7 @@ When the leader flushes a batch, it emits
 `MSG_PROPOSAL_ASSIGNED { correlation_id, partition_id, wal_index, term }`
 on `proposal_assigned`. The consumer matches against its inflight
 table via
-`InflightTable::record_assignment(correlation_id, wal_index, term)`.
+`InflightTable::record_assignment(correlation_id, partition_id, wal_index, term)`.
 An assignment for an unknown `correlation_id` (e.g. cancelled after
 a leader change) is silently dropped.
 
@@ -213,12 +219,14 @@ commit.
 ### 3) Commit
 
 `consensus.committed_entries` emits
-`MSG_COMMITTED_ENTRY { term, index, body }` per committed entry as
-the commit horizon advances. The consumer feeds each payload to
-`CommittedSubscriber::ingest_committed_entry`, which enforces
-gap-free monotonic ordering, then calls
-`InflightTable::record_commit(term, index)` to promote any
-in-flight whose `assigned_index ≤ index` to `Committed`.
+`MSG_COMMITTED_ENTRY { partition_id, term, index, body }` per committed
+entry as the commit horizon advances. The consumer feeds each payload to
+`CommittedSubscriber::ingest_committed_entry`, which enforces gap-free
+monotonic ordering per partition, then calls
+`InflightTable::record_commit(partition_id, term, index)` to promote any
+in-flight of that partition and term whose `assigned_index ≤ index` to
+`Committed`. Another partition's in-flights are untouched: each
+partition's indexes start at 1, so one index names unrelated entries.
 
 ### 4) Drain
 
@@ -230,13 +238,13 @@ own API surface.
 
 ## Per-entry committed stream
 
-`MSG_COMMITTED_BATCH` is a horizon update — it carries only
-`(term, index)` and never the command bytes. A consumer that needs
-to **apply** entries deterministically (i.e. transform local state
-by interpreting the command) wires its own input to
+A consumer that needs to **apply** entries deterministically (i.e.
+transform local state by interpreting the command), or only to learn
+that its proposals committed, wires its own input to
 `consensus.committed_entries`, which emits
-`MSG_COMMITTED_ENTRY { term, index, body }` per committed entry in
-strict commit-index order.
+`MSG_COMMITTED_ENTRY { partition_id, term, index, body }` per committed
+entry in strict commit-index order within each partition. Partitions
+hosted by one engine interleave on the port.
 
 The fanout chain is interior to `consensus` up to the last hop:
 
@@ -273,37 +281,132 @@ cases the entry is still durable in the WAL and is re-read through
 those recoveries.
 
 Gap handling in the facade therefore remains as a defensive check
-rather than an expected path. If a consumer does observe
+rather than an expected path, except across an install, where a
+consumer built on `committed_core` waits at the gap for the image (see
+[Applying the committed stream](#applying-the-committed-stream)). If a
+`CommittedSubscriber` consumer does observe
 `GapInPerEntryStream` — for instance after being rebound to a
-different producer — recovery is via snapshot install:
-`SnapshotInstaller::finalize` returns a `CommitAck` whose index and
-term the consumer seeds into `CommittedSubscriber::reset_to`.
+different producer — recovery is via snapshot install: the image's last chunk names the
+`(term, index)` it was captured at, which the consumer seeds into
+`CommittedSubscriber::reset_to(partition_id, index, term)` for the
+partition the snapshot belongs to.
 
 ### Per-entry ingest contract
 
 Consumers use `CommittedSubscriber::ingest_committed_entry(payload)`
-(NOT `ingest_committed_batch`) when wired to `committed_entries`.
-The per-entry method enforces:
+when wired to `committed_entries`. The subscriber keeps one cursor per
+partition in a fixed table, `CommittedSubscriber<P>` (`P = 1` by
+default, for a consumer the graph routes one partition to). A partition
+takes a cursor at its first entry, which must be index 1, or when
+`reset_to` arms it. Per partition, the method enforces:
 
 - `index == cursor + 1` — no gaps. Gaps return
   `CommitOrderError::GapInPerEntryStream`.
 - `index > cursor` — no duplicates. Duplicates return
   `CommitOrderError::NonMonotonicIndex`.
 - `payload.len() >= COMMITTED_ENTRY_HDR` — malformed envelopes are
-  rejected.
+  rejected (`CommitOrderError::MalformedEntry`).
+- A partition beyond the `P` cursors is refused
+  (`CommitOrderError::TooManyPartitions`); size `P` for the partitions
+  the graph routes to the consumer.
 
-### Choosing a delivery mode
+A refusal changes no cursor.
 
-| Delivery | Source | Use case |
+### No horizon-only stream
+
+`consensus` once emitted `MSG_COMMITTED_BATCH` horizon updates, and the
+facade had an `ingest_committed_batch` for them. Consensus fuses the
+horizon internally now, so the per-entry stream is the only committed
+feed a graph can wire, and the batch path is gone from the facade.
+
+## Applying the committed stream
+
+`modules/common/committed_core.rs` (in clustor-common as
+`committed_core`) is the apply core a state machine is built on. It
+covers what every consumer otherwise re-implements between its
+channels and its state: per-partition cursors, the images durability
+sends when the state must be replaced, and the capture requests it
+answers. `example_consumer` is the reference module built on it.
+
+A consumer reads two channels. Committed entries arrive on
+`consensus.committed_entries`; images and capture requests arrive on
+durability's `app_snapshot_ctl`. Nothing orders one against the other,
+so the core never consumes a frame. The consumer peeks a committed
+frame (`wire_channels::peek_msg`), asks `CommittedCore::next`, and
+discards the frame (`discard_msg`) only once it is applied or a
+duplicate:
+
+| `Next` | Meaning | The consumer |
 |---|---|---|
-| Per-entry | `consensus.committed_entries` (`MSG_COMMITTED_ENTRY`) | Consumer applies bodies to a state machine, or needs commit watermarks with the bodies attached |
-| Horizon-only | A `MSG_COMMITTED_BATCH` payload from the consumer's own upstream | Consumer only needs commit watermarks (e.g. ack-on-commit RPCs) and gets them from something other than the substrate's per-entry stream |
+| `Apply(entry)` | The partition's next entry | applies it, calls `applied(&entry)`, discards the frame |
+| `Duplicate` | At or below the cursor (an image covered it) | discards the frame |
+| `Gap { expected, got }` | Past the next index | **leaves the frame**: an image on its way may cover it, after which the same frame reads `Apply` or `Duplicate` |
+| `Hold` | An install of the partition is under way, or was abandoned | leaves the frame |
 
-The commit horizon is fused and raised inside `consensus`, so the
-graph-visible committed feed is the per-entry stream.
-`CommittedSubscriber` nonetheless permits interleaved calls to
-`ingest_committed_batch` and `ingest_committed_entry`, with the
-cursor advancing monotonically across both call paths.
+A frame the state machine cannot take yet simply stays in the channel,
+so no consumer needs a retain buffer. A gap no image ever closes is a
+stream that lost entries. `committed_entries` does not lose entries
+under load (see above), so count such gaps and surface them.
+`TermRegressed` (the next index under an older term) is a producer
+fault: stop applying.
+
+Images arrive as an optional `MSG_APP_SNAPSHOT_RESET`
+`[term][index]`, then `MSG_APP_SNAPSHOT_CHUNK`s in offset order, the last
+with `done = 1`. `CommittedCore::install(partition_id, msg_type,
+payload)` turns each into one of these:
+
+- `Begin`: discard the state.
+- `Chunk { body, begins }`: feed `body`. When `begins` is set (the chunk
+  is at offset 0), discard the state first.
+- `Reset { base_index, base_term, body, begins }`: the last chunk. The
+  partition's cursor is now the image's base, wherever it was, because
+  the image replaces the position along with the state.
+- `Abandoned`: a chunk arrived out of order. The partition holds until
+  an image starts again.
+
+A chunk at offset 0 starts an image whether or not a reset preceded
+it, so a sender that restarts its transfer is not refused for it.
+Images are labelled with the last included entry's term, so the term
+check holds across an install. Durability waits for the consumer's
+acknowledgement before it tells raft that a peer install landed
+(`encode_install_ack` gives the `MSG_APP_SNAPSHOT_INSTALLED` payload,
+which goes on durability's `app_install_ack`). A consumer that restores
+its own persisted state sets its base with `reseed`.
+
+Capture requests share the image channel. `capture_request` names
+`MSG_APP_SNAPSHOT_REQUEST` (`Capture::Local`, a snapshot of this node's
+own) and `MSG_APP_SNAPSHOT_EXPORT_REQUEST` (`Capture::Portable`, a copy
+for a peer's install, which is how a leader with a state machine rebuilds
+a follower). `encode_capture_chunk` frames the answer with the right
+message type and transfer id. Label the answer with the position the
+state machine has applied through (`cursor`, `last_term`), never the
+request's position: the request's is a hint, and an image that claimed
+an earlier index than the state it holds would have its installer apply
+the entries between twice. Do not answer over a half-fed install
+(`holding`).
+
+The graph edges, with the consumer's port names as in `example_consumer`:
+
+```yaml
+- from: consensus.committed_entries
+  to: my_app.committed_entries
+- from: durability.app_snapshot_ctl
+  to: my_app.snapshot_ctl
+- from: my_app.snapshot_export
+  to: durability.app_snapshot_body
+- from: my_app.install_ack
+  to: durability.app_install_ack
+```
+
+`configs/example-consumer-3node-volatile.yaml` is this wiring on a
+volatile cluster. Its e2e (`tests/example_consumer_e2e.rs`) restarts a
+follower empty, rebuilds its state machine from the leader's portable
+copy, and requires the three replicas to agree. In a graph with no
+filesystem, durability relays a peer install's chunks to the app as they
+arrive rather than staging them in a snapshot file.
+
+`CommittedSubscriber` (below) remains for consumers that order-check
+entries without images.
 
 ---
 
@@ -314,8 +417,14 @@ static configuration. `MembershipView::leader` is mutated by the
 consumer when it observes a leader-changed signal (e.g. a new term
 on `consensus.leader_state`, or a term change in
 `consensus.metrics`). `members()` returns the configured voter
-set; dynamic membership reconfiguration is out of scope for this
-surface.
+set.
+
+In a group whose members change, read the configuration from
+`MSG_MEMBERSHIP_STATE` on `consensus.leader_state` instead
+([wire](wire.md)): `wire::decode_membership_state` gives the voters, the
+joint set, the learners and which of them are caught up, and the
+configuration's version. Keep the newest record per partition. Nothing in
+it needs acknowledging, and one missed is made good by the next.
 
 **A single-replica graph (`voter_count == 1`) walks the same facade
 contract as a multi-replica graph.** The commit horizon advances
@@ -346,41 +455,46 @@ dedup logic filters; the cost of returning a stale `CommitAck` to a
 caller is a correctness violation. The facade favours conservative
 cancellation.
 
+That dedup logic does not have to be the consumer's own.
+`proposer_core::Outbox` handles the re-proposing: it resends until an
+entry commits and needs no `cancel_all`, because an answer to an
+earlier session names an old generation. `dedup_core::Dedup` is the
+filter in the state machine. Together they give exactly-once apply;
+see [proposal correlation](../guides/proposal_correlation.md#delivery-contract).
+`InflightTable` remains the at-most-once building block for a
+consumer that reports failures instead of retrying.
+
 ---
 
 ## Snapshot install and export
 
-### Exporter
+App snapshots travel on durability's `app_snapshot_ctl` (to the
+consumer) and `app_snapshot_body` (from it), in the
+`MSG_APP_SNAPSHOT_*` envelopes of `wire.rs`. `committed_core` reads and
+writes them:
 
-`SnapshotExporter::new(partition_id, target_index)` is constructed
-by the serving replica when a follower requests a snapshot. The
-exporter emits zero or more `MSG_SNAPSHOT_CHUNK` payloads
-(`[seq:u32 LE][len:u32 LE][bytes:len]`) followed by exactly one
-`MSG_SNAPSHOT_MANIFEST` of length `SNAPSHOT_MANIFEST_LEN = 32`.
+- `capture_request(msg, payload)` turns a control frame into a
+  `Capture`: `Local` for `MSG_APP_SNAPSHOT_REQUEST` (a snapshot of this
+  node's own), `Portable { xfer_id }` for
+  `MSG_APP_SNAPSHOT_EXPORT_REQUEST` (a copy durability relays to a
+  lagging peer). `encode_capture_chunk` writes each answering chunk,
+  labelled with the position applied through.
+- `CommittedCore::install` turns `MSG_APP_SNAPSHOT_RESET` and
+  `MSG_APP_SNAPSHOT_CHUNK` into `Install::Begin`, `Chunk`, `Reset` (the
+  last chunk: the cursor moves to the image's index) or `Abandoned`. An
+  image at or below the cursor is `Held`: keep the state and acknowledge
+  it. A consumer that does not use the core must do the same, or it loses
+  the entries it applied after the image's index.
+- `encode_install_ack` is the `MSG_APP_SNAPSHOT_INSTALLED` a consumer
+  owes durability once an installed image is resident; a follower's
+  durability tells raft the install landed only then.
 
-### Installer
-
-`SnapshotInstaller::new(partition_id, expected_index)` is
-constructed by the receiving follower. Chunks arrive in sequence
-order starting at `seq = 0`; a gap or reorder yields
-`SnapshotError::ChunkOutOfOrder { expected, observed }` and the
-follower restarts the install from scratch. The trailing manifest's
-magic, `partition_id`, and `commit_index` match the installer's
-expectations; a mismatch yields `SnapshotError::ManifestMismatch`.
-On success `finalize` returns a `CommitAck` the follower seeds into
-its `CommittedSubscriber`.
-
-### Manifest record layout (32 bytes)
-
-```
-[0..4]   = 0x534E_4150 ("SNAP") little-endian
-[4..6]   = partition_id LE
-[6..8]   = reserved = 0
-[8..16]  = term LE
-[16..24] = commit_index LE
-[24..28] = dek_epoch LE
-[28..32] = reserved = 0
-```
+A consumer that wires `app_snapshot_ctl` must wire all three edges,
+`app_snapshot_body` and `app_install_ack` included, on a durability that
+hosts one partition (the frames name none, and it refuses to start with
+more): durability then
+treats the snapshot as the app's, and a peer's catch-up waits on the
+portable export and the acknowledgement.
 
 ---
 
@@ -393,7 +507,7 @@ following sources:
 | Field | Source |
 |---|---|
 | `cache_state` | Most recent `MSG_CACHE_STATE` from `admission.cache_state` (or `admission.fresh_state`) — `CACHE_FRESH` / `CACHE_CACHED` / `CACHE_STALE` / `CACHE_EXPIRED` |
-| `raft_commit_index` | The consumer's `CommittedSubscriber::cursor()` |
+| `raft_commit_index` | The consumer's `CommittedSubscriber::cursor(partition_id)` |
 | `durable_index` | Most recent `MSG_DURABILITY_PROOF` index from `durability.quorum_durable` |
 | `strict_fallback` | Latched true on `MSG_FALLBACK_SIGNAL` from `admission.strict_fallback` |
 
@@ -417,12 +531,12 @@ co-located with `admission`.
 - The facade adds no control-plane state, no new wire envelopes, and
   no new Raft semantics. It is strictly a typed encode/decode plus
   state-bookkeeping layer over the existing module graph.
-- Dynamic membership reconfiguration
-  (`add_replica` / `remove_replica`) is **out of scope**.
-  `MembershipView::members()` is read-only for this contract; a
-  future surface will gate joint-consensus transitions.
+- Changing the membership (`add_replica` / `remove_replica`) is **out of
+  scope**: that is an admin operation
+  ([lifecycle.md](lifecycle.md#membership-changes-and-joint-consensus)).
+  `MembershipView::members()` is static.
 - Bulk data transfer is **out of scope**. The
-  `MAX_COMMAND_BYTES = 4096` cap is enforced and consumers partition
+  `MAX_COMMAND_BYTES = 2048` cap is enforced and consumers partition
   bulk payloads out-of-band.
 
 ---

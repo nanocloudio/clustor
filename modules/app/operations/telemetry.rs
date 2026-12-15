@@ -10,6 +10,7 @@
 
 use super::abi::SyscallTable;
 use super::dev_millis;
+use super::partitions::{self, Partitions};
 use super::{wire, wire_channels};
 
 /// Default `/metrics` export cadence (ms). Overridable per-graph via the
@@ -26,11 +27,13 @@ pub const EMIT_INTERVAL_MS_DEFAULT: u64 = 1000;
 const STEP_HISTOGRAM_QUERY: u32 = super::abi::registry::monitor::STEP_HISTOGRAM_QUERY;
 const STEP_HIST_BUCKETS: usize = 8;
 
-/// Size of the per-(module, metric_id) latest-value table. 320 slots cover
-/// the current scalar set plus the four fixed-bucket histograms (~50
-/// bucket-slots) with headroom; older entries are LRU-evicted by simple
-/// oldest-write replacement.
-const METRIC_SLOTS: usize = 320;
+/// Size of the per-(module, metric_id) latest-value table. A node
+/// hosting one partition reports about 330; past the table's size the
+/// oldest-written entry is evicted. The export has room for the whole
+/// table and the step histograms of 19 modules (`SAFE_EXPORT_MAX`).
+/// Readiness does not depend on it: what `/readyz`, `/why` and `/status`
+/// answer from is kept in [`partitions`].
+const METRIC_SLOTS: usize = 360;
 
 /// Number of scheduler module slots scraped for the per-module step-timing
 /// histogram. The kernel exposes `[u32; 8]` per module via
@@ -58,16 +61,9 @@ const EXPORT_TAIL_RECORDS: usize = 4 + STEP_HIST_BUCKETS + 1;
 /// truncating `/metrics` downstream.
 const EXPORT_BUDGET: usize = SAFE_EXPORT_MAX - EXPORT_TAIL_RECORDS * wire::METRICS_RECORD_LEN;
 
-/// Readiness gauges go stale after this long without a fresh report.
-/// Producers republish on 250 ms – 1 s cadences (cf.
-/// `EMIT_INTERVAL_MS_DEFAULT`); three seconds forgives a couple of
-/// missed ticks, while a producer that died — whose last gauge would
-/// otherwise hold `/readyz` at 200 forever — drops the node to 503.
-const READY_STALE_MS: u64 = 3_000;
-
 /// Minimum boot delay before `/readyz` can flip to 200. Not a readiness
 /// criterion itself — just a floor so the first metric-sample window has
-/// populated the table before `compute_ready` is trusted (otherwise an empty
+/// populated the table before `partitions::ready` is trusted (otherwise an empty
 /// table would read as "no raft instance present" and could mis-evaluate).
 const READY_MIN_MS: u64 = 500;
 
@@ -135,6 +131,9 @@ pub struct Telemetry {
     /// just overwrite.
     metrics: [MetricEntry; METRIC_SLOTS],
 
+    /// What each hosted partition reports of itself ([`partitions`]).
+    pub partitions: Partitions,
+
     msg_buf: [u8; 256],
     /// Serialized `/metrics` payload, rebuilt each export tick.
     pub export_buf: [u8; EXPORT_BUF_LEN],
@@ -142,10 +141,9 @@ pub struct Telemetry {
     /// export tick and appended to the export so a single `/metrics` read
     /// attributes time across modules.
     step_buckets: [u32; STEP_HIST_BUCKETS],
-    /// Scrape the kernel's step-time histograms (`STEP_HISTOGRAM_QUERY`,
-    /// which takes the `monitor` permission). The node's `operations` sets
-    /// it; `operations_tenant`, which holds no permission, clears it, and
-    /// its export then carries the global histogram's records empty and no
+    /// The `kernel_steps` param: scrape the kernel's step-time histograms
+    /// (`STEP_HISTOGRAM_QUERY`, under the `monitor` grant). Clear, the
+    /// export carries the global histogram's records empty and no
     /// per-module ones.
     pub kernel_steps: bool,
 }
@@ -168,6 +166,7 @@ pub unsafe fn init(t: &mut Telemetry, sys: &SyscallTable) {
     for slot in t.metrics.iter_mut() {
         *slot = MetricEntry::empty();
     }
+    partitions::init(&mut t.partitions);
     t.step_buckets = [0u32; STEP_HIST_BUCKETS];
     t.kernel_steps = true;
 }
@@ -211,80 +210,17 @@ pub fn on_typed_sample(
     upsert(t, module_id, partition_id, metric_id, kind, value, now);
 }
 
-/// Compute real readiness from the aggregated metric table. Ready iff at
-/// least one raft instance is present and every raft instance reports
-/// `RAFT_READY=1`, and — if any apply instance is present — every one
-/// reports `APPLY_CAUGHT_UP=1`. Scanning slots handles multi-partition graphs
-/// (one raft/apply pair per partition) without special-casing.
-///
-/// A gauge older than `READY_STALE_MS` counts as NOT ready: a
-/// last-reported `1` from a producer that has since died must not
-/// hold `/readyz` at 200.
-fn compute_ready(t: &Telemetry, now: u64) -> bool {
-    let mut saw_raft = false;
-    let mut raft_ok = true;
-    let mut saw_apply = false;
-    let mut apply_ok = true;
-    for slot in t.metrics.iter() {
-        if slot.module_id == 0 {
-            continue;
-        }
-        let stale = now.wrapping_sub(slot.last_update_ms) > READY_STALE_MS;
-        if slot.module_id == wire::SOURCE_ID_RAFT && slot.metric_id == wire::metric_ids::RAFT_READY
-        {
-            saw_raft = true;
-            if slot.value == 0 || stale {
-                raft_ok = false;
-            }
-        } else if slot.module_id == wire::SOURCE_ID_APPLY
-            && slot.metric_id == wire::metric_ids::APPLY_CAUGHT_UP
-        {
-            saw_apply = true;
-            if slot.value == 0 || stale {
-                apply_ok = false;
-            }
-        }
-    }
-    saw_raft && raft_ok && (!saw_apply || apply_ok)
-}
-
-/// Highest `RAFT_HOLD_*` any raft instance reports (0 when none holds).
-pub fn raft_hold_reason(t: &Telemetry) -> u8 {
-    let mut reason = 0u8;
-    for slot in t.metrics.iter() {
-        if slot.module_id == wire::SOURCE_ID_RAFT
-            && slot.metric_id == wire::metric_ids::RAFT_HOLD_REASON
-            && slot.value as u8 > reason
-        {
-            reason = slot.value as u8;
-        }
-    }
-    reason
-}
-
 /// The `/why` body: `[wire::WHY_VERSION][timing_pause_reason]
-/// [raft_hold_reason]`.
+/// [raft_hold_reason]`, each the highest any partition reports
+/// (`wire::TIMING_PAUSE_*`, `wire::RAFT_HOLD_*`) and 0 when none does.
 pub fn why_body(t: &Telemetry) -> [u8; wire::WHY_LEN] {
+    use wire::metric_ids as m;
+    let highest = |source, metric| partitions::highest(&t.partitions, source, metric) as u8;
     [
         wire::WHY_VERSION,
-        timing_pause_reason(t),
-        raft_hold_reason(t),
+        highest(wire::SOURCE_ID_TIMING, m::TIMING_PAUSE_REASON),
+        highest(wire::SOURCE_ID_RAFT, m::RAFT_HOLD_REASON),
     ]
-}
-
-/// Latest reported deterministic-timing pause reason
-/// (`wire::TIMING_PAUSE_*`, from the deadline-enabled consumer's
-/// `TIMING_PAUSE_REASON` gauge). 0 when no timing source reports —
-/// a graph without deterministic timing has nothing to explain.
-pub fn timing_pause_reason(t: &Telemetry) -> u8 {
-    for slot in t.metrics.iter() {
-        if slot.module_id == wire::SOURCE_ID_TIMING
-            && slot.metric_id == wire::metric_ids::TIMING_PAUSE_REASON
-        {
-            return slot.value as u8;
-        }
-    }
-    0
 }
 
 fn upsert(
@@ -299,6 +235,14 @@ fn upsert(
     if module_id == 0 {
         return;
     }
+    partitions::record(
+        &mut t.partitions,
+        module_id,
+        partition_id,
+        metric_id,
+        value,
+        now,
+    );
     // Same-slot update if we already track this metric.
     for slot in t.metrics.iter_mut() {
         if slot.module_id == module_id
@@ -362,6 +306,42 @@ fn push_record(
     wire::encode_metric_sample(&mut rec, module_id, partition_id, metric_id, kind, value);
     buf[pos..pos + wire::METRICS_RECORD_LEN].copy_from_slice(&rec);
     pos + wire::METRICS_RECORD_LEN
+}
+
+/// Readings in [`samples`].
+pub const METRICS: usize = 5;
+
+/// The aggregator's account of itself, in the order the manifest lists it.
+/// `/metrics` carries the same five in the records [`build_export`] always
+/// writes.
+#[must_use]
+pub fn samples(t: &Telemetry) -> [(u16, u8, i64); METRICS] {
+    let kc = wire::METRIC_KIND_COUNTER;
+    let kg = wire::METRIC_KIND_GAUGE;
+    let used = t.metrics.iter().filter(|m| m.module_id != 0).count() as i64;
+    [
+        (
+            wire::metric_ids::TELE_MESSAGES_INGESTED,
+            kc,
+            i64::from(t.messages_ingested),
+        ),
+        (
+            wire::metric_ids::TELE_TYPED_SAMPLES,
+            kc,
+            i64::from(t.typed_samples_ingested),
+        ),
+        (wire::metric_ids::TELE_METRIC_SLOTS_USED, kg, used),
+        (
+            wire::metric_ids::TELE_METRICS_EVICTED,
+            kc,
+            i64::from(t.metrics_evicted),
+        ),
+        (
+            wire::metric_ids::TELE_RECORDS_DROPPED,
+            kc,
+            i64::from(t.records_dropped),
+        ),
+    ]
 }
 
 /// Serialise the latest-value table + self-metrics + global and per-module
@@ -597,7 +577,7 @@ pub unsafe fn step(t: &mut Telemetry, sys: &SyscallTable, now: u64) {
     // A small `startup_ms` floor avoids a 200 before the first sample
     // window has populated the table.
     if now.wrapping_sub(t.startup_ms) >= READY_MIN_MS {
-        t.ready = compute_ready(t, now);
+        t.ready = partitions::ready(&t.partitions, now);
     }
 
     // 2. Emit readyz/why/export periodically

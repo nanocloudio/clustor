@@ -11,9 +11,10 @@
 //!
 //! `POST /admin/<op>` is admitted through the [`rbac`](super::rbac)
 //! component like every other admin command — HTTP-origin commands
-//! evaluate as `default_role` (no peer identity), so a deployment
-//! that must not accept HTTP admin sets an observer `default_role`
-//! or ships the `headless` variant, which has no HTTP surface at all.
+//! evaluate as `default_role` (no peer identity), which is observer
+//! unless the graph opts in to operator (`default_role: 1`). A
+//! deployment that must never offer HTTP admin ships the `headless`
+//! variant, which has no HTTP surface at all.
 //!
 //! `POST /propose` is the synchronous write bridge. A private
 //! correlation id (bit 63 set, keeping the namespace disjoint from
@@ -94,6 +95,10 @@ const METRICS_CACHE_SLACK: usize = 200;
 /// Bound on the cached `/metrics` body: the telemetry export cap plus
 /// slack.
 pub const METRICS_CACHE: usize = telemetry::SAFE_EXPORT_MAX + METRICS_CACHE_SLACK;
+
+/// Bound on the `/status` text: some ten partitions' lines.
+const STATUS_MAX: usize = 4096;
+const _: () = assert!(STATUS_MAX <= RESP_BODY_MAX);
 
 // Two bounded phase tables (correlation→exchange and index→exchange).
 // Sized above wave's default working set so phase handoff and an
@@ -183,6 +188,9 @@ pub enum ReqOut {
     /// ([`admin_env`]); the dispatch table routes it through
     /// rbac → admin and completes the answer via [`finish_admin`].
     Admin { op_code: u8, len: u16 },
+    /// `GET /status`: the dispatch table renders it from telemetry and
+    /// answers through [`finish_status`].
+    Status,
 }
 
 /// One pull off a proposal-feedback channel: nothing readable, or
@@ -303,6 +311,7 @@ pub struct Http {
     why_buf: [u8; ENVELOPE_CACHE],
     why_len: u16,
     metrics_buf: [u8; METRICS_CACHE],
+    status_buf: [u8; STATUS_MAX],
     metrics_len: u16,
 
     /// Requests being collected, and the ones among them whose body is
@@ -544,7 +553,7 @@ pub unsafe fn next_external_request(
     if !wire_channels::readable(sys, h.in_request) {
         return ExtPulled::Empty;
     }
-    let n = (sys.channel_read)(h.in_request, h.req_frame.as_mut_ptr(), RECORD_MAX);
+    let n = wire_channels::read_record(sys, h.in_request, &mut h.req_frame[..RECORD_MAX]);
     if n <= 0 {
         return ExtPulled::Skipped;
     }
@@ -1014,7 +1023,7 @@ pub unsafe fn on_request(
             Some(op_code) => {
                 if !http_admin::admin_body_fits(body.len()) {
                     h.admin_dropped = h.admin_dropped.saturating_add(1);
-                    finish(h, sys, id, 503, b"admin body too large");
+                    finish(h, sys, id, 413, b"admin body too large");
                     ReqOut::Done
                 } else {
                     // The admin envelope keeps its wire form
@@ -1044,6 +1053,12 @@ pub unsafe fn on_request(
         return out;
     }
 
+    if path == b"/status" {
+        h.requests_handled = h.requests_handled.saturating_add(1);
+        h.worked = 1;
+        dev_report_step_effect(sys, step_effect::WORK_DONE);
+        return ReqOut::Status;
+    }
     if path == b"/readyz" {
         // 200 if the cached readyz byte is non-zero; 503 otherwise.
         let ready_byte = if h.readyz_len > 0 { h.readyz_buf[0] } else { 0 };
@@ -1069,6 +1084,23 @@ pub unsafe fn on_request(
     h.worked = 1;
     dev_report_step_effect(sys, step_effect::WORK_DONE);
     ReqOut::Done
+}
+
+/// Answer a `GET /status` with the text `render` writes.
+///
+/// # Safety
+///
+/// Caller must hold an exclusive `&mut Http` and a valid
+/// `&SyscallTable` per the module ABI.
+pub unsafe fn finish_status(
+    h: &mut Http,
+    sys: &SyscallTable,
+    id: ExchangeId,
+    render: impl FnOnce(&mut [u8]) -> usize,
+) {
+    let n = render(&mut h.status_buf).min(STATUS_MAX);
+    let body = h.status_buf.as_ptr();
+    emit_response(h, sys, id, 200, body, n);
 }
 
 /// What the dispatch table learned routing a `POST /admin/<op>` command.
@@ -1170,12 +1202,22 @@ pub fn admin_http_status(status: u8) -> (u16, &'static [u8]) {
 /// counters and current bounded-table occupancy, every 250 ms. The
 /// dispatch table feeds the returned samples to
 /// `telemetry::on_typed_sample`; `None` off-tick.
-pub fn take_metrics(h: &mut Http, now: u64) -> Option<[(u16, u8, i64); 15]> {
+pub fn take_metrics(h: &mut Http, now: u64) -> Option<[(u16, u8, i64); METRICS]> {
     if now.wrapping_sub(h.last_metrics_ms) < METRICS_INTERVAL_MS {
         return None;
     }
     h.last_metrics_ms = now;
 
+    Some(samples(h))
+}
+
+/// Readings in [`samples`].
+pub const METRICS: usize = 15;
+
+/// What this component reports, in the order the manifest lists it. The
+/// metrics channel and the telemetry ring both publish this.
+#[must_use]
+pub fn samples(h: &Http) -> [(u16, u8, i64); METRICS] {
     let correlations = h
         .correlations
         .iter()
@@ -1184,7 +1226,7 @@ pub fn take_metrics(h: &mut Http, now: u64) -> Option<[(u16, u8, i64); 15]> {
     let indices = h.indices.iter().filter(|v| v.index != 0).count() as i64;
     let kg = wire::METRIC_KIND_GAUGE;
     let kc = wire::METRIC_KIND_COUNTER;
-    let samples: [(u16, u8, i64); 15] = [
+    [
         (
             wire::metric_ids::HTTP_CORRELATIONS_INFLIGHT,
             kg,
@@ -1252,8 +1294,7 @@ pub fn take_metrics(h: &mut Http, now: u64) -> Option<[(u16, u8, i64); 15]> {
             kc,
             i64::from(h.admin_dropped),
         ),
-    ];
-    Some(samples)
+    ]
 }
 
 /// `[http] admin op=N conn_id=M` — see the call site's

@@ -78,16 +78,20 @@ Helpers: `wire::encode_proposal_assigned`, `wire::decode_proposal_assigned`.
 - Assignment events are emitted in the same step as `flush_proposal_batch`
   and in the same order proposals were appended to the batch.
 - If `out_proposal_assigned` back-pressures (channel full), the assignment
-  is **dropped** rather than blocking the leader. Producers should treat a
-  missed assignment as a fatal correlation loss for that proposal — the
-  WAL entry still exists, so the message is durable, but the proposer
-  cannot bind it to a packet id. A proposer-side FIFO heuristic is a
-  useful safety net against that case.
-- Role transitions reset pending correlations: both `become_follower`
-  and `become_leader` (`modules/app/consensus/raft.rs`) discard the
-  pending proposal batch and zero its correlation-id slots, so a LOCAL
-  proposal caught in flight across a leadership change never produces
-  an assignment event. Producers should time out and retry.
+  is **owed**, not dropped: it is sent, in order, once the port has room,
+  and proposal intake holds meanwhile (new proposals wait in their
+  channels).
+- A role transition discards the pending, not-yet-appended batch. Each
+  local tagged proposal in it is answered `MSG_PROPOSAL_REFUSED`
+  `NOT_LEADER` (counter `RAFT_BATCH_REFUSALS`). Nothing of it was
+  appended, so a retry is safe.
+- A tagged proposal read off its channel that the batch cannot take is
+  refused at once: `TOO_LARGE` past the batch's capacity, otherwise
+  `THROTTLED`. If even that refusal finds the port full it is counted
+  (`RAFT_PROPOSALS_UNANSWERED`), and this is the one case left
+  unanswered. A full batch is flushed first, so with
+  `proposal_batch_max` > 1 a body that does not fit starts the next
+  entry rather than being dropped.
 - A tagged proposal on a FOLLOWER is forwarded to the leader of its term
   and always answered: the leader's assignment, re-emitted as
   `MSG_PROPOSAL_ASSIGNED` (the index names the entry only with its term —
@@ -107,6 +111,70 @@ Helpers: `wire::encode_proposal_assigned`, `wire::decode_proposal_assigned`.
   [replication.md](../architecture/replication.md) "Follower writes".
   Helpers: `wire::encode_proposal_refused`, `wire::decode_proposal_refused`.
 
+## Delivery contract
+
+What consensus promises, by port:
+
+- **Untagged** (`proposals`): at most once. A follower holds an untagged
+  write unless `forward_proposals` is set, and nothing tells the proposer
+  whether it was appended.
+- **Tagged** (`proposals_tagged`): exactly one answer for every proposal
+  consensus takes off the port. The answer is `MSG_PROPOSAL_ASSIGNED`,
+  after which the entry either commits or another term's entry takes its
+  index, or it is `MSG_PROPOSAL_REFUSED`. The exceptions are a node that
+  crashes and the counted `RAFT_PROPOSALS_UNANSWERED` case above. An
+  answer is not an outcome, though. An assigned entry can still be
+  truncated, and `OUTCOME_UNKNOWN` may yet commit. A proposer that needs
+  its command applied once still keeps a timeout and resends; the halves
+  below make that safe.
+
+Exactly-once is built on top, in two halves that share a key format
+(`wire::IDEMPOTENCY_CMD_MAGIC` `"IDK1"`, registered in `registry.rs`):
+
+- **`proposer_core::Outbox`**, on the proposer. It opens a session by
+  proposing an open entry; the log index that commits it is the proposer's
+  id. It then keys every command `(proposer_id, seq)` and resends each until
+  an entry carrying it commits. It resends on a retryable refusal
+  (`proposer_core::retryable`), when another term's entry commits at its
+  index, when no answer arrives within `answer_timeout_ms`, and when an
+  assigned entry has not committed within `commit_timeout_ms`. The last
+  case covers an entry truncated by a leader change whose index no later
+  entry reaches. Resends back off. A refusal that resending cannot change,
+  such as `TOO_LARGE`, fails the command.
+- **`dedup_core::Dedup`**, in the state machine. It judges each keyed entry
+  in apply order: `Apply`, `Duplicate` (skip it), `Opened`, or `Expired`.
+  The table keeps a high-water mark and a 64-bit window per proposer, and
+  rides in the app snapshot (`Dedup::encode` / `Dedup::decode`). When the
+  table is full, the proposer whose last applied entry is oldest is evicted.
+  Every replica evicts the same one.
+
+Two rules a consumer must keep:
+
+- **Done means committed, not applied.** `Outbox::take_done` reports that
+  the command's entry committed. Whether it applied is the state machine's
+  answer. If that answer is `Expired`, the session was evicted, or the
+  command ran past the window. Surface it, call `Outbox::reopen`, and
+  submit the command again: under a new session the command is new.
+- **Dedup state is replicated state.** Load it from the app snapshot before
+  applying the entries after the snapshot. A replica rebuilt without it
+  applies a duplicate that the other replicas skipped.
+
+`tests/delivery.rs` checks the two halves together against a model log
+that injects `NOT_LEADER`, `OUTCOME_UNKNOWN`, lost answers, dropped
+assignments, duplicated appends and leader changes that truncate. The
+model log is a simulation and not consensus itself: it pins the contract
+the cores rely on, as listed above. Ceilings are in
+[limit_register.md](../architecture/limit_register.md).
+
+The session directory's request namespaces follow the same rule from
+the other side. Each command carries an operation id that the registry
+answers from its record, so a byte-identical retry is safe. A request
+whose proposal consensus refuses `NOT_LEADER` is answered at once with
+`MSG_DIR_NOT_LEADER` (0x8F)
+`[request_id:u64][request msg:u8][leader:u8]`, where `0xFF` means no
+leader is known. The requester can redirect instead of waiting out its
+timeout.
+
 ## See also
 
 - [architecture/replication.md](../architecture/replication.md) — the
@@ -114,5 +182,7 @@ Helpers: `wire::encode_proposal_assigned`, `wire::decode_proposal_assigned`.
 - [architecture/consumer_facade.md](../architecture/consumer_facade.md)
   — typed Rust helpers (`build_tagged_proposal`, `InflightTable`)
   that implement the proposer-side bookkeeping described above.
+- `modules/common/proposer_core.rs`, `modules/common/dedup_core.rs` —
+  the exactly-once halves, in clustor-common.
 - [architecture/wire.md](../architecture/wire.md) — `MSG_CLIENT_PROPOSAL`
   and `MSG_PROPOSAL_ASSIGNED` opcode catalog entries.

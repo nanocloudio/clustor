@@ -4,7 +4,7 @@ entry = "mod.rs"
 hardware_targets = ["bcm2712", "linux"]
 
 # Example replicated consumer — demonstrates how a downstream application
-# wires into a Clustor replica group via `modules/common/replica_facade.rs`.
+# wires into a Clustor replica group via `modules/common/committed_core.rs`.
 # Non-essential: stripping this module from a deployment graph does not
 # affect cluster correctness. Exists as an integration smoke test of the
 # facade contract. See docs/architecture/consumer_facade.md.
@@ -14,19 +14,12 @@ name = "committed_entries"
 direction = "input"
 content_type = "OctetStream"
 
-# State-machine snapshot install from durability.export_chunks.
-# Carries `MSG_APP_SNAPSHOT_CHUNK` and `MSG_APP_SNAPSHOT_RESET`. Optional;
-# leave unwired in graphs that don't run snapshot installs.
+# Images and capture requests from durability.app_snapshot_ctl:
+# `MSG_APP_SNAPSHOT_RESET` / `MSG_APP_SNAPSHOT_CHUNK` (an image to
+# install) and `MSG_APP_SNAPSHOT_REQUEST` (capture the state). Optional;
+# unwired, the example never installs or captures.
 [[ports]]
-name = "snapshot_chunk"
-direction = "input"
-content_type = "OctetStream"
-
-# State-machine snapshot export trigger from durability.app_snapshot_ctl.
-# Payload: `[term:u64 LE][last_included_index:u64 LE]`. Optional; unwired
-# in graphs that don't generate state-machine snapshots.
-[[ports]]
-name = "snapshot_request"
+name = "snapshot_ctl"
 direction = "input"
 content_type = "OctetStream"
 
@@ -42,6 +35,16 @@ content_type = "OctetStream"
 name = "snapshot_export"
 direction = "output"
 content_type = "OctetStream"
+max_record = 35
+
+# `MSG_APP_SNAPSHOT_INSTALLED` `[partition_id:u16][index:u64]` to
+# durability.app_install_ack once an installed image is resident: a
+# follower's durability tells raft the install landed only then.
+[[ports]]
+name = "install_ack"
+direction = "output"
+content_type = "OctetStream"
+max_record = 13
 
 [observability]
 # Minimal downstream demo consumer of consensus.committed_entries.

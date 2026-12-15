@@ -8,7 +8,7 @@
 //! The freed space takes the snapshot, compaction retires the segments
 //! below it, and the reserve is made again before appends resume.
 //!
-//! Path: `<wal_dir>/p<NNNN>_reserve`, or `<p>RSRV.WAL` at the FS root
+//! Path: `<wal_dir>/p<NNNN>_reserve`, or `<pp>RSRV.WAL` at the FS root
 //! (8.3; a four-letter stem, so it collides with no segment name).
 //!
 //! Every FS call here is one non-blocking request re-asked unchanged
@@ -18,12 +18,11 @@
 //! a sparse file reserves nothing.
 
 use super::fs_step::later;
-use super::{
-    ensure_fs_caps, Wal, FS_CLOSE, FS_FSYNC, FS_OPEN_CREATE, FS_PREALLOCATE, FS_UNLINK,
-    WAL_PATH_MAX,
-};
+use super::{ensure_fs_caps, Wal, WAL_PATH_MAX};
 use crate::abi::SyscallTable;
+use crate::fs_seam::{Fs, SysFs};
 use crate::store_dir::StoreDir;
+use crate::store_names::{self, Record};
 use fluxor_abi::answer;
 
 /// Smallest reserve made when no snapshot has been taken yet, or when
@@ -199,14 +198,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable, now: u64) {
         let r = &mut s.reserve;
         match r.phase {
             R_OPEN => {
-                let rc = (sys.provider_call)(
-                    -1,
-                    FS_OPEN_CREATE,
-                    path.as_mut_ptr(),
-                    plen,
-                    core::ptr::null_mut(),
-                    0,
-                );
+                let rc = SysFs(sys).open_create(&path[..plen]);
                 if later(rc) {
                     return;
                 }
@@ -217,15 +209,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable, now: u64) {
                 r.phase = R_ALLOC;
             }
             R_ALLOC => {
-                let cap = r.want.to_le_bytes();
-                let rc = (sys.provider_call)(
-                    r.file,
-                    FS_PREALLOCATE,
-                    cap.as_ptr() as *mut u8,
-                    4,
-                    core::ptr::null_mut(),
-                    0,
-                );
+                let rc = SysFs(sys).preallocate(r.file, r.want);
                 if later(rc) {
                     return;
                 }
@@ -247,14 +231,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable, now: u64) {
                 r.phase = R_SYNC;
             }
             R_SYNC => {
-                let rc = (sys.provider_call)(
-                    r.file,
-                    FS_FSYNC,
-                    core::ptr::null_mut(),
-                    0,
-                    core::ptr::null_mut(),
-                    0,
-                );
+                let rc = SysFs(sys).fsync(r.file);
                 if later(rc) {
                     return;
                 }
@@ -270,14 +247,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable, now: u64) {
             }
             R_CLOSE => {
                 if r.file >= 0 {
-                    let rc = (sys.provider_call)(
-                        r.file,
-                        FS_CLOSE,
-                        core::ptr::null_mut(),
-                        0,
-                        core::ptr::null_mut(),
-                        0,
-                    );
+                    let rc = SysFs(sys).close(r.file);
                     if later(rc) {
                         return;
                     }
@@ -289,14 +259,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable, now: u64) {
                 }
             }
             R_DISCARD => {
-                let rc = (sys.provider_call)(
-                    -1,
-                    FS_UNLINK,
-                    path.as_mut_ptr(),
-                    plen,
-                    core::ptr::null_mut(),
-                    0,
-                );
+                let rc = SysFs(sys).unlink(&path[..plen]);
                 if later(rc) {
                     return;
                 }
@@ -314,14 +277,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable, now: u64) {
                     super::dev_log(sys, 2, b"[wal] reserve unsupported".as_ptr(), 25);
                     return;
                 }
-                let rc = (sys.provider_call)(
-                    -1,
-                    FS_UNLINK,
-                    path.as_mut_ptr(),
-                    plen,
-                    core::ptr::null_mut(),
-                    0,
-                );
+                let rc = SysFs(sys).unlink(&path[..plen]);
                 if later(rc) {
                     return;
                 }
@@ -369,37 +325,5 @@ fn give_up(r: &mut Reserve, now: u64) {
 /// Write the reserve path for `partition_id` into `out` and return its
 /// length (0 when the directory does not fit).
 pub fn encode_reserve_path(partition_id: u16, root: bool, dir: &StoreDir, out: &mut [u8]) -> usize {
-    let cap = out.len();
-    let mut i = 0usize;
-    let nib = |n: u8| if n < 10 { b'0' + n } else { b'a' + n - 10 };
-    if root {
-        out[i] = nib((partition_id & 0xF) as u8);
-        i += 1;
-        for &b in b"RSRV.WAL" {
-            if i < cap {
-                out[i] = b;
-                i += 1;
-            }
-        }
-        return i;
-    }
-    i = match dir.put_prefix(out) {
-        Some(n) if n < cap => n,
-        _ => return 0,
-    };
-    out[i] = b'p';
-    i += 1;
-    for digit in (0..4).rev() {
-        if i < cap {
-            out[i] = nib(((partition_id >> (digit * 4)) & 0xF) as u8);
-            i += 1;
-        }
-    }
-    for &b in b"_reserve" {
-        if i < cap {
-            out[i] = b;
-            i += 1;
-        }
-    }
-    i
+    store_names::encode(partition_id, Record::Reserve, root, dir, out)
 }

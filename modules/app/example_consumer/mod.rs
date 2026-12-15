@@ -1,35 +1,34 @@
-//! Example replicated consumer module.
-//!
-//! A minimal reference implementation showing how a downstream
-//! application (Loam, Lattice, future siblings) plugs into a Clustor
-//! replica group through the typed surface in
-//! `modules/common/replica_facade.rs`.
+//! Example replicated consumer module: the reference for building a
+//! state machine on a Clustor replica group with
+//! `modules/common/committed_core.rs`.
 //!
 //! What it does:
 //!
-//! - Subscribes to `consensus.committed_entries` and processes
-//!   each `MSG_COMMITTED_ENTRY` in strict commit-index order, using
-//!   `CommittedSubscriber::ingest_committed_entry`.
-//! - Maintains a tiny xor-accumulator over each committed command
-//!   body so an external observer can see deterministic state
-//!   (every replica running this module should arrive at the same
-//!   accumulator value after the same sequence of commits).
-//! - Emits a heartbeat metric on `out_metrics` carrying
-//!   `(applied_index:u64, applied_count:u32, accumulator:u32)`. This
-//!   is the only way an operator confirms the per-entry stream is
-//!   flowing end-to-end without inspecting the WAL.
+//! - Applies each `MSG_COMMITTED_ENTRY` from `consensus.committed_entries`
+//!   in index order. Each frame is peeked, judged by the core and
+//!   discarded only once applied (or a duplicate), so a frame the
+//!   state machine has not taken stays in the channel: no retain buffer.
+//! - Keeps a xor-accumulator over every committed body: deterministic,
+//!   so every replica reaches the same value at the same index.
+//! - Installs images durability sends on `snapshot_ctl` (a follower's
+//!   catch-up, or the node's own snapshot at boot) through the core,
+//!   which owns the cursor jump, and acknowledges each on `install_ack`.
+//! - Answers durability's capture requests on `snapshot_export` with its
+//!   state, stamped with its own applied position (authoritative: the
+//!   request's position is a hint).
+//! - Logs `[example] acc=<hex8> idx=<n>` each second, which the e2e
+//!   compares across replicas, and emits a heartbeat metric.
 //!
 //! Wire shape:
 //!
-//!   in[0]  committed_entries     ← consensus.committed_entries
-//!   out[0] metrics               → operations.ingest
+//!   in[0]  committed_entries  <- consensus.committed_entries
+//!   in[1]  snapshot_ctl       <- durability.app_snapshot_ctl
+//!   out[0] metrics            -> (optional)
+//!   out[1] snapshot_export    -> durability.app_snapshot_body
+//!   out[2] install_ack        -> durability.app_install_ack
 //!
-//! This module is intentionally non-essential to the cluster's
-//! correctness — it never proposes, never participates in quorum,
-//! never gates anything else. Strip it from a deployment graph and
-//! the cluster keeps running unchanged. It exists as a smoke test
-//! that the facade contract is integration-correct, not just
-//! unit-test correct.
+//! Non-essential to the cluster: it never proposes, never gates
+//! anything. Strip it from a graph and the cluster runs unchanged.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -40,6 +39,8 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../common/chan_seam.rs"]
+pub mod chan_seam;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
@@ -48,43 +49,58 @@ pub mod wire_channels;
 #[path = "../../common/replica_facade.rs"]
 pub mod replica_facade;
 
+#[path = "../../common/committed_core.rs"]
+pub mod committed_core;
+
 #[path = "../../common/wal_frame.rs"]
 pub mod wal_frame;
 
-use replica_facade::{CommitOrderError, CommittedSubscriber};
+use committed_core::{Capture, CommittedCore, Install, Next};
+use wire_channels::Read;
+
+// The facade's command limit is the WAL's entry body limit by definition.
+const _: () = assert!(replica_facade::MAX_COMMAND_BYTES == wal_frame::MAX_ENTRY_BODY);
+
+/// The partition this example follows. Its graphs host one, and the
+/// image stream it installs from names none, so an image is this
+/// partition's.
+const PARTITION: u16 = 0;
 
 const HEARTBEAT_INTERVAL_MS: u64 = 1000;
-/// Frame-payload staging: a `MSG_COMMITTED_ENTRY` payload is the full
-/// entry (`ENTRY_PROLOGUE` + body = `MAX_ENTRY_LEN`), not just the body.
-/// The slack covers the larger `MSG_APP_SNAPSHOT_CHUNK` header.
-const SCRATCH_BUF_BYTES: usize = wal_frame::MAX_ENTRY_LEN + 32;
+/// Entries applied per step at most.
+const APPLY_PER_STEP: usize = 16;
+/// Frame staging: the larger of a committed entry (`MAX_ENTRY_LEN` plus
+/// its 18-byte header) and an image chunk (durability's
+/// `app_snapshot_ctl` `max_record`, 4124).
+const SCRATCH_BUF_BYTES: usize = 4128;
+const _: () =
+    assert!(SCRATCH_BUF_BYTES >= replica_facade::COMMITTED_ENTRY_HDR + wal_frame::MAX_ENTRY_LEN);
 
 #[repr(C)]
 struct ModuleState {
     syscalls: *const SyscallTable,
-    in_entries: i32, // in[0]: MSG_COMMITTED_ENTRY from consensus.committed_entries
-    in_snapshot_chunk: i32, // in[1]: MSG_APP_SNAPSHOT_CHUNK / MSG_APP_SNAPSHOT_RESET
-    in_snapshot_request: i32, // in[2]: MSG_APP_SNAPSHOT_REQUEST
-    out_metrics: i32, // out[0]: MSG_METRICS to operations
-    out_snapshot_export: i32, // out[1]: MSG_APP_SNAPSHOT_CHUNK back to durability
+    in_entries: i32,          // in[0]: MSG_COMMITTED_ENTRY
+    in_snapshot_ctl: i32,     // in[1]: MSG_APP_SNAPSHOT_REQUEST / _RESET / _CHUNK
+    out_metrics: i32,         // out[0]
+    out_snapshot_export: i32, // out[1]: MSG_APP_SNAPSHOT_CHUNK
+    out_install_ack: i32,     // out[2]: MSG_APP_SNAPSHOT_INSTALLED
 
-    /// Strict-commit-order subscriber for the per-entry stream.
-    subscriber: CommittedSubscriber,
+    /// Cursors and installs: what each frame is to this state machine.
+    core: CommittedCore,
 
-    /// Deterministic state: xor of every byte of every committed body
-    /// the subscriber has accepted, folded down to a u32. Same
-    /// command sequence → same accumulator on every replica.
+    /// The state: a xor over every applied body. Same entries, same
+    /// value, on every replica.
     accumulator: u32,
-    applied_count: u32,
+    /// An installed image's index whose acknowledgement is still owed.
+    ack_owed: u64,
+    /// A capture request not yet answered (its channel was full, or an
+    /// image was half-fed).
+    export_owed: Option<Capture>,
 
-    /// Count of gaps observed on the per-entry stream. Non-zero is a
-    /// signal that the consumer fell behind consensus's ring;
-    /// the right recovery is a snapshot install (out of scope for
-    /// this example).
-    stream_gaps: u32,
-    /// Count of snapshot chunks accepted via the install path.
-    snapshot_chunks_in: u32,
-    /// Count of export chunks we've emitted in response to a request.
+    applied_count: u32,
+    /// Steps a gap held the stream (an image may still close it).
+    gap_steps: u32,
+    installs: u32,
     snapshot_chunks_out: u32,
     last_metrics_ms: u64,
 
@@ -109,8 +125,6 @@ pub extern "C" fn module_new(
     // the kernel passes a valid, exclusively-borrowed `state` of
     // at least `MODULE_STATE_BYTES` bytes, and a `syscalls`
     // table whose function pointers reach live kernel routines.
-    // The dereferences and syscall invocations below rely on
-    // those guarantees.
     unsafe {
         if syscalls.is_null() || state.is_null() {
             return -1;
@@ -122,19 +136,28 @@ pub extern "C" fn module_new(
         let sys = &*(syscalls as *const SyscallTable);
         s.syscalls = sys;
         s.in_entries = in_chan;
+        s.in_snapshot_ctl = dev_channel_port(sys, 0, 1);
         s.out_metrics = out_chan;
-        s.in_snapshot_chunk = dev_channel_port(sys, 0, 1);
-        s.in_snapshot_request = dev_channel_port(sys, 0, 2);
         s.out_snapshot_export = dev_channel_port(sys, 1, 1);
-        s.subscriber = CommittedSubscriber::new(0);
+        s.out_install_ack = dev_channel_port(sys, 1, 2);
+        s.core = CommittedCore::new();
         s.accumulator = 0;
+        s.ack_owed = 0;
+        s.export_owed = None;
         s.applied_count = 0;
-        s.stream_gaps = 0;
-        s.snapshot_chunks_in = 0;
+        s.gap_steps = 0;
+        s.installs = 0;
         s.snapshot_chunks_out = 0;
         s.last_metrics_ms = 0;
         dev_log(sys, 3, b"[example] init".as_ptr(), 14);
         0
+    }
+}
+
+/// Fold `bytes` into the accumulator.
+fn fold(acc: &mut u32, bytes: &[u8]) {
+    for (i, &b) in bytes.iter().enumerate() {
+        *acc ^= (b as u32).rotate_left((i & 0x1f) as u32);
     }
 }
 
@@ -145,151 +168,226 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // the kernel passes a valid, exclusively-borrowed `state` of
     // at least `MODULE_STATE_BYTES` bytes, and a `syscalls`
     // table whose function pointers reach live kernel routines.
-    // The dereferences and syscall invocations below rely on
-    // those guarantees.
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
+        let mut worked = false;
 
-        // 1) Drain up to 16 committed entries per step. The handler is
-        //    a pure xor over the body bytes — deterministic, no I/O.
-        for _ in 0..16 {
-            let Some((msg_type, plen)) = wire_channels::next_msg(sys, s.in_entries, &mut s.msg_buf)
-            else {
-                break;
+        // 1) Images and capture requests first: an image that closes a
+        //    gap lets the held entry apply in this same step.
+        worked |= drain_snapshot_ctl(s, sys);
+        if let Some(capture) = s.export_owed {
+            export(s, sys, capture);
+        }
+        if s.ack_owed != 0 && s.out_install_ack >= 0 {
+            let ack = committed_core::encode_install_ack(PARTITION, s.ack_owed);
+            if wire_channels::channel_write_msg(
+                sys,
+                s.out_install_ack,
+                wire::MSG_APP_SNAPSHOT_INSTALLED,
+                &ack,
+            ) > 0
+            {
+                s.ack_owed = 0;
+            }
+        }
+
+        // 2) Committed entries: peek, judge, apply, then take the frame.
+        for _ in 0..APPLY_PER_STEP {
+            let (msg_type, plen) = match wire_channels::peek_msg(sys, s.in_entries, &mut s.msg_buf)
+            {
+                Read::Frame(mt, n) => (mt, n),
+                Read::Empty => break,
+                // Dropped whole by the reader; the core sees the gap.
+                Read::Oversize(_) => continue,
             };
-            if msg_type != wire::MSG_COMMITTED_ENTRY {
-                continue;
-            }
-            let plen = plen as usize;
-            match s.subscriber.ingest_committed_entry(&s.msg_buf[..plen]) {
-                Ok(entry) => {
-                    // Deterministic application: xor every body byte
-                    // into a u32 accumulator. Trivially reproducible
-                    // across replicas given the same byte stream.
+            let mut take = true;
+            let judged = if msg_type == wire::MSG_COMMITTED_ENTRY {
+                s.core.next(&s.msg_buf[..plen as usize])
+            } else {
+                Ok(Next::Duplicate {
+                    partition_id: PARTITION,
+                    index: 0,
+                })
+            };
+            match judged {
+                Ok(Next::Apply(entry)) => {
                     let mut acc = s.accumulator;
-                    for (i, &b) in entry.command.iter().enumerate() {
-                        acc ^= (b as u32).rotate_left((i & 0x1f) as u32);
-                    }
+                    fold(&mut acc, entry.command);
                     s.accumulator = acc;
+                    let _ = s.core.applied(&entry);
                     s.applied_count = s.applied_count.saturating_add(1);
-                    dev_log(sys, 3, b"[example] applied".as_ptr(), 17);
                 }
-                Err(CommitOrderError::GapInPerEntryStream { .. }) => {
-                    s.stream_gaps = s.stream_gaps.saturating_add(1);
-                    dev_log(sys, 2, b"[example] gap".as_ptr(), 13);
-                    // No recovery in the example. A real consumer
-                    // would request a snapshot install here.
+                Ok(Next::Duplicate { .. }) => {}
+                Ok(Next::Gap { .. }) => {
+                    // Leave it: an image may be on its way. Counted per
+                    // step so a stream that truly lost entries shows.
+                    s.gap_steps = s.gap_steps.saturating_add(1);
+                    take = false;
                 }
-                Err(_) => {
-                    // Malformed / non-monotonic — log and drop. The
-                    // facade rejected the message; cursor is unchanged.
-                    dev_log(sys, 2, b"[example] bad".as_ptr(), 13);
-                }
+                Ok(Next::Hold { .. }) => take = false,
+                // A frame no partition can place, or a producer that
+                // broke order: drop it and say so.
+                Err(_) => dev_log(sys, 1, b"[example] bad entry".as_ptr(), 19),
             }
+            if !take {
+                break;
+            }
+            wire_channels::discard_msg(sys, s.in_entries, plen);
+            worked = true;
         }
 
-        // 1b) Drain incoming state-machine snapshot chunks.
-        //     The example accumulator has trivial state — a u32 xor —
-        //     so a "snapshot" is just that u32. On reset, zero the
-        //     state and accept incoming chunks as the new accumulator
-        //     value; on done, fast-forward subscriber cursor to the
-        //     snapshot index.
-        if s.in_snapshot_chunk >= 0 {
-            for _ in 0..4 {
-                let Some((msg_type, plen)) =
-                    wire_channels::next_msg(sys, s.in_snapshot_chunk, &mut s.msg_buf)
-                else {
-                    break;
-                };
-                let pl = plen as usize;
-                match msg_type {
-                    wire::MSG_APP_SNAPSHOT_RESET => {
-                        if pl >= 16 {
-                            s.accumulator = 0;
-                            s.applied_count = 0;
-                            // The subscriber's cursor will be re-armed when
-                            // the chunk stream ends with `done = 1` below.
-                        }
-                    }
-                    wire::MSG_APP_SNAPSHOT_CHUNK => {
-                        if let Some((term, last_idx, _off, done, hdr)) =
-                            wire::decode_app_snapshot_chunk(&s.msg_buf[..pl])
-                        {
-                            // Apply chunk body to local state. The
-                            // example body is a u32 LE accumulator
-                            // value; the consumer xors successive
-                            // chunks together.
-                            let body = &s.msg_buf[hdr..pl];
-                            for (i, &b) in body.iter().enumerate() {
-                                s.accumulator ^= (b as u32).rotate_left((i & 0x1f) as u32);
-                            }
-                            s.snapshot_chunks_in = s.snapshot_chunks_in.saturating_add(1);
-                            if done {
-                                // Fast-forward the subscriber so the
-                                // next committed entry must have index
-                                // last_idx + 1; gaps below the snapshot
-                                // are no longer errors.
-                                s.subscriber = CommittedSubscriber::new(last_idx);
-                                let _ = term;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        heartbeat(s, sys);
 
-        // 1c) Honour export requests by emitting our trivial accumulator
-        //     as a single chunk back to durability.
-        if s.in_snapshot_request >= 0 && s.out_snapshot_export >= 0 {
-            for _ in 0..2 {
-                let Some((msg_type, plen)) =
-                    wire_channels::next_msg(sys, s.in_snapshot_request, &mut s.msg_buf)
-                else {
-                    break;
-                };
-                if msg_type != wire::MSG_APP_SNAPSHOT_REQUEST {
-                    continue;
-                }
-                let Some((term, last_idx)) = wire::decode_term_index(&s.msg_buf[..plen as usize])
-                else {
-                    continue;
-                };
-                if !wire_channels::writable(sys, s.out_snapshot_export) {
-                    continue;
-                }
-                let body = s.accumulator.to_le_bytes();
-                let mut out = [0u8; wire::APP_SNAPSHOT_HDR + 4];
-                let n = wire::encode_app_snapshot_chunk(&mut out, term, last_idx, 0, true, &body);
-                if n > 0 {
-                    wire_channels::channel_write_msg(
-                        sys,
-                        s.out_snapshot_export,
-                        wire::MSG_APP_SNAPSHOT_CHUNK,
-                        &out[..n],
-                    );
-                    s.snapshot_chunks_out = s.snapshot_chunks_out.saturating_add(1);
-                }
-            }
+        if worked {
+            dev_report_step_effect(sys, step_effect::WORK_DONE);
         }
-
-        // 2) Heartbeat metrics so an external observer can confirm the
-        //    consumer is making progress.
-        let now = dev_millis(sys);
-        if now.wrapping_sub(s.last_metrics_ms) >= HEARTBEAT_INTERVAL_MS && s.out_metrics >= 0 {
-            s.last_metrics_ms = now;
-            let mut buf = [0u8; 24];
-            buf[0..8].copy_from_slice(&s.subscriber.cursor().to_le_bytes());
-            buf[8..12].copy_from_slice(&s.applied_count.to_le_bytes());
-            buf[12..16].copy_from_slice(&s.accumulator.to_le_bytes());
-            buf[16..20].copy_from_slice(&s.stream_gaps.to_le_bytes());
-            buf[20..24].copy_from_slice(&(s.subscriber.last_term() as u32).to_le_bytes());
-            if wire_channels::writable(sys, s.out_metrics) {
-                wire_channels::channel_write_msg(sys, s.out_metrics, wire::MSG_METRICS, &buf);
-            }
-        }
-
         StepReturn::Continue
+    }
+}
+
+/// Drain image frames and capture requests. True when a frame was taken.
+///
+/// # Safety
+/// `sys` must reach live kernel routines.
+unsafe fn drain_snapshot_ctl(s: &mut ModuleState, sys: &SyscallTable) -> bool {
+    let mut worked = false;
+    for _ in 0..4 {
+        // The state must not change under an owed capture, so images
+        // wait for it, unless one is half-fed: the capture waits for
+        // that instead (`export`), and the image must be let finish.
+        if s.export_owed.is_some() && !s.core.holding(PARTITION) {
+            break;
+        }
+        let Some((msg_type, plen)) =
+            wire_channels::next_msg(sys, s.in_snapshot_ctl, &mut s.msg_buf)
+        else {
+            break;
+        };
+        worked = true;
+        if let Some(capture) =
+            committed_core::capture_request(msg_type, &s.msg_buf[..plen as usize])
+        {
+            s.export_owed = Some(capture);
+            continue;
+        }
+        match s
+            .core
+            .install(PARTITION, msg_type, &s.msg_buf[..plen as usize])
+        {
+            Ok(Some(Install::Begin { .. })) => s.accumulator = 0,
+            // The image is the accumulator, 4 bytes LE, in one chunk
+            // (`export`): a chunk short of the end is no image of ours.
+            Ok(Some(Install::Chunk { .. })) => {
+                dev_log(sys, 1, b"[example] bad image".as_ptr(), 19);
+            }
+            Ok(Some(Install::Reset {
+                base_index, body, ..
+            })) => {
+                let Ok(acc) = <[u8; 4]>::try_from(body) else {
+                    dev_log(sys, 1, b"[example] bad image".as_ptr(), 19);
+                    continue;
+                };
+                s.accumulator = u32::from_le_bytes(acc);
+                s.ack_owed = base_index;
+                s.installs = s.installs.saturating_add(1);
+                dev_log(sys, 3, b"[example] installed".as_ptr(), 19);
+            }
+            Ok(Some(Install::Held { base_index, .. })) => s.ack_owed = base_index,
+            Ok(Some(Install::Abandoned { .. })) => {
+                dev_log(sys, 2, b"[example] install abandoned".as_ptr(), 27);
+            }
+            Ok(None) => {}
+            Err(_) => dev_log(sys, 1, b"[example] bad image".as_ptr(), 19),
+        }
+    }
+    worked
+}
+
+/// Answer a capture request: the whole state in one chunk, labelled
+/// with this replica's applied position.
+///
+/// # Safety
+/// `sys` must reach live kernel routines.
+unsafe fn export(s: &mut ModuleState, sys: &SyscallTable, capture: Capture) {
+    if s.out_snapshot_export < 0 {
+        s.export_owed = None;
+        return;
+    }
+    // An image half-fed is no state to capture.
+    if s.core.holding(PARTITION) {
+        return;
+    }
+    let body = s.accumulator.to_le_bytes();
+    let mut out = [0u8; wire::APP_SNAPSHOT_HDR + 4];
+    let Some((msg_type, n)) = committed_core::encode_capture_chunk(
+        &mut out,
+        capture,
+        s.core.last_term(PARTITION),
+        s.core.cursor(PARTITION),
+        0,
+        true,
+        &body,
+    ) else {
+        s.export_owed = None;
+        return;
+    };
+    if wire_channels::channel_write_msg(sys, s.out_snapshot_export, msg_type, &out[..n]) > 0 {
+        s.export_owed = None;
+        s.snapshot_chunks_out = s.snapshot_chunks_out.saturating_add(1);
+    }
+}
+
+/// Once a second: the state as `[example] acc=<hex8> idx=<n>`, and the
+/// heartbeat metric `(cursor:u64, applied:u32, acc:u32, gap_steps:u32,
+/// installs:u32)`.
+///
+/// # Safety
+/// `sys` must reach live kernel routines.
+unsafe fn heartbeat(s: &mut ModuleState, sys: &SyscallTable) {
+    let now = dev_millis(sys);
+    if now.wrapping_sub(s.last_metrics_ms) < HEARTBEAT_INTERVAL_MS {
+        return;
+    }
+    s.last_metrics_ms = now;
+    let cursor = s.core.cursor(PARTITION);
+    let mut line = [0u8; 48];
+    let head = b"[example] acc=";
+    line[..head.len()].copy_from_slice(head);
+    let mut n = head.len();
+    for k in (0..8).rev() {
+        line[n] = b"0123456789abcdef"[((s.accumulator >> (k * 4)) & 0xf) as usize];
+        n += 1;
+    }
+    for &b in b" idx=" {
+        line[n] = b;
+        n += 1;
+    }
+    let mut digits = [0u8; 20];
+    let mut d = 0;
+    let mut v = cursor;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        line[n] = digits[d];
+        n += 1;
+    }
+    dev_log(sys, 3, line.as_ptr(), n);
+
+    if s.out_metrics >= 0 && wire_channels::writable(sys, s.out_metrics) {
+        let mut buf = [0u8; 24];
+        buf[0..8].copy_from_slice(&cursor.to_le_bytes());
+        buf[8..12].copy_from_slice(&s.applied_count.to_le_bytes());
+        buf[12..16].copy_from_slice(&s.accumulator.to_le_bytes());
+        buf[16..20].copy_from_slice(&s.gap_steps.to_le_bytes());
+        buf[20..24].copy_from_slice(&s.installs.to_le_bytes());
+        wire_channels::channel_write_msg(sys, s.out_metrics, wire::MSG_METRICS, &buf);
     }
 }

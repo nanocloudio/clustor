@@ -52,9 +52,9 @@ pub const fn meta_posture_ok(persist_meta: u8, durability_mode: u8) -> bool {
 }
 
 /// Partition ids a root-layout store (`root_path = 1`) can name. Root
-/// names carry one hex digit of partition id, so ids 16 and above would
-/// collide with ids 0..15.
-pub const ROOT_LAYOUT_PARTITIONS: usize = 16;
+/// names (`store_names.rs`) carry two hex digits of partition id, so ids
+/// 256 and above would collide with ids 0..255.
+pub const ROOT_LAYOUT_PARTITIONS: usize = 256;
 
 /// Whether a store in layout `root_path` can name `partition_id` without
 /// colliding with another partition's files.

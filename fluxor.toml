@@ -75,13 +75,12 @@ max_inline_lines = 80
 files = [
     "tests/fs_async.rs",
     "tests/gateway_namespaces.rs",
+    "tests/kernel_steps.rs",
     "tests/name_fence.rs",
     "tests/operations_exchange.rs",
-    "tests/operations_tenant.rs",
     "tests/raft_fault_matrix.rs",
     "tests/raft_meta.rs",
     "tests/rbac_identity.rs",
-    "tests/sealed_records.rs",
     "tests/sealed_wal.rs",
     "tests/snap_pointer.rs",
     "tests/wal_scan.rs",
@@ -117,10 +116,10 @@ files = [
     "tests/flow_token.rs",
     "tests/fs_async.rs",
     "tests/gateway_namespaces.rs",
+    "tests/kernel_steps.rs",
     "tests/name_fence.rs",
     "tests/operation_registry.rs",
     "tests/operations_exchange.rs",
-    "tests/operations_tenant.rs",
     "tests/raft_fault_matrix.rs",
     "tests/raft_meta.rs",
     "tests/rbac_identity.rs",
@@ -132,8 +131,10 @@ files = [
     "tests/vip_owner_width.rs",
     "tests/vip_registry.rs",
     "tests/vip_token_reissue.rs",
+    "tests/wal_replay_seam.rs",
     "tests/wal_scan.rs",
     "tests/wal_truncate.rs",
+    "tests/wire_channels_read.rs",
 ]
 lints = ["dead_code"]
 reason = """These host tests mount module and SDK sources whole into one test crate and \
@@ -144,16 +145,18 @@ tests' to use."""
 files = [
     "tests/fs_async.rs",
     "tests/gateway_namespaces.rs",
+    "tests/kernel_steps.rs",
     "tests/name_fence.rs",
     "tests/operations_exchange.rs",
-    "tests/operations_tenant.rs",
     "tests/raft_fault_matrix.rs",
     "tests/raft_meta.rs",
     "tests/rbac_identity.rs",
     "tests/sealed_wal.rs",
     "tests/snap_pointer.rs",
+    "tests/wal_replay_seam.rs",
     "tests/wal_scan.rs",
     "tests/wal_truncate.rs",
+    "tests/wire_channels_read.rs",
 ]
 lints = ["clippy::all", "clippy::pedantic"]
 reason = """These host tests compile no_std PIC module sources verbatim into a host crate; \
@@ -169,6 +172,7 @@ files = [
     "tests/raft_meta.rs",
     "tests/sealed_wal.rs",
     "tests/snap_pointer.rs",
+    "tests/wal_replay_seam.rs",
     "tests/wal_scan.rs",
     "tests/wal_truncate.rs",
 ]
@@ -185,12 +189,3 @@ dir = "configs"
 # when actually launching a node. See `fluxor up` / per-rig profiles
 # for runtime substitutions.
 vars = { SELF_ID = "0", LISTEN_PORT = "9090", PEER0_PORT = "9090", PEER1_PORT = "9091", PEER2_PORT = "9092", PEER3_PORT = "9093", PEER4_PORT = "9094", HTTP_PORT = "19090", PKI_DIR = "tests/fixtures/peer_pki", STACK_DIR = "packaging/stack" }
-
-[required]
-# Optional wire-ABI assertion (defense in depth). The authoritative
-# ABI is derived from the resolved fluxor version in `[dependencies]`
-# above; this pin makes any drift fail the version-skew phase of
-# `fluxor ci` explicitly rather than as a downstream link error.
-# Bump only when fluxor's `modules/sdk/wire.rs::ABI_VERSION`
-# changes (module headers / channel hints / contract ids break).
-fluxor = { abi = 1 }

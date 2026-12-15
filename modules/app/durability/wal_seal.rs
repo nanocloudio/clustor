@@ -35,7 +35,7 @@
 //!
 //! ## Allocator state
 //!
-//! Two slot files (`<wal_dir>/p<NNNN>_seal<0|1>`, `<p>SEAL<0|1>.WAL` at the FS
+//! Two slot files (`<wal_dir>/p<NNNN>_seal<0|1>`, `<pp>SEAL<0|1>.WAL` at the FS
 //! root) hold the A/B record below; the higher valid generation wins
 //! and a write goes to the other slot, so a torn write loses at most
 //! the record being written. Each record is HMAC-SHA256 authenticated
@@ -92,32 +92,29 @@
 
 use super::fs_step::{self, later, Io};
 use super::sealed as sr;
+use super::sealed::{EpochMark, MAX_MARKS, STATE_LEN, STATE_MAC_OFF, STATE_MAGIC};
 use super::{
     dev_log, end_replay_segment, fence_wal_dir, note_config, note_ledger_ack, publish_name,
-    record_entry_loc, wal_frame, wire, wire_channels, write_part, Step, Wal, FS_CLOSE, FS_FSYNC,
-    FS_MKDIR, FS_OPEN, FS_OPEN_CREATE, FS_WRITE, WAL_PATH_MAX,
+    record_entry_loc, wal_frame, wire, wire_channels, write_part, Step, Wal, WAL_PATH_MAX,
 };
 use crate::abi::contracts::key_vault as kv;
 use crate::abi::SyscallTable;
+use crate::fs_seam::{Fs, SysFs, WriteOp};
 use crate::store_dir::{StoreDir, STORE_DIR_MAX};
+use crate::store_names;
+use crate::vault_seam::SysVault;
 use fluxor_rt::StepReturn;
 
 use fluxor_abi::answer;
 
 /// Incarnations reserved per allocator write.
 pub const INCARNATION_STRIDE: u64 = 64;
-/// Epoch marks the allocator state carries: the live epochs of one
-/// group. A rotation that would need a ninth waits for compaction.
-pub const MAX_MARKS: usize = 8;
 /// Masters of older epochs held open for reading at once.
 const MASTER_CACHE: usize = 4;
 /// Incarnations remembered by replay to catch one reappearing in a
 /// later segment.
 const SEEN_INCARNATIONS: usize = 16;
 
-pub const STATE_LEN: usize = 176;
-const STATE_MAC_OFF: usize = 144;
-const STATE_MAGIC: [u8; 4] = *b"CLWS";
 /// Purpose label of the allocator-state MAC key.
 const STATE_LABEL: &[u8] = b"clustor/wal-state";
 
@@ -143,22 +140,6 @@ pub mod fault {
     /// The vault refused: suite not offered, master not persisted, no
     /// slot, or an unknown `aead` value.
     pub const VAULT: u8 = 6;
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-pub struct EpochMark {
-    pub epoch: u32,
-    pub first_segment: u32,
-}
-
-impl EpochMark {
-    const fn zero() -> Self {
-        Self {
-            epoch: 0,
-            first_segment: 0,
-        }
-    }
 }
 
 #[repr(C)]
@@ -416,11 +397,11 @@ fn master_label(w: Who, epoch: u32, out: &mut [u8; sr::MASTER_LABEL_CAP]) -> usi
 unsafe fn open_master(w: Who, sys: &SyscallTable, epoch: u32, create: bool) -> i32 {
     let mut label = [0u8; sr::MASTER_LABEL_CAP];
     let n = master_label(w, epoch, &mut label);
-    let h = sr::open_master(sys, &label[..n], create);
+    let h = sr::open_master(&SysVault(sys), &label[..n], create);
     if h < 0 {
         return h;
     }
-    if !sr::persisted(sys, h) {
+    if !sr::persisted(&SysVault(sys), h) {
         return -5;
     }
     h
@@ -456,7 +437,7 @@ unsafe fn master_for(z: &mut WalSeal, w: Who, sys: &SyscallTable, epoch: u32) ->
         }
     }
     if z.masters[slot].1 >= 0 {
-        sr::destroy(sys, z.masters[slot].1);
+        sr::destroy(&SysVault(sys), z.masters[slot].1);
     }
     z.masters[slot] = (epoch, h);
     h
@@ -486,11 +467,18 @@ unsafe fn key_for(
     }
     let ctx = sr::wal_context(&identity(z, w), epoch, inc);
     let usage = kv::usage::SEAL | kv::usage::OPEN;
-    let k = sr::derive(sys, master, vault_suite(z), usage, sr::WAL_LABEL, &ctx);
+    let k = sr::derive(
+        &SysVault(sys),
+        master,
+        vault_suite(z),
+        usage,
+        sr::WAL_LABEL,
+        &ctx,
+    );
     if k < 0 {
         return k;
     }
-    sr::destroy(sys, z.read_key);
+    sr::destroy(&SysVault(sys), z.read_key);
     z.read_key = k;
     z.read_epoch = epoch;
     z.read_inc = *inc;
@@ -504,7 +492,7 @@ unsafe fn key_for(
 /// `sys` must reach live kernel routines per the module ABI.
 pub unsafe fn close_incarnation(s: &mut Wal, sys: &SyscallTable) {
     if s.seal.write_open {
-        sr::destroy(sys, s.seal.write_key);
+        sr::destroy(&SysVault(sys), s.seal.write_key);
         s.seal.write_key = -1;
         s.seal.write_open = false;
     }
@@ -519,40 +507,13 @@ fn state_path(
     slot: u8,
     out: &mut [u8; WAL_PATH_MAX],
 ) -> usize {
-    let mut i = 0usize;
-    let hex = |n: u8| if n < 10 { b'0' + n } else { b'a' + n - 10 };
-    if root {
-        out[i] = hex((partition_id & 0xF) as u8);
-        i += 1;
-        for &b in b"SEAL" {
-            out[i] = b;
-            i += 1;
-        }
-        out[i] = b'0' + (slot & 1);
-        i += 1;
-        for &b in b".WAL" {
-            out[i] = b;
-            i += 1;
-        }
-        return i;
-    }
-    // `<wal_dir>/p`; `WAL_PATH_MAX` holds the directory and the name.
-    i = match dir.put_prefix(out) {
-        Some(n) => n,
-        None => return 0,
-    };
-    out[i] = b'p';
-    i += 1;
-    for digit in (0..4).rev() {
-        out[i] = hex(((partition_id >> (digit * 4)) & 0xF) as u8);
-        i += 1;
-    }
-    for &b in b"_seal" {
-        out[i] = b;
-        i += 1;
-    }
-    out[i] = b'0' + (slot & 1);
-    i + 1
+    store_names::encode(
+        partition_id,
+        store_names::Record::Seal { slot },
+        root,
+        dir,
+        out,
+    )
 }
 
 /// The fields of one allocator record.
@@ -586,55 +547,24 @@ fn encode_record(s: &Wal, r: &Record, out: &mut [u8; STATE_LEN]) {
     }
 }
 
-fn rd_u32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-fn rd_u64(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes([
-        b[at],
-        b[at + 1],
-        b[at + 2],
-        b[at + 3],
-        b[at + 4],
-        b[at + 5],
-        b[at + 6],
-        b[at + 7],
-    ])
-}
-
 /// Parse a record's fields, refusing one for another group, replica or
 /// cluster, or with non-zero reserved bytes. Its MAC is checked apart.
 fn decode_record(s: &Wal, b: &[u8; STATE_LEN]) -> Option<Record> {
-    if b[0..4] != STATE_MAGIC
-        || rd_u32(b, 4) != 0
-        || b[22] != 0
-        || b[23] != 0
-        || rd_u64(b, 136) != 0
-        || b[32..48] != s.seal.cluster
-        || rd_u64(b, 48) != u64::from(s.partition_id)
-        || rd_u64(b, 56) != u64::from(s.self_id)
+    let r = sr::seal_state_decode(b)?;
+    if r.cluster != s.seal.cluster
+        || r.partition != u64::from(s.partition_id)
+        || r.replica != u64::from(s.self_id)
     {
         return None;
     }
-    let mark_count = rd_u32(b, 68);
-    if mark_count as usize > MAX_MARKS {
-        return None;
-    }
-    let mut marks = [EpochMark::zero(); MAX_MARKS];
-    for (i, m) in marks.iter_mut().enumerate().take(mark_count as usize) {
-        let at = 72 + i * 8;
-        m.epoch = rd_u32(b, at);
-        m.first_segment = rd_u32(b, at + 4);
-    }
     Some(Record {
-        gen: rd_u64(b, 8),
-        epoch: rd_u32(b, 16),
-        suite: u16::from_le_bytes([b[20], b[21]]),
-        inc_reserved: rd_u64(b, 24),
-        oldest_epoch: rd_u32(b, 64),
-        marks,
-        mark_count: mark_count as u8,
+        gen: r.generation,
+        epoch: r.epoch,
+        suite: r.suite,
+        inc_reserved: r.inc_reserved,
+        oldest_epoch: r.oldest_epoch,
+        marks: r.marks,
+        mark_count: r.mark_count,
     })
 }
 
@@ -645,7 +575,7 @@ unsafe fn state_key(s: &Wal, sys: &SyscallTable, master: i32) -> i32 {
     ctx[16..24].copy_from_slice(&u64::from(s.partition_id).to_le_bytes());
     ctx[24..32].copy_from_slice(&u64::from(s.self_id).to_le_bytes());
     sr::derive(
-        sys,
+        &SysVault(sys),
         master,
         kv::suite::HMAC_SHA256,
         kv::usage::SIGN | kv::usage::VERIFY,
@@ -718,14 +648,7 @@ unsafe fn read_slot(s: &mut Wal, sys: &SyscallTable, slot: u8) -> Option<SlotRea
     if s.seal.rd_file < 0 {
         let mut path = [0u8; WAL_PATH_MAX];
         let plen = state_path(s.partition_id, s.root_path != 0, &s.dir, slot, &mut path);
-        let file = (sys.provider_call)(
-            -1,
-            FS_OPEN,
-            path.as_mut_ptr(),
-            plen,
-            core::ptr::null_mut(),
-            0,
-        );
+        let file = SysFs(sys).open(&path[..plen]);
         if later(file) {
             return None;
         }
@@ -737,24 +660,16 @@ unsafe fn read_slot(s: &mut Wal, sys: &SyscallTable, slot: u8) -> Option<SlotRea
     }
     let mut got = s.seal.rd_got as usize;
     let io = fs_step::read_into(
-        sys.provider_call,
+        &SysFs(sys),
         s.seal.rd_file,
-        s.seal.rd_buf.as_mut_ptr(),
-        STATE_LEN,
+        &mut s.seal.rd_buf[..STATE_LEN],
         &mut got,
     );
     s.seal.rd_got = got as u16;
     if io == Io::Later {
         return None;
     }
-    (sys.provider_call)(
-        s.seal.rd_file,
-        FS_CLOSE,
-        core::ptr::null_mut(),
-        0,
-        core::ptr::null_mut(),
-        0,
-    );
+    SysFs(sys).close(s.seal.rd_file);
     s.seal.rd_file = -1;
     if io != Io::Done {
         return Some(SlotRead::Err(SlotErr::Bad));
@@ -779,8 +694,8 @@ unsafe fn read_slot(s: &mut Wal, sys: &SyscallTable, slot: u8) -> Option<SlotRea
     }
     let mut tag = [0u8; 32];
     tag.copy_from_slice(&b[STATE_MAC_OFF..STATE_LEN]);
-    let ok = sr::hmac_verify(sys, k, &b[..STATE_MAC_OFF], &tag);
-    sr::destroy(sys, k);
+    let ok = sr::hmac_verify(&SysVault(sys), k, &b[..STATE_MAC_OFF], &tag);
+    sr::destroy(&SysVault(sys), k);
     if ok {
         Some(SlotRead::Found(r))
     } else {
@@ -827,8 +742,8 @@ unsafe fn write_state(
             return Step::Fail;
         }
         let mut tag = [0u8; 32];
-        let signed = sr::hmac(sys, k, &b[..STATE_MAC_OFF], &mut tag);
-        sr::destroy(sys, k);
+        let signed = sr::hmac(&SysVault(sys), k, &b[..STATE_MAC_OFF], &mut tag);
+        sr::destroy(&SysVault(sys), k);
         if !signed {
             return Step::Fail;
         }
@@ -865,14 +780,7 @@ pub unsafe fn drive(s: &mut Wal, sys: &SyscallTable) {
 /// Close the state write's descriptor and idle the machine.
 unsafe fn sw_reset(s: &mut Wal, sys: &SyscallTable) {
     if s.seal.sw_file >= 0 {
-        (sys.provider_call)(
-            s.seal.sw_file,
-            FS_CLOSE,
-            core::ptr::null_mut(),
-            0,
-            core::ptr::null_mut(),
-            0,
-        );
+        SysFs(sys).close(s.seal.sw_file);
         s.seal.sw_file = -1;
     }
     s.seal.sw_phase = SW_IDLE;
@@ -884,7 +792,7 @@ unsafe fn sw_refused(s: &mut Wal, sys: &SyscallTable) -> Step {
     sw_reset(s, sys);
     let h = s.seal.sw_fx.set_master;
     if h >= 0 {
-        sr::destroy(sys, h);
+        sr::destroy(&SysVault(sys), h);
         if s.seal.rot_h == h {
             s.seal.rot_h = -1;
         }
@@ -905,14 +813,7 @@ unsafe fn drive_state_write(s: &mut Wal, sys: &SyscallTable) -> Step {
     loop {
         match s.seal.sw_phase {
             SW_OPEN => {
-                let file = (sys.provider_call)(
-                    -1,
-                    FS_OPEN_CREATE,
-                    path.as_mut_ptr(),
-                    plen,
-                    core::ptr::null_mut(),
-                    0,
-                );
+                let file = SysFs(sys).open_create(&path[..plen]);
                 if later(file) {
                     return Step::Later;
                 }
@@ -934,14 +835,7 @@ unsafe fn drive_state_write(s: &mut Wal, sys: &SyscallTable) -> Step {
             SW_MKDIR => {
                 let mut dir = [0u8; STORE_DIR_MAX];
                 let dlen = s.dir.put(&mut dir).unwrap_or(0);
-                let rc = (sys.provider_call)(
-                    -1,
-                    FS_MKDIR,
-                    dir.as_mut_ptr(),
-                    dlen,
-                    core::ptr::null_mut(),
-                    0,
-                );
+                let rc = SysFs(sys).mkdir(&dir[..dlen]);
                 if later(rc) {
                     return Step::Later;
                 }
@@ -955,11 +849,10 @@ unsafe fn drive_state_write(s: &mut Wal, sys: &SyscallTable) -> Step {
             SW_WRITE => {
                 let mut moved = s.seal.sw_moved as usize;
                 let io = fs_step::write_from(
-                    sys.provider_call,
-                    FS_WRITE,
+                    &SysFs(sys),
+                    WriteOp::Sync,
                     s.seal.sw_file,
-                    s.seal.sw_buf.as_ptr(),
-                    STATE_LEN,
+                    &s.seal.sw_buf[..STATE_LEN],
                     &mut moved,
                 );
                 s.seal.sw_moved = moved as u16;
@@ -971,28 +864,14 @@ unsafe fn drive_state_write(s: &mut Wal, sys: &SyscallTable) -> Step {
             }
             SW_FSYNC => {
                 // Fenced before the close: CLOSE reports no write-back.
-                let rc = (sys.provider_call)(
-                    s.seal.sw_file,
-                    FS_FSYNC,
-                    core::ptr::null_mut(),
-                    0,
-                    core::ptr::null_mut(),
-                    0,
-                );
+                let rc = SysFs(sys).fsync(s.seal.sw_file);
                 if later(rc) {
                     return Step::Later;
                 }
                 if rc != 0 {
                     return sw_refused(s, sys);
                 }
-                (sys.provider_call)(
-                    s.seal.sw_file,
-                    FS_CLOSE,
-                    core::ptr::null_mut(),
-                    0,
-                    core::ptr::null_mut(),
-                    0,
-                );
+                SysFs(sys).close(s.seal.sw_file);
                 s.seal.sw_file = -1;
                 s.seal.sw_phase = SW_NAME;
             }
@@ -1054,7 +933,7 @@ unsafe fn adopt_state(s: &mut Wal, sys: &SyscallTable) {
             }
         }
         if !placed {
-            sr::destroy(sys, old_master);
+            sr::destroy(&SysVault(sys), old_master);
         }
         s.seal.inc_next = s.seal.inc_reserved;
         s.seal.rotations = s.seal.rotations.saturating_add(1);
@@ -1069,17 +948,17 @@ unsafe fn adopt_state(s: &mut Wal, sys: &SyscallTable) {
         for epoch in fx.retire_from..fx.retire_to {
             for i in 0..MASTER_CACHE {
                 if s.seal.masters[i].1 >= 0 && s.seal.masters[i].0 == epoch {
-                    sr::destroy(sys, s.seal.masters[i].1);
+                    sr::destroy(&SysVault(sys), s.seal.masters[i].1);
                     s.seal.masters[i] = (0, -1);
                 }
             }
             if s.seal.read_key >= 0 && s.seal.read_epoch == epoch {
-                sr::destroy(sys, s.seal.read_key);
+                sr::destroy(&SysVault(sys), s.seal.read_key);
                 s.seal.read_key = -1;
             }
             let mut label = [0u8; sr::MASTER_LABEL_CAP];
             let n = master_label(who(s), epoch, &mut label);
-            sr::destroy_label(sys, &label[..n]);
+            sr::destroy_label(&SysVault(sys), &label[..n]);
             s.seal.retired_epochs = s.seal.retired_epochs.saturating_add(1);
         }
         dev_log(sys, 3, b"[wal] seal epoch retired".as_ptr(), 24);
@@ -1171,7 +1050,7 @@ unsafe fn load(s: &mut Wal, sys: &SyscallTable) {
             fail(s, sys, fault::VAULT, b"[wal] seal: unknown aead suite");
             return;
         };
-        if !sr::suite_offered(sys, vsuite) {
+        if !sr::suite_offered(&SysVault(sys), vsuite) {
             fail(s, sys, fault::VAULT, b"[wal] seal: suite not offered");
             return;
         }
@@ -1277,7 +1156,7 @@ unsafe fn load(s: &mut Wal, sys: &SyscallTable) {
 
 /// The allocator state is in hand: draw the salt and become ready.
 unsafe fn finish_load(s: &mut Wal, sys: &SyscallTable) {
-    if !sr::random_fill(sys, &mut s.seal.salt) {
+    if !sr::random_fill(&SysVault(sys), &mut s.seal.salt) {
         fail(s, sys, fault::VAULT, b"[wal] seal: no random source");
         return;
     }
@@ -1357,7 +1236,7 @@ unsafe fn rotate_epoch(s: &mut Wal, sys: &SyscallTable) -> Step {
     let mut r = current_record(s);
     r.epoch = next;
     if !add_mark(&mut r, next, s.segment_seq) {
-        sr::destroy(sys, h);
+        sr::destroy(&SysVault(sys), h);
         s.seal.rot_h = -1;
         return Step::Fail;
     }
@@ -1454,7 +1333,7 @@ pub(super) unsafe fn ensure_writable(s: &mut Wal, sys: &SyscallTable) -> Step {
     let ctx = sr::wal_context(&identity(&s.seal, who(s)), s.seal.epoch, &inc);
     let usage = kv::usage::SEAL | kv::usage::OPEN;
     let k = sr::derive(
-        sys,
+        &SysVault(sys),
         s.seal.master,
         vault_suite(&s.seal),
         usage,
@@ -1520,18 +1399,14 @@ pub unsafe fn seal_into(s: &mut Wal, sys: &SyscallTable, pos: usize, payload_len
         s.write_buf.as_mut_ptr().add(ct),
         payload_len,
     );
-    let base = s.write_buf.as_mut_ptr();
     let rc = sr::aead(
-        sys,
+        &SysVault(sys),
         s.seal.write_key,
         true,
         &nonce,
         &aad,
-        sr::AeadBuf {
-            data: base.add(ct),
-            len: payload_len,
-            tag: base.add(ct + payload_len),
-        },
+        &mut s.write_buf[ct..],
+        payload_len,
     );
     if rc != sr::Aead::Ok {
         return false;
@@ -1614,18 +1489,14 @@ pub unsafe fn open_stored(
         h.ct_len,
     );
     let nonce = sr::wal_nonce(h.seq);
-    let base = buf.as_mut_ptr();
     match sr::aead(
-        sys,
+        &SysVault(sys),
         k,
         false,
         &nonce,
         &aad,
-        sr::AeadBuf {
-            data: base.add(sr::WAL_HDR_LEN),
-            len: c,
-            tag: base.add(sr::WAL_HDR_LEN + c),
-        },
+        &mut buf[sr::WAL_HDR_LEN..],
+        c,
     ) {
         sr::Aead::Ok => Opened::Ok { ct_len: h.ct_len },
         sr::Aead::AuthFailed => Opened::AuthFailed,
@@ -1715,6 +1586,7 @@ pub unsafe fn replay_frames(s: &mut Wal, sys: &SyscallTable, max_frames: usize) 
         }
         frames += 1;
         let frame_start = s.replay_pos;
+        s.replay_frame = frame_start;
         let remaining = s.replay_file_size.saturating_sub(s.replay_pos) as usize;
         if s.replay_got == 0 && remaining < sr::WAL_PREFIX_LEN {
             // A terminator, or nothing: the segment's live data ends here.
@@ -1723,10 +1595,9 @@ pub unsafe fn replay_frames(s: &mut Wal, sys: &SyscallTable, max_frames: usize) 
         if (s.replay_got as usize) < sr::WAL_PREFIX_LEN {
             let mut got = s.replay_got as usize;
             let io = fs_step::read_into(
-                sys.provider_call,
+                &SysFs(sys),
                 s.replay_file,
-                s.msg_buf.as_mut_ptr(),
-                sr::WAL_PREFIX_LEN,
+                &mut s.msg_buf[..sr::WAL_PREFIX_LEN],
                 &mut got,
             );
             s.replay_got = got as u32;
@@ -1750,10 +1621,9 @@ pub unsafe fn replay_frames(s: &mut Wal, sys: &SyscallTable, max_frames: usize) 
         }
         let mut got = (s.replay_got as usize).saturating_sub(sr::WAL_PREFIX_LEN);
         let io = fs_step::read_into(
-            sys.provider_call,
+            &SysFs(sys),
             s.replay_file,
-            s.msg_buf.as_mut_ptr().add(sr::WAL_PREFIX_LEN),
-            frame_len,
+            &mut s.msg_buf[sr::WAL_PREFIX_LEN..sr::WAL_PREFIX_LEN + frame_len],
             &mut got,
         );
         s.replay_got = (sr::WAL_PREFIX_LEN + got) as u32;
@@ -1794,17 +1664,15 @@ pub unsafe fn replay_frames(s: &mut Wal, sys: &SyscallTable, max_frames: usize) 
                 let Some((term, index)) = wire::decode_term_index(payload) else {
                     return end_segment(s, sys, true);
                 };
-                if s.current_index != 0 && index > s.current_index.saturating_add(1) {
+                if super::wal_walk::is_gap(s.current_index, index, s.snap_index) {
                     s.continuity_errors = s.continuity_errors.saturating_add(1);
                     dev_log(sys, 1, b"[wal] replay gap".as_ptr(), 16);
                     return end_segment(s, sys, true);
                 }
+                super::note_replayed(s, index);
                 if index > s.current_index {
                     s.current_index = index;
                     s.current_term = term;
-                }
-                if s.replay_first_index == 0 {
-                    s.replay_first_index = index;
                 }
                 record_entry_loc(
                     s,

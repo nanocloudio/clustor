@@ -652,11 +652,35 @@ is refused. The format has one version: a layout change rewrites it in
 place, so a group's replicas run one build and are upgraded together
 (or re-imaged).
 
+The image travels on durability's app snapshot ports, and a graph wires
+all three edges or none:
+
+- `durability.app_snapshot_ctl` → `snapshot_ctl` carries images to
+  install (a lagging follower's catch-up, or this node's own snapshot at
+  boot) and capture requests. `MSG_APP_SNAPSHOT_REQUEST` asks for a
+  local snapshot; `MSG_APP_SNAPSHOT_EXPORT_REQUEST` asks for a portable
+  copy that durability relays to a peer.
+- `snapshot_export` → `durability.app_snapshot_body` carries the
+  answering image, as `MSG_APP_SNAPSHOT_CHUNK`s or, for a portable copy,
+  `MSG_APP_SNAPSHOT_EXPORT_CHUNK`s carrying the request's transfer id.
+- `install_ack` → `durability.app_install_ack` carries
+  `MSG_APP_SNAPSHOT_INSTALLED` once an installed image is resident. A
+  follower's durability tells raft the install landed only then.
+
+A graph whose durability compacts its log needs the three edges, or a
+follower behind the compaction floor waits at its gap and never
+recovers. Every directory graph in `configs/` and both published stacks
+wire them. Each end logs the image's index and CRC32C
+(`[sess_dir] exported portable idx=N crc=…` and
+`[sess_dir] snapshot installed idx=N crc=…`), so a transfer can be
+checked end to end. `tests/session_directory_e2e.rs` does that for a
+follower restarted empty in `configs/session-directory-3node-volatile.yaml`.
+
 ## Deterministic timing
 
 This module also hosts the leader-fenced time producer for
 deterministic replicated timing. When (and only when) this node is
-the group leader per `MSG_LEADER_HINT`, its `ClockGuard` is healthy,
+its group's leader per `MSG_MEMBERSHIP_STATE`, its `ClockGuard` is healthy,
 and the timing index has work, the step loop proposes
 `TimeAdvance` / `TimeDrain` entries through the ordinary
 tagged-proposal path (`modules/common/timing.rs`; entry bodies are
@@ -860,7 +884,7 @@ authority's statement. A member started in a learner slot boots outside
 the group and is admitted as a learner when its principal binds.
 
 Exports: the directory's `requests` / `replies` / `checks`; `admin_in` /
-`admin_out`, the admin pair; `leader` (`MSG_LEADER_HINT`); and `net_in` /
+`admin_out`, the admin pair; `leader` (`MSG_LEADER_HINT` and `MSG_MEMBERSHIP_STATE`); and `net_in` /
 `net_out`, which fan to both `tls` instances. `admin_in` takes
 pre-authorized `MSG_ADMIN_COMMAND [conn_id][op_code][op_body]` — the
 includer's admission sits in front of it, since whatever reaches it may
@@ -890,7 +914,7 @@ member gone.
 ## What is deliberately out of scope here
 
 - The **anchor side**: fluxor's
-  `modules/sdk/cores/nonce_reservation.rs` consumes the grants;
+  `fluxor_sdk::cores::nonce_reservation` consumes the grants;
   protocol anchors composing it are application work in downstream
   repositories.
 - The **fence agent**: the out-of-band member that performs the cut

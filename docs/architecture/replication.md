@@ -23,10 +23,10 @@ here is grounded in the `consensus`, `durability`, and `admission` sources.
 ## Elections and pre-vote
 
 The election timeout is a single configured value, `election_timeout_ms`
-(default 1000 ms), not a range. Each deadline re-arm adds random jitter
-of up to roughly half the timeout, drawn from a xorshift generator
-seeded with the node's `self_id` so co-timed followers never draw
-correlated jitter. Heartbeats fire every `heartbeat_interval_ms`
+(default 1000 ms), not a range. Every deadline adds random jitter of up
+to roughly half the timeout (`raft::election_deadline`), mixed from the
+time, the node's `self_id` and the group's partition so that replicas
+drawing at the same millisecond do not keep drawing alike. Heartbeats fire every `heartbeat_interval_ms`
 (default 150 ms); the shipped configs set 150. Both parameters live in
 `modules/app/consensus/mod.rs`.
 
@@ -43,10 +43,13 @@ request leaves the node.
 Vote-grant rules (`raft::handle_vote_request`): the request's term must
 be at least the local term, the node must not have voted for someone
 else this term (pre-votes are exempt), the candidate's log must be at
-least as up to date, and the granter must be a voter — a node in
-learner mode never grants. Real-vote responses count only when they
-echo the candidate's exact term, and only ballots from the active voter
-set (both sets while a joint configuration is active) move the tally.
+least as up to date. The granter need not count itself a voter: a
+leader that has just removed itself, or a learner whose promotion is
+still joint, may be one of the majority the candidate needs. Who counts
+is the candidate's to judge. Real-vote responses count only when they
+echo the candidate's exact term, and only ballots from the voter set the
+candidate holds (both sets while its configuration is joint) move the
+tally.
 
 A group whose voters span sites counts every tally above — pre-vote,
 vote, ReadIndex and the commit tracker's — as a majority that also spans
@@ -59,10 +62,12 @@ quorum, the commit index may not advance by counting replicas —
 prior-term entries commit only transitively (the Raft figure-8 rule).
 It also sends an immediate heartbeat.
 
-`ADMIN_OP_TRANSFER_LEADER` is honoured by sending `MSG_TIMEOUT_NOW` to
-the target replica and stepping down to follower, giving the target a
-head start on its election. There is no lease mechanism, no leader
-stickiness timer, and no RTT-adaptive timeout: leadership changes are
+`ADMIN_OP_TRANSFER_LEADER` makes the leader hold new writes until the
+target has its whole log, then send it `MSG_TIMEOUT_NOW`. The target starts
+a real election at once: a pre-vote would be refused by every replica that
+still hears the leader. The leader leads until the target's term deposes
+it, and takes writes again if that has not happened within one election
+timeout. There is no lease mechanism and no RTT-adaptive timeout: leadership changes are
 driven entirely by election timeouts, higher terms, and explicit
 transfer.
 
@@ -112,13 +117,23 @@ the frame in strict order:
    answer of "not durable" leaves the previous tip in force and retries.
    Failure and retry are idempotent on both sides.
 4. **Retransmit** of an index already held with a matching term —
-   acknowledged at that index without re-appending.
+   acknowledged without re-appending.
 5. **Clean append** — contiguity is enforced (`entry_index` must be
    exactly `last_log_index + 1`), oversize bodies are rejected, and
    the entry is written to the WAL channel before the follower's log
    state advances. If the WAL channel is full the follower answers
    `busy`, and the leader retries the same entry rather than entering
    log repair.
+
+A frame that agrees proves the log equal through its entry, or through
+`prev_log_index` for a heartbeat, and no further. The follower's tip may
+still end in entries an earlier leader never shared, so three things
+stop at what this term's leader has compared (or at the commit index, if
+that is higher): how far the follower commits, the index it
+acknowledges, and the durable index it reports. Comparisons do not carry
+from one term to the next. On the leader's side, taking office clears
+every match index and every fsync report gathered in an earlier
+leadership, and an answer from an earlier term is ignored.
 
 Only the uncommitted tail can diverge, so followers keep a small
 (index → term) ring for conflict checks; indices at or below the
@@ -156,8 +171,8 @@ The flow, leader side:
    in-module to the durability ledger, and to consensus on the
    `flushed` port so the node tracks its own
    `local_wal_durable_index`.
-2. Followers stamp their `local_wal_durable_index` into every
-   AppendEntriesResponse. The leader's replicator forwards each
+2. Followers stamp into every AppendEntriesResponse their
+   `local_wal_durable_index`, capped at what the leader has compared. The leader's replicator forwards each
    advance as a synthesised `MSG_FSYNC_ACK` to the durability module's
    `ack` port.
 3. The **ledger** (`modules/app/durability/ledger.rs`) is an in-memory
@@ -373,29 +388,43 @@ Cached, and commit index equal to durable index.
 
 ## Flow control
 
-Admission runs a dual-token PID controller
-(`modules/app/admission/flow.rs`) with a 100 ms sample period and one
-gain set: kp = 0.60, ki = 0.20, kd = 0.10 (Q16.16 fixed point, with an
-anti-windup clamp on the integral term). There are no per-profile gain
-tables. Two credit pools feed the gateway's throttle:
-`entry_credit_max = 4096` entries and `byte_credit_max = 64 KiB`.
+Admission moves a credit pool by the lag a leader reports
+(`modules/app/admission/flow.rs`, arithmetic in
+`modules/common/lag_shape.rs`), and the gateway's throttle spends it. The
+caps are `entry_credit_max` (4096) and `byte_credit_max_kib` (64).
 
-Two operating modes:
+**The signal.** Every 50 ms a leader with lag sends `MSG_LAG_SIGNAL` on
+`lag_signal`: the worst over the groups it leads of
 
-- **Rate-based** (`entry_rate_per_sec > 0`): each sample converts the
-  wall-clock rate into an absolute entry grant (with sub-token carry so
-  the long-run rate is exact), adjusted by the PID output; byte credits
-  are held at capacity. The throughput configs use this as the
-  governing limiter.
-- **Absolute-pool** (default): the PID output adjusts both pools
-  directly, bytes scaled 16× from entries.
+- *replication lag*: its log tip less a follower's acknowledged index. Only
+  a voter heard from within three heartbeats and at most 16,384 entries
+  behind counts. A follower that is gone, or is catching up from the WAL or
+  by an install, does not slow clients;
+- *durability lag*: its log tip less the higher of the durable and commit
+  indexes. Not measured in `relaxed`.
 
-The controller's error input is a lag signal drained from the
-`lag` port. The replicator reserves the matching output but does not
-currently emit `MSG_LAG_SIGNAL`, so in the shipped graphs the error
-term stays at zero and the pools hold at their caps; effective
-admission control comes from the rate limiter plus raft's
-uncommitted-inflight and WAL-unacked gates.
+Silence means no lag.
+
+**The controller.** Each `sample_period_ms` (100) a PID step moves the pool
+by the distance between the lag and `lag_target` (1024 entries). Above the
+target the pool shrinks, below it the pool grows back to its cap. It never
+falls below 1/64 of the cap (at least one entry, and 4 KiB for bytes), so a
+slow follower slows intake and cannot stop it.
+
+**What is published.**
+
+- **Absolute-pool** (default): the pool is the grant, with bytes in
+  proportion.
+- **Rate-based** (`entry_rate_per_sec > 0`): the pool scales the configured
+  rate. Sub-credit remainders carry, so the long-run rate is exact. Bytes are
+  granted in full.
+
+Only the leader measures lag, so only the gateway beside it is slowed.
+Proposals a follower relays to the leader are bounded by raft's
+uncommitted-inflight and WAL-unacked gates instead.
+
+The gauges `lag`, `entry_credits` and `byte_credits` (admission) and
+`follower_lag` (one per follower, on the leader) show the loop at work.
 
 ---
 
@@ -407,19 +436,26 @@ rotation the WAL emits `MSG_SNAPSHOT_TRIGGER` at the rotation-time
 high-water; the snapshot is always taken — it is state, and state is
 always safe to capture. Once it is durably installed,
 `MSG_SNAPSHOT_INSTALLED` reaches raft, which emits
-`MSG_WAL_COMPACT_BEFORE` clamped to the commit index.
+`MSG_WAL_COMPACT_BEFORE` clamped to the commit index, once apply is past
+it: after a boot the log is committed long before apply has read it back
+from the WAL.
 
 What a floor protects is the ENTRIES, so the floors are applied where
 entries are retired: `wal::compact_before` clamps the trim point to the
 lowest floor it holds. Two kinds arrive. The commit tracker publishes
 `min(match index over the active voter set)` as `MSG_COMPACTION_FLOOR`
-on `log_maintenance`, so retirement never outruns what the slowest live
-voter has replicated. An application publishes its own floors on the
+on `log_maintenance`, so retirement never outruns what the slowest
+voter has replicated. A voter that is down still counts: the leader keeps
+its log from that voter's last position until it returns or is removed
+from the group, so retire a voter that is not coming back. A node that
+stops leading releases its floor. Every frame on `log_maintenance` is
+partitioned, and durability routes it to the slot that hosts the group. An application publishes its own floors on the
 `retention_floor` port — a Kafka retention window is the lowest raft
 index a consumer inside the window can still ask for — one per kpg
 (a consumer-side partition group, whose id the substrate treats as
 opaque), partitioned per raft group. `WAL_COMPACT_FLOORED` counts
-trims a floor pulled below the snapshot; a floor table that overflows
+trims a floor pulled below the snapshot, and `WAL_REFETCH_HEADROOM` says
+how close a lagging peer's refetches have come to the oldest entry held; a floor table that overflows
 fails closed and retires nothing.
 
 The WAL applies the trim conservatively

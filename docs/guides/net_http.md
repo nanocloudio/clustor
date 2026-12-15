@@ -70,8 +70,8 @@ graph carries no wave modules at all.
 
 ## Endpoints and method handling
 
-The endpoint surface is the GET diagnostics `/readyz`, `/why` and
-`/metrics`, plus `POST /admin/<op>` and `POST /propose`. Routing in
+The endpoint surface is the GET diagnostics `/readyz`, `/why`, `/status`
+and `/metrics`, plus `POST /admin/<op>` and `POST /propose`. Routing in
 `http::on_request` is method-gated only for the two POST paths
 (the request HEAD's method must be `METHOD_POST`); the diagnostic
 paths match on the target alone, so a POST to `/metrics` is answered
@@ -83,11 +83,36 @@ by `telemetry::SAFE_EXPORT_MAX` — and a compile-time assertion holds it
 inside one record, so nothing streams and no response credit is spent.
 Wave derives `Content-Length` from the record.
 
+`/status` is the node's consensus state as text, one `key=value` line per
+partition after one naming the build's surface digest, rendered when asked
+(`operations/status.rs`):
+
+```text
+surface=7107f9ae5522d14dd5d885d5f9afb8ba7910ed85725d1acc7419280294f9e2e0
+partition=0 ready=1 role=leader term=4 leader=0 last=812 commit=812 applied=812 durable=812 voters=0,1,2 learners=- joint=- hold=none lag=1:0,2:14 age_ms=120
+```
+
+Nodes whose digests differ do not speak the same wire, and `peer_router`
+keeps them apart. `ready` is the partition's part of `/readyz`, which is 200
+only when every partition's is 1. `-` is a value the node does not know or has none of. `lag` is each
+follower's distance from the leader's log tip, on the leader only. `age_ms`
+is the age of the reading; modules report once a second.
+
+The ops are `freeze`, `thaw`, `snapshot` and `durability-mode`; the
+membership ops `transfer-leader`, `add-learner`, `remove-learner`,
+`add-voter` and `remove-voter`, whose body is the replica id as one raw
+byte; and the control-plane ops `migrate-begin`, `migrate-phase-done`,
+`migrate-abort`, `placement-topology`, `tenant-quota` and `shard-map`.
+Membership ops are the leader's: a follower passes them on and answers
+with the leader's outcome, or 421 when it knows no leader or hears nothing
+back. The `clustor` CLI's online verbs post them.
+
 `POST /admin/<op>` is admitted through the `rbac` component like
 every other admin command. HTTP carries no peer identity, so it
 evaluates as `default_role` and is denied with 403 when that role is
 insufficient — a property of the module's dispatch table, not of the
-graph wiring. An authorised command waits for its outcome, which the
+graph wiring. `default_role` is observer unless the graph sets
+operator (`default_role: 1`), so HTTP admin is refused by default. An authorised command waits for its outcome, which the
 admin component routes back to the exchange: 200 when it applied, 409,
 421, 501 or 503 when it was refused, and 504 when no outcome arrived
 within 5 s (the op may still apply). A graph that does not wire

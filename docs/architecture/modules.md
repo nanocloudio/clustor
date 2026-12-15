@@ -58,7 +58,10 @@ arrives on `peer_tx` / `repl_tx`; client responses on `client_resp`.
 
 `tls_identity` carries each handshake's outcome, and the router decides
 which replica a connection may claim to be from the key it presented
-(see [security.md](security.md#peer-identity)). `dial_in` / `dial_out`
+(see [security.md](security.md#peer-identity)). A bound link then
+carries no raft record until the peer's `MSG_PEER_SURFACE` shows it runs
+the same contract surface
+(see [compatibility.md](compatibility.md#the-surface-digest)). `dial_in` / `dial_out`
 give the dialled links a transport of their own, so a TLS client can sit
 in front of them while a TLS server fronts the listener, each module in
 the one role it holds; unwired, dials share `net_in` / `net_out`.
@@ -86,8 +89,8 @@ connection number, or one already closed.
 |---|---|
 | Inputs | `net_in`, `peer_tx`, `repl_tx`, `client_resp`, `tls_identity`, `dial_in` |
 | Outputs | `net_out`, `cleartext`, `peer_rx`, `raft_rpc`, `metrics`, `dial_out`, `client_identity` |
-| Params | `self_id`, `peer_count`, `listen_port`, `peer{0..4}`, `peer{0..4}_key`, `require_identity`, `partitions`, `max_link_s`, `forward_peer` |
-| Metrics | `bytes_in`, `bytes_out`, `connections.open`, `frames_dropped` |
+| Params | `self_id`, `peer_count`, `listen_port`, `peer{0..4}`, `peer{0..4}_key`, `require_identity`, `partitions`, `max_link_s`, `forward_peer`, `metrics_interval_ms` |
+| Metrics | `connections_open`, `bytes_in`, `bytes_out`, `frames_dropped`, `tx_refused`, `client_refused`, `surface_refused` |
 
 ### `consensus`
 
@@ -120,7 +123,7 @@ feedback, the same shape a channel edge has.
 |---|---|
 | Inputs | `rpc`, `proposals`, `admin_proposals`, `proposals_tagged`, `proposals_partitioned`, `proposals_partitioned_tagged`, `snapshot_installed`, `wal_flushed`, `wal_replay_complete`, `ack`, `snapshot_rx`, `durable`, `cp_state`, `read_permits`, `read`, `entry_reply` |
 | Outputs | `rpc_out`, `net_out`, `log_append`, `metrics`, `proposal_assigned`, `leader_state`, `admin_applied`, `log_maintenance`, `lag_signal`, `snapshot_import`, `snapshot_request`, `cross_durability_ack`, `committed_entries`, `applied`, `entry_request`, `durable_horizon` |
-| Params | `self_id`, `voter_count`, `election_timeout_ms`, `heartbeat_interval_ms`, `proposal_batch_max`, `proposal_batch_timeout_ms`, `partition_id`, `root_path`, `meta_dir`, `peer_count`, `pipeline_depth`, `durability_mode`, `persist_meta`, `name_fence`, `site_map`, `min_sites` |
+| Params | `self_id`, `voter_count`, `election_timeout_ms`, `heartbeat_interval_ms`, `proposal_batch_max`, `proposal_batch_timeout_ms`, `partition_id`, `root_path`, `meta_dir`, `peer_count`, `pipeline_depth`, `durability_mode`, `persist_meta`, `name_fence`, `site_map`, `min_sites`, `metrics_interval_ms` |
 
 Two inputs and one output are shared handles with an in-module
 demux, because fluxor caps a module at 16 ports per direction:
@@ -177,8 +180,8 @@ themselves rather than behind channel capacity.
 |---|---|
 | Inputs | `entries`, `entry_request`, `compact_before`, `ack`, `import_chunks`, `trigger`, `install_request`, `retention_floor`, `app_snapshot_body` |
 | Outputs | `flushed`, `replay_complete`, `entry_reply`, `compaction_signal`, `metrics`, `quorum_durable`, `export_chunks`, `manifest_auth`, `installed_local`, `app_snapshot_ctl`, `cert_refresh` |
-| Params | `encoding`, `segment_bytes`, `aead`, `cluster`, `partition_id`, `self_id`, `fsync_mode`, `group_window_ms`, `group_max_pending`, `root_path`, `wal_dir`, `skip_replay`, `bench_only`, `fixed_segment`, `preallocate_settle_ms`, `fence_depth`, `voter_count`, `name_fence`, `disk_reserve_bytes`, `floor_slots`, `floor_republish_ms` |
-| Variants | `disk` (default), `volatile` |
+| Params | `encoding`, `segment_bytes`, `aead`, `cluster`, `partition_id`, `self_id`, `fsync_mode`, `group_window_ms`, `group_max_pending`, `root_path`, `wal_dir`, `skip_replay`, `bench_only`, `fixed_segment`, `preallocate_settle_ms`, `fence_depth`, `voter_count`, `name_fence`, `disk_reserve_bytes`, `floor_slots`, `floor_republish_ms`, `metrics_interval_ms` |
+| Variants | `disk` (default), `volatile`, `volatile_64`, `volatile_1024` |
 
 `disk` is the durable composition: FS-backed segments and
 snapshots, quorum proofs on `quorum_durable`. `volatile` selects
@@ -195,11 +198,38 @@ carries only the ring its retention model uses: a disk build holds
 the 8192-slot entry-location map and a single body slot, a
 volatile build holds `VOLATILE_RETENTION_SLOTS` of each. `Wal` is
 the largest component either way, so it is the dominant term:
-`size_of::<Wal>()` is 295,256 B on a disk build and 567,624 B on a
-volatile one, bounded at compile time by `WAL_FOOTPRINT_BUDGET`.
+`size_of::<Wal>()` is bounded at compile time by
+`WAL_FOOTPRINT_BUDGET`, and comes to:
+
+| Variant | Entries retained | `size_of::<Wal>()` |
+|---|---|---|
+| `disk` | in segments | 296,240 B |
+| `volatile_64` | 64 | 166,176 B |
+| `volatile` | 256 | 568,608 B |
+| `volatile_1024` | 1024 | 2,178,336 B |
+
+The three volatile builds differ in nothing else. Choose by how far a
+replica may fall behind, or how long it may be away, before catching it
+up by snapshot costs less than holding the entries.
+
 The kernel allocates module state from `module_state_size()` rather
 than BSS, so nothing in the linker output would show a regression
 here and that assertion is what catches one.
+
+A volatile build takes snapshots on demand only. It never rotates a
+segment, so the rotation trigger never fires. When a follower needs an
+entry the ring no longer holds, consensus raises `install_request`. The
+install is then made for that request:
+
+- With an app state machine, it is a portable copy the leader's app
+  exports at that moment (`MSG_APP_SNAPSHOT_EXPORT_REQUEST`).
+- Without one, it is a manifest at the commit index.
+
+Nothing is stored ahead of time that could be stale or missing when it
+is needed, and a cadence trigger would only capture images nobody asks
+for. `volatile_restarted_follower_rejoins_via_snapshot` (manifest),
+`example_consumer_e2e` and `session_directory_e2e` (app state) each
+restart a follower empty past the ring and rebuild it this way.
 
 `partition_id`, `self_id`, `root_path` and `wal_dir` are shared
 across all four components, so the on-disk layout for segments and
@@ -215,9 +245,9 @@ parents must exist. A value it refuses (too long, a `..`, a NUL, `/`
 alone, or any value beside `root_path = 1`) fails construction
 (`[wal] wal_dir refused`) rather than writing elsewhere.
 
-`root_path = 1` names files by one hex digit of partition id, so it
-hosts partition ids 0..15 only (`ROOT_LAYOUT_PARTITIONS`,
-`modules/common/types.rs`). A hosted range reaching past 15 fails
+`root_path = 1` names files by two hex digits of partition id, so it
+hosts partition ids 0..255 only (`ROOT_LAYOUT_PARTITIONS`,
+`modules/common/types.rs`). A hosted range reaching past 255 fails
 construction, and a runtime `MSG_SLOT_ACTIVATE` past it is refused,
 logged and counted in `slot_activations_refused`; two partitions never
 share a file name.
@@ -264,8 +294,8 @@ design, rather than inheriting a hidden bootstrap ceiling.
 |---|---|
 | Inputs | `requests`, `admin_responses`, `readyz_data`, `why_data`, `metrics_data`, `applied`, `placement`, `proposal_assigned`, `leader_state`, `credit_supply`, `proposals`, `client_requests` |
 | Outputs | `raft_rpc`, `responses`, `admin_req`, `proposals_tagged`, `rejected`, `reads`, `metrics`, `client_responses` |
-| Params | `self_id`, `min_epoch`, `client_replies` |
-| Metrics | `requests_admitted`, `requests_rejected`, `responses_dropped`, `client_replies_discarded` |
+| Params | `self_id`, `min_epoch`, `client_replies`, `metrics_interval_ms` |
+| Metrics | `throttle_admitted`, `throttle_rejected`, `surface_responses_dropped`, `surface_client_replies_discarded` |
 
 `proposals` is the external injection point for already-correlated
 traffic: bench drivers and the `operations` module's `/propose` and
@@ -299,7 +329,7 @@ control.
 |---|---|
 | `proof_cache` | CP proof age ladder (Fresh / Cached / Stale / Expired); publishes transitions and the strict-fallback signal when proofs age past the grace period. |
 | `read_gate` | Issues standing linearizable-read permits while the cache is Fresh or Cached; withholds them during strict fallback. |
-| `flow` | Dual-token PID admission controller (entry credits + byte credits) driven by replication lag; publishes credits, carrying the throttle envelope on the same `credits` path. |
+| `flow` | Credit controller (entry and byte pools) steered by the replication and durability lag the leader reports; publishes credits, carrying the throttle envelope on the same `credits` path. |
 
 Dispatch order is `proof_cache → read_gate → flow`; a ladder
 transition is delivered into the read gate in the same step it
@@ -310,8 +340,8 @@ tick.
 |---|---|
 | Inputs | `proof`, `input`, `lag` |
 | Outputs | `cache_state`, `fresh_state`, `strict_fallback`, `permits`, `credits`, `metrics` |
-| Params | `entry_credit_max`, `byte_credit_max_kib`, `sample_period_ms`, `entry_rate_per_sec`, `fresh_threshold_s`, `grace_period_s` |
-| Metrics | `entry_credits`, `byte_credits` |
+| Params | `entry_credit_max`, `byte_credit_max_kib`, `sample_period_ms`, `entry_rate_per_sec`, `fresh_threshold_s`, `grace_period_s`, `metrics_interval_ms` |
+| Metrics | `flow_entry_credits`, `flow_byte_credits`, `flow_lag` |
 
 `proof` and `input` are the same contract on two attach points, as
 are `cache_state` and `fresh_state`. Deployments differ in which
@@ -331,7 +361,7 @@ accounting, not data-plane telemetry.
 | | |
 |---|---|
 | Outputs | `proof`, `tenant_records`, `capabilities`, `routing`, `epoch_events`, `metrics` |
-| Params | — |
+| Params | `self_id`, `peer_count`, `auto_topology`, `metrics_interval_ms` |
 
 `tenant_records`, `capabilities` and `epoch_events` are optional:
 graphs without tenancy or session fencing leave them unwired.
@@ -346,13 +376,16 @@ HTTP diagnostic surface.
 | `rbac` | Evaluates RBAC roles (Operator / Observer / BreakGlass) from the commanding connection's identity: key fingerprints pinned by `operator_keyN` / `observer_keyN` first, then a verified name as a prefix match against `admin_svid_prefix` / `observer_svid_prefix`. An operator match also grants BreakGlass. Writes the audit stream on `audit_events`. |
 | `admin` | Idempotency-keyed admin envelope. Routes `FREEZE` / `THAW` / `DURABILITY_MODE` through the log, `TRANSFER_LEADER` / `SNAPSHOT` and the membership ops directly to `consensus`, and the migration / placement / tenant-quota / shard-map ops to the control-plane controller. Replies `ADMIN_STATUS_OK` / `ADMIN_STATUS_DUPLICATE`; the joint-consensus path is documented in [lifecycle.md](lifecycle.md#membership-changes-and-joint-consensus). |
 | `telemetry` | Metrics fan-in with fixed histogram buckets, incident correlation under a storm guard, feature-gate state, and the `/readyz` / `/why` / `/metrics` payloads. |
-| `http` | Owns what each request means: serves `/readyz`, `/why`, `/metrics`, `POST /admin/<op>` and `POST /propose` as the provider of wave `http`'s application-route exchanges (fluxor SDK exchange contract). HTTP mechanics live in wave's `http` module on a dedicated listener — by convention `LISTEN_PORT + 10000`. See [../net_http.md](../guides/net_http.md). |
+| `http` | Owns what each request means: serves `/readyz`, `/why`, `/status`, `/metrics`, `POST /admin/<op>` and `POST /propose` as the provider of wave `http`'s application-route exchanges (fluxor SDK exchange contract). HTTP mechanics live in wave's `http` module on a dedicated listener — by convention `LISTEN_PORT + 10000`. See [../net_http.md](../guides/net_http.md). |
 
 Every admin command is admitted through `rbac` and there is no
 path around it. Wire commands arriving on `admin_req` are
 evaluated against identity bindings; `POST /admin/<op>` evaluates
 as `default_role`, because HTTP carries no peer identity, and is
-denied with 403 when that role is insufficient. `admin_requests`
+denied with 403 when that role is insufficient. `default_role` is
+observer unless the graph sets operator (`default_role: 1`), so HTTP
+admin, and wire admin with `identity` unwired, are refused by default;
+an operator default logs `[rbac] WARN default_role=operator` at boot. `admin_requests`
 accepts pre-authorized commands from a graph that runs its own
 admission upstream; their answers leave on `admin_answers` when it is
 wired (the includer of `clustor-directory-group` reads them there), on
@@ -372,7 +405,7 @@ tick. An authorized command delivers into `admin` in the same step
 |---|---|
 | Inputs | `admin_req`, `identity`, `admin_applied`, `admin_requests`, `ingest`, `proposal_assigned`†, `applied`†, `proposal_rejected`†, `request_in`† |
 | Outputs | `responses`, `denied`, `audit_events`, `raft_commands`, `raft_proposal`, `readyz`, `why`, `export`, `proposal`†, `authorized`, `response_out`†, `migration_cmd`, `admin_answers` |
-| Params | `admin_svid_prefix`, `observer_svid_prefix`, `default_role`, `emit_interval_ms`, `operator_key{0..3}`, `observer_key{0..3}` |
+| Params | `admin_svid_prefix`, `observer_svid_prefix`, `default_role`, `emit_interval_ms`, `operator_key{0..3}`, `observer_key{0..3}`, `metrics_interval_ms`, `kernel_steps` |
 | Variants | `diag` (default), `headless` |
 
 † Present in the `diag` variant only.
@@ -390,24 +423,18 @@ compiles the `http` component out and omits its ports entirely;
 readiness and metrics still publish on `readyz`, `why` and
 `export`, so a deployment that must not expose HTTP selects the
 variant rather than trusting a config flag.
-`operations` holds the `monitor` grant so `telemetry` can pull
-the kernel-scope step-time histogram over the monitor contract;
-without it the kernel refuses the call and the step histogram is
-empty.
 
-`monitor` is a node privilege, which a workload may not hold. A
-tenant graph therefore runs
-`operations_tenant` (`modules/app/operations_tenant/`): the same
-body (`operations/composite.rs`, each type's `mod.rs` naming its
-`KERNEL_STEPS`), the same ports, params, variants and metrics, and a
-manifest equal to `operations`' less `grants`
-(`tests/operations_tenant.rs` holds them equal). Its telemetry never
-asks for the kernel's step histograms: its export carries the global
-histogram's records empty and no per-module ones, while the
-per-component step histograms are in place. The `clustor-directory`
-and `clustor-directory-group` stacks run this type, so a graph that
-includes them may run as a workload; a node that wants the kernel's
-step histograms beside an included directory runs Fluxor's `monitor`.
+With `kernel_steps: 1`, the default, `telemetry` also pulls the kernel's
+step-time histograms over the monitor contract, which takes the
+`monitor` grant. The manifest claims the grant for that value of the
+parameter alone. `monitor` is a node privilege that a workload may not
+hold, so a graph meant to run as one sets `kernel_steps: 0`: the module
+then claims no grant and never asks, its export carries the global
+histogram's records empty and no per-module ones, and the per-component
+step histograms, the module's own, stay in place. Every published stack
+sets it so unless told otherwise. A node that wants the
+kernel's step times beside an included directory reads them from the
+telemetry ring.
 
 ### Standalone modules
 
@@ -422,8 +449,8 @@ and the example consumer are driver-side.
 | `partition_router` | Routes proposals to the correct per-partition `consensus` instance by partition id, preserving the correlation prefix on tagged proposals. |
 | `consensus_bench` | Load injector and scrape driver for the consensus path (bench graphs only). |
 | `nvme_bench` | Device-floor and WAL-path storage driver (bench graphs only). |
-| `example_consumer` | Minimal downstream consumer module that `#[path]`-includes `modules/common/replica_facade.rs` and wires to `consensus.committed_entries`; building it alongside the palette proves the facade stays `no_std`-clean. See [consumer_facade.md](consumer_facade.md). |
-| `clustor_cli` | The operator CLI as a fluxor cli-applet: one PIC module behind `fluxor exec clustor -- <cmd>` (graph + workload manifest in `packaging/applet/clustor/`). `crc`, `wal-frame`, and `wal-scan` run the same Crc32c core and frame validation the `durability` module runs at replay, so a `wal-scan` reports exactly the durable prefix a replica would recover. |
+| `example_consumer` | The reference state machine, built on `modules/common/committed_core.rs`: applies `consensus.committed_entries` in order (peek, apply, discard), installs images from `durability.app_snapshot_ctl` and acknowledges them, and answers capture requests (local and portable) on `snapshot_export`, labelled with its own applied position. Logs `[example] acc=<hex> idx=<n>` each second. `configs/example-consumer-3node-volatile.yaml` wires it; `tests/example_consumer_e2e.rs` checks the replicas agree after a follower is rebuilt from an image. See [consumer_facade.md](consumer_facade.md#applying-the-committed-stream). |
+| `clustor_cli` | The operator CLI as a fluxor cli-applet: one PIC module behind `fluxor exec clustor -- <verb>`. The verbs are declared in `packaging/applet/clustor/workload.toml`, one graph per verb; fluxor parses argv, and the module reads its verb and options from the graph. `crc`, `wal-frame`, `wal-scan` and `frame-decode` read standard input (`--input binary\|hex`). `wal-ls`, `wal-verify`, `wal-dump`, `wal-tail`, `wal-truncate`, `meta-dump`, `snapshot-inspect` and `snapshot-verify` read a store's files through the `fs` contract. All of them decide through the code a node runs: replay's verdicts and segment discovery (`common/wal_walk.rs`), raft's slot classification and boot decision (`common/meta_slot.rs`), the snapshot pointer and file checks (`common/snap_format.rs`) and the store names (`common/store_names.rs`). `wal-truncate` and `force-group` (one survivor becomes the group) are for a stopped replica only. `status` and the operator commands (`snapshot`, `freeze`, `thaw`, `transfer-leader`, `add-`/`remove-learner`, `add-`/`remove-voter`) are one HTTP exchange each with the node `--node` names, through wave's client (`online.rs`). `admit` and `retire` see a membership change through: they read `/status`, send the command it calls for (`steer.rs`) and repeat until the replica is a voter, or no member. They decide only from what the group reports, so a run cut short is carried on by running it again. Exit codes: 0 clean, 1 a tainted stop, a damaged record or a store boot would refuse, 2 usage, 3 I/O, 4 sealed contents that need the vault. |
 
 ---
 
@@ -606,15 +633,13 @@ mode and blocks linearizable reads.
 
 ## Observability
 
-Every module emits metrics through its `.metrics` output port, and
-merged modules stamp a `component` label so per-component
-granularity survives the merge. `operations` aggregates the fan-in
-on `ingest` (best-effort, never blocking the hot path) and reports
-per-component step accounting inside the module's step histogram
-export. The `/readyz` and `/why` diagnostic endpoints are
-first-class graph outputs. Fluxor's per-step metering exposes
-consensus latency, WAL throughput and replication lag through the
-same export.
+Every module reports its metrics on the fluxor telemetry ring, where the
+collector reads them, and through its `.metrics` output port, which
+`operations` aggregates on `ingest` (best-effort, never blocking the hot
+path) and serves as `/metrics`. Both carry the same readings, and both
+keep a composite's components apart, their step times included. The
+`/readyz` and `/why` diagnostic endpoints are first-class graph outputs.
+See [observability.md](observability.md#telemetry-ring).
 
 ## Security boundaries
 

@@ -95,7 +95,8 @@ node it is. Sources: `modules/common/types.rs`,
 - **Learner** — a mode, not a fourth role constant. A replica whose id
   is outside the current voter set (typically after a
   `CONFIG_CHANGE_OP_NEW` removed it) keeps replicating and serving
-  reads but does not start elections or grant votes. The flag clears
+  reads but does not start elections. It still answers a vote request,
+  and the candidate decides whether that vote counts. The flag clears
   if a later configuration change re-adds the node.
 
 The control plane is a local module in the same graph — a timer-driven
@@ -123,12 +124,14 @@ share state.
 
 Two targets exist. On Raspberry Pi 5 bare metal the filesystem is
 FAT32 with no mkdir, so persistent files live in the volume root under
-8.3 names (for example `RAFT<pppp>.M0` and `<p><seq7>.WAL`). On the
+8.3 names (for example `RAFT<pppp>.M0` and `<pp><seq6>.SEG`). On the
 Linux host files live under durability's `wal_dir` and consensus's
 `meta_dir` (by default `./wal/` and `./raft/` relative to the working
 directory; either may be absolute, such as a volume):
-`<wal_dir>/p<NNNN>_seg_<NNNNNNNN>`,
-`<wal_dir>/p<NNNN>_snap_<NNNNNNNN>.bin`, `<meta_dir>/meta0`. Strict-mode WAL
+`<wal_dir>/p<NNNN>_<NNNNNNNN>.seg`,
+`<wal_dir>/p<NNNN>_<NNNNNNNN>.snap`, `<meta_dir>/meta0`. Every
+store name, in both layouts, is built by
+`modules/common/store_names.rs`, which tabulates them. Strict-mode WAL
 appends issue a write plus fsync per entry; group_fsync batches writes
 inside the configured window.
 
@@ -162,101 +165,41 @@ inside the configured window.
 
 ## Data entities
 
-### 1) WAL Entry Frame
+What is written to disk is specified byte by byte in
+[formats.md](formats.md). This section says what each thing is for.
 
-The per-entry segment layout is defined once, in
-`modules/common/wal_frame.rs`, and compiled into both the durability
-module and the `clustor_cli` `wal-frame` / `wal-scan` commands.
+### 1) WAL entry
 
-```
-[entry_len: u32 LE][crc32c: u32 LE][payload: entry_len bytes]
-```
+One raft entry in one checksummed frame: its term, its index and a body of
+at most 2,048 bytes. Replay and the `clustor_cli` store commands judge
+frames through the same functions (`modules/common/wal_walk.rs`), so they
+agree on where a log ends ([format](formats.md#wal-segments)).
 
-The CRC32C (Castagnoli) covers the payload only. The payload's first
-16 bytes are the term/index prologue (`[term:u64 LE][index:u64 LE]`);
-the remainder is the entry body, capped at `MAX_ENTRY_BODY` = 2048
-bytes, giving `MAX_ENTRY_LEN` = 2064 as the largest valid `entry_len`.
-A frame whose `entry_len` is zero, exceeds the cap, or runs past the
-readable region is torn; replay stops there.
+### 2) WAL segments
 
-### 2) WAL segments and naming
+The log is a numbered run of append-only files, closed at `segment_bytes`
+(default 64 MiB). A segment has no trailer, index or MAC of its own: its
+integrity is that of its frames ([names](formats.md#names)).
 
-Segments are plain append-only files rolled at `segment_bytes`
-(default 64 MiB). Naming (`encode_segment_path` in
-`modules/app/durability/wal.rs`):
+### 3) Raft metadata
 
-- Linux host: `<wal_dir>/p<NNNN>_seg_<NNNNNNNN>` (`wal_dir` default
-  `wal`) — partition id as four hex digits, segment sequence as eight.
-- Bare-metal FAT32 root: `<p><seq7>.WAL` — one partition nibble plus
-  seven sequence nibbles, 8.3-conforming.
-
-There is no segment trailer, index sidecar, or MAC; segment integrity
-is entirely the per-entry CRC chain.
-
-### 3) Raft metadata record
-
-Consensus persists election and log-tip state via the FS contract
-(`modules/app/consensus/raft.rs`) as two slot records in separate
-files: `RAFT<pppp>.M<slot>` on bare-metal FAT32, `<meta_dir>/meta<slot>`
-(or `<meta_dir>/p<NNNN>/meta<slot>` for non-zero partitions; `meta_dir`
-default `raft`) on the host. Each
-record is 64 bytes:
-
-```
-[magic:u32][format:u16][pad:u16][generation:u64][current_term:u64]
-[voted_for:i8][current_voters:u8][joint_voters:u8][joint_active:u8]
-[durable_index:u64][durable_term:u64][reserved:16][crc32c:u32]
-```
-
-The CRC covers bytes 0..60. `pad` and `reserved` are written zero and
-covered by the CRC, so a decoder that finds them non-zero under a known
-format id rejects the record; a future field claims them behind a new
-`format` id rather than by reinterpreting a zero. A persist writes the
-inactive slot,
-fsyncs, re-reads and validates it, and only then adopts the new
-generation. Separate
-files, not separate offsets in one file: two records sharing a 512-byte
-read-modify-write sector are one failure unit, not redundancy.
-
-`durable_index` is the WAL's durable watermark and `durable_term` is
-the term of the entry AT that index, taken from the WAL's own fsync
-ack. It is deliberately not `last_log_term`, which describes the
-volatile tip and can name a newer term than anything on disk — a record
-pairing the two would over-state how up to date the recovered log is,
-and that claim decides elections.
-
-Boot classifies each slot from its bytes, checking magic, then CRC,
-then format id and pad:
-
-| Slot | Meaning |
-|---|---|
-| `Absent` | `FS_OPEN` answered NOT_FOUND |
-| `Valid` | magic, CRC, format id and pad all check out |
-| `Unknown` | magic and CRC check out, but the format id is not this build's or the pad is not zero: an intact record another build wrote |
-| `Damaged` | present but short, the wrong magic, or a failing CRC |
-
-and decides on the pair. Any `Unknown` refuses the boot: a downgraded
-build must not reinterpret a newer store. Otherwise the highest `Valid`
-generation is adopted. Two `Damaged` slots refuse too, because one slot
-is written at a time, so both bad is media damage, not a crash. One
-`Damaged` beside one `Absent` is a torn first write, which no vote ever
-depended on, so it boots fresh, as two `Absent` slots do. A store that
-holds only the legacy flat record (`RAFT<pppp>.MET` /
-`<meta_dir>/meta`) and no slot is refused: there is no decode path for
-it. Any other open or read failure is inconclusive and holds the load.
+The term and vote, the configuration (voters and learners), the cluster
+epoch, and how far the log was known to be durable, kept in two checksummed slots
+([format](formats.md#raft-metadata-slots)). Boot refuses a record another
+build wrote, and a pair that are both damaged.
 
 A refused node is `meta_refused`. It grants no vote, starts no election,
 adopts no term and writes nothing. `/readyz` reports not ready and
 `/why` reports `RAFT_HOLD_META`. It logs `[raft] meta refused p=…
 reason=…` once (1/2 = slot 0/1 holds another build's record, 3 = both
-slots damaged, 4 = a flat record only). It keeps draining its inputs:
+slots damaged, 4 = a flat record only, 5/6 = the store marker says
+another build wrote `meta_dir`, or is damaged; see
+[compatibility](compatibility.md#the-store-markers)). It keeps draining its inputs:
 tagged writes are refused `NOT_LEADER`, admin ops `ADMIN_STATUS_NOT_LEADER`.
-There is no reset knob. No local action can recover the term the node
-voted in, so the recovery is to replace the node.
-
-Persistence on the durable-ack path is rate-limited; a crash loses at
-most the configured advance window of durable-index bookkeeping, never
-term or vote.
+There is no reset knob. No local action can recover the term a damaged
+record held, so the recovery is to replace the node. A record or store
+another build wrote is whole: start that build, or convert the store
+([compatibility](compatibility.md#format-2)).
 
 ### 4) Tagged proposal envelope
 
@@ -286,9 +229,17 @@ The ledger is an in-memory per-replica progress tracker, not a file.
 There is no durability sidecar log; durable ground truth is the WAL
 bytes themselves, re-proven by replay after a crash.
 
-### 6) Snapshot Manifest
+### 6) Snapshot
 
-A snapshot manifest is a 32-byte binary record
+The state machine's contents through one index, with that entry's term and
+the group's configuration as of it. On disk it is one checksummed file
+([format](formats.md#snapshot-files)), and the one to boot from is named by
+two pointer slots ([format](formats.md#snapshot-pointer-slots)). A graph
+whose state machine does not take part in snapshots writes files with no
+body, which only bound how much log is kept.
+
+Between nodes it travels as `MSG_SNAPSHOT_CHUNK` frames, each with an 8-byte
+`[seq:u32][len:u32]` prefix, then a 32-byte manifest that completes it
 (`build_manifest` in `modules/common/replica_facade.rs`):
 
 ```
@@ -296,32 +247,7 @@ A snapshot manifest is a 32-byte binary record
 [term:u64][base_index:u64][dek_epoch:u32][reserved:u32]
 ```
 
-Snapshot content travels as `MSG_SNAPSHOT_CHUNK` frames with an
-8-byte `[seq:u32][len:u32]` prefix, followed by the manifest as the
-completion record. The durability module persists the snapshot to
-`wal/p<NNNN>_snap_<NNNNNNNN>.bin` with a CRC-validated file layout,
-which makes the install crash-atomic without an FS rename
-(`modules/app/durability/snapshot.rs`). Manifests are not signed and
-not JSON.
-
-The snapshot a node recovers from is named by two pointer slots in
-separate files (`<p>SNAPPT<slot>.SNP` on FAT32,
-`wal/p<NNNN>_snapptr<slot>.bin` otherwise). Each slot is 32 bytes:
-
-```
-[magic:u32 = 0x52545053 "SPTR"][format:u16][pad:u16][generation:u64]
-[index:u64][reserved:u32][crc32c:u32]
-```
-
-The CRC covers bytes 0..28; `pad` and `reserved` are written zero.
-Publication follows the same discipline as the metadata slots: write the
-inactive slot, fsync, re-read, validate, then adopt. Boot classifies the
-slots the same four ways. A slot another build wrote, two damaged slots,
-or a legacy flat pointer with no slot refuses snapshot-based boot
-(`SNAP_PTR_REFUSED`, `[snap] boot ptr refused reason=…`), and boot holds
-rather than replay the WAL without the snapshot's prefix. Otherwise boot
-tries the valid slots highest-generation first and believes a pointer
-only once the snapshot it names opens and validates.
+Manifests are not signed and not JSON.
 
 ### 7) Timing entries
 
@@ -349,8 +275,10 @@ protocol bug, not a tuning issue.
    `DurabilityProof`. Client-visible acknowledgement of a proposal
    therefore implies quorum fsync in these modes.
 3. **Replay recovers exactly the durable prefix.** `wal-scan` over a
-   segment image and a replica's replay agree by construction — both
-   compile `wal_frame.rs` — and both stop at the first torn frame.
+   segment image and a replica's replay agree by construction: both
+   decide through `wal_walk.rs`, and both stop at the first torn,
+   corrupt or gapped frame (`tests/wal_scan.rs` checks the two against
+   a table of synthetic segments).
 4. **Strict fallback on stale control-plane proofs.** Once the proof
    cache ages into Stale or Expired, the effective durability mode is
    strict regardless of configuration, until fresh proofs arrive.

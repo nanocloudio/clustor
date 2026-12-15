@@ -19,7 +19,8 @@ hardware_targets = ["bcm2712", "linux"]
 # Every admin command is admitted through rbac: wire commands on
 # `admin_req` (evaluated against identity bindings), HTTP
 # `POST /admin/<op>` as `default_role` (HTTP carries no peer
-# identity). `admin_requests` accepts pre-authorized commands from a
+# identity), observer unless the graph sets operator (1) and so refused
+# by default. `admin_requests` accepts pre-authorized commands from a
 # graph that runs its own admission upstream.
 #
 # Variants:
@@ -28,16 +29,11 @@ hardware_targets = ["bcm2712", "linux"]
 #   headless — no http component, HTTP ports absent; readiness and
 #     metrics still publish on readyz/why/export.
 
-# Pulls the kernel-scope step-time histogram over the monitor contract
-# (`STEP_HISTOGRAM_QUERY`), which takes the `monitor` grant. Without it the
-# kernel refuses the call (`DENIED`) and the step histogram is empty.
-#
-# `monitor` is a node privilege, which a workload may not hold: a tenant
-# graph (and the clustor-directory stacks) runs `operations_tenant`, this
-# module's body without the kernel scrape and without the grant.
-# Its manifest is this one less `grants`; keep the two in step
-# (tests/operations_tenant.rs holds them equal).
-grants = ["monitor"]
+# `kernel_steps` (default 1) scrapes the kernel's step-time histograms
+# (`STEP_HISTOGRAM_QUERY`), which takes the `monitor` grant. A workload may
+# not hold it, so a graph meant to run as one (the clustor-directory stacks)
+# sets `kernel_steps: 0`, and the grant is not claimed there.
+grants = [{ name = "monitor", when = { kernel_steps = [1] } }]
 
 [[variant]]
 name = "headless"
@@ -195,12 +191,31 @@ max_record = 8192
 rate_class_max = "transaction"
 
 [observability]
-# The /propose bridge's request + proposal-correlation health, plus
-# the aggregator's own drop/eviction accounting (self-metrics under the
-# telemetry component id inside the export it serves). Every name here
-# has an emit site in http.rs / telemetry.rs — the list claims exactly
-# what the module ships.
-metrics = ["requests", "requests_404", "correlations_inflight", "indices_inflight", "inflight_high_water", "proposal_timeouts", "commit_timeouts", "assignments_unmatched", "assignments_no_slot", "applies_unmatched", "rejections", "queue_unavailable", "committed", "responses_dropped", "admin_dropped"]
+# On the kernel telemetry ring (`modules/common/ring_metrics.rs`): an id is a
+# position in this list, which is each component's `samples()` in turn.
+# `tests/ring_manifest.rs` holds the two to each other.
+metrics = [
+  # telemetry: the aggregator's account of itself
+  "tele_messages_ingested", "tele_typed_samples", "tele_metric_slots_used",
+  "tele_metrics_evicted", "tele_records_dropped",
+  # step time of each component, µs
+  "step_telemetry_us", "step_rbac_us", "step_admin_us", "step_http_us",
+  # http: the /propose bridge and the admin route (the headless variant
+  # reports none of these)
+  "http_correlations_inflight", "http_indices_inflight",
+  "http_inflight_high_water", "http_proposal_timeouts",
+  "http_commit_timeouts", "http_assignments_unmatched",
+  "http_assignments_no_slot", "http_applies_unmatched", "http_rejections",
+  "http_queue_unavailable", "http_committed", "http_requests",
+  "http_requests_404", "http_responses_dropped", "http_admin_dropped",
+]
+# What a reader needs beyond the name: kind, dimensions, histogram bounds.
+instrument = [
+  { name = "step_telemetry_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
+  { name = "step_rbac_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
+  { name = "step_admin_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
+  { name = "step_http_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
+]
 
 # Appended LAST deliberately: port indices follow declaration order, so
 # inserting anywhere earlier would renumber every output after it.

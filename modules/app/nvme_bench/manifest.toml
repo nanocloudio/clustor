@@ -23,10 +23,21 @@ content_type = "OctetStream"
 requires_contract = "fs"
 access = "write"
 
+# L0 device-floor bench.
 [observability]
-# L0 NVMe floor benchmark harness: emits its own bench signals
-# (seq/rand throughput, fsync-latency histogram sharing the WAL buckets,
-# bytes/fsync counters) plus `[nvbench] ...` log_net lines. Not
-# data-plane telemetry, so exempt from the data-mover instrumentation
-# contract.
-exempt = "L0 NVMe floor benchmark; emits bench metrics + [nvbench] log lines, not data-plane telemetry"
+# On the kernel telemetry ring (`modules/common/ring_metrics.rs`): an id is a
+# position in this list, which is each component's `samples()` in turn.
+# `tests/ring_manifest.rs` holds the two to each other.
+metrics = [
+  # device floor
+  "phase", "bytes_written", "seq_kbps", "rand_kbps", "fsyncs", "steps",
+  "open_rc", "open_retries", "verify_fail", "io_errors", "io_mode",
+  "fences_submitted", "fences_done", "fences_outstanding", "write_again",
+  "fence_again",
+  # latencies
+  "fsync_latency_us",
+]
+# What a reader needs beyond the name: kind, dimensions, histogram bounds.
+instrument = [
+  { name = "fsync_latency_us", kind = "histogram16", bounds_us = [250, 500, 1000, 2000, 4000, 6000, 8000, 10000, 15000, 20000, 30000, 40000, 60000, 80000, 100000] },
+]

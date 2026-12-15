@@ -26,8 +26,12 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../common/chan_seam.rs"]
+pub mod chan_seam;
 #[path = "../../common/log_fmt.rs"]
 pub mod log_fmt;
+#[path = "../../common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
@@ -69,6 +73,10 @@ fluxor_rt::define_params! {
     // gateway.proposals (exercises admission control on the way in).
     6, tagged, u16, 0
         => |s, d, len| { s.tagged = p_u16(d, len, 0, 0); };
+    // How often, in milliseconds, this module reports its metrics on the
+    // kernel telemetry ring. Costs nothing while nothing reads the ring.
+    7, metrics_interval_ms, u16, 5000
+        => |s, d, len| { s.ring.interval_ms = p_u16(d, len, 0, ring_metrics::INTERVAL_MS_DEFAULT); };
 }
 
 #[repr(C)]
@@ -91,6 +99,7 @@ struct ModuleState {
     sent: u32,
     blocked: u32,
     last_metrics_ms: u64,
+    ring: ring_metrics::RingClock,
 
     body_buf: [u8; BODY_MAX],
     log_buf: [u8; 96],
@@ -137,6 +146,7 @@ pub unsafe extern "C" fn module_new(
         s.last_metrics_ms = 0;
         s.start_ms = dev_millis(sys);
 
+        s.ring = ring_metrics::RingClock::new();
         set_defaults(s);
         if !params.is_null() && params_len >= 4 {
             parse_tlv(s, params, params_len);
@@ -191,6 +201,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
                 if due && s.out_proposals >= 0 {
                     let mut n = 0u16;
+                    let sent_before = s.sent;
                     while n < s.batch_per_step && s.sent < s.total {
                         if !wire_channels::writable(sys, s.out_proposals) {
                             s.blocked = s.blocked.saturating_add(1);
@@ -235,6 +246,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         s.sent += 1;
                         n += 1;
                     }
+                    if s.sent != sent_before {
+                        dev_report_step_effect(sys, step_effect::WORK_DONE);
+                    }
                 }
                 if s.sent >= s.total {
                     let elapsed = now.wrapping_sub(s.start_ms);
@@ -250,8 +264,37 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
 
         emit_metrics(s, sys, now);
+        if let Some(report) = s.ring.due(sys, now, 1) {
+            report.run(sys, 0, ring_metrics::NODE, &samples(s));
+        }
         StepReturn::Continue
     }
+}
+
+/// Readings in [`samples`].
+const METRICS: usize = 3;
+
+/// What this module reports, in the order the manifest lists it. The
+/// metrics channel and the telemetry ring both publish this.
+#[must_use]
+fn samples(s: &ModuleState) -> [(u16, u8, i64); METRICS] {
+    [
+        (
+            wire::metric_ids::CBENCH_PHASE,
+            wire::METRIC_KIND_GAUGE,
+            i64::from(s.phase),
+        ),
+        (
+            wire::metric_ids::CBENCH_PROPOSALS_SENT,
+            wire::METRIC_KIND_COUNTER,
+            i64::from(s.sent),
+        ),
+        (
+            wire::metric_ids::CBENCH_BLOCKED,
+            wire::METRIC_KIND_COUNTER,
+            i64::from(s.blocked),
+        ),
+    ]
 }
 
 /// Emit injector phase + counters as typed samples. The interesting
@@ -270,22 +313,5 @@ unsafe fn emit_metrics(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
     s.last_metrics_ms = now;
 
     let mid = wire::SOURCE_ID_CONSENSUS_BENCH;
-    let samples: [(u16, u8, i64); 3] = [
-        (
-            wire::metric_ids::CBENCH_PHASE,
-            wire::METRIC_KIND_GAUGE,
-            i64::from(s.phase),
-        ),
-        (
-            wire::metric_ids::CBENCH_PROPOSALS_SENT,
-            wire::METRIC_KIND_COUNTER,
-            i64::from(s.sent),
-        ),
-        (
-            wire::metric_ids::CBENCH_BLOCKED,
-            wire::METRIC_KIND_COUNTER,
-            i64::from(s.blocked),
-        ),
-    ];
-    wire_channels::emit_metrics(sys, s.out_metrics, mid, 0, &samples);
+    wire_channels::emit_metrics(sys, s.out_metrics, mid, 0, &samples(s));
 }

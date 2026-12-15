@@ -77,31 +77,52 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../common/chan_seam.rs"]
+pub mod chan_seam;
 #[path = "../../common/collections.rs"]
 pub mod collections;
 #[path = "../../common/frame_inbox.rs"]
 pub mod inbox;
+#[path = "../../common/log_fmt.rs"]
+pub mod log_fmt;
 #[path = "../../common/types.rs"]
 pub mod types;
 #[path = "../../common/wal_frame.rs"]
 pub mod wal_frame;
+#[path = "../../common/wal_walk.rs"]
+pub mod wal_walk;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
 pub mod wire_channels;
 
+#[path = "../../common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/step_accounting.rs"]
 pub mod step_accounting;
 // Shared by `wal` and `snapshot`: mounted once here so both see the
 // same `Io` and sealed-record types.
+// The fs contract's syscall seam: the only place an fs opcode meets a
+// raw pointer (`module-disciplines.md` §3).
+#[path = "../../common/fs_seam.rs"]
+pub mod fs_seam;
 #[path = "../../common/fs_step.rs"]
 pub mod fs_step;
+// The key_vault contract's syscall seam, under `sealed`.
 #[path = "../../common/sealed_record.rs"]
 pub mod sealed;
+#[path = "../../common/vault_seam.rs"]
+pub mod vault_seam;
 // The `wal_dir` param: one validated directory for segments and
 // snapshots, read by both `wal` and `snapshot`.
+#[path = "../../common/snap_format.rs"]
+pub mod snap_format;
 #[path = "../../common/store_dir.rs"]
 pub mod store_dir;
+#[path = "../../common/store_marker.rs"]
+pub mod store_marker;
+#[path = "../../common/store_names.rs"]
+pub mod store_names;
 
 mod keys;
 #[cfg(not(feature = "volatile"))]
@@ -247,6 +268,10 @@ fluxor_rt::define_params! {
     // one.
     15, name_fence, u8, 1
         => |s, d, len| { s.name_fence = p_u8(d, len, 0, 1); };
+    // How often, in milliseconds, this module reports its metrics on the
+    // kernel telemetry ring. Costs nothing while nothing reads the ring.
+    23, metrics_interval_ms, u16, 5000
+        => |s, d, len| { s.ring.interval_ms = p_u16(d, len, 0, ring_metrics::INTERVAL_MS_DEFAULT); };
 }
 
 /// Compile-time ceiling on the Partition Raft Groups one `durability`
@@ -279,18 +304,52 @@ fluxor_rt::define_params! {
 /// `partition_router.proposals_p0` alone whatever K is.
 const K_MAX: usize = 64;
 
-/// Ring-telemetry id of `fsync_latency_us` — its POSITION in this manifest's
-/// `[observability].metrics` list (28 wal + 6 snapshot names precede it).
-/// The manifest's `[[observability.instrument]]` row carries the bounds and
-/// the `fluxor.slot` dimension; drift between this constant and the list is
-/// a mislabeled series, so both sit next to a counting comment.
-const FSYNC_HIST_RING_ID: u16 = 34;
-/// Ring id of `snapshot_transfer_us` (manifest position 35 — appended after
-/// `fsync_latency_us`; count before reordering).
-const SNAPSHOT_HIST_RING_ID: u16 = 35;
-/// Declared numeric domain of the slot dimension (`max` in the manifest row).
-/// A partition id at or past it folds to `__other__` rather than lying.
-const FSYNC_DIM_MAX: u16 = K_MAX as u16;
+/// Where each component's readings start in the manifest's `metrics` list
+/// (`ring_metrics`).
+mod ring_at {
+    use super::{snapshot, wal};
+
+    pub const WAL: usize = 0;
+    pub const SNAPSHOT: usize = WAL + wal::METRICS;
+    pub const FSYNC_LATENCY: usize = SNAPSHOT + snapshot::METRICS;
+    pub const SNAPSHOT_TRANSFER: usize = FSYNC_LATENCY + 1;
+    /// One per component, in `comp_step` order.
+    pub const STEP: usize = SNAPSHOT_TRANSFER + 1;
+}
+
+/// Report one hosted group on the telemetry ring, and with the first the
+/// step times of the components all groups share.
+///
+/// # Safety
+/// `sys` must be the valid table the kernel gave this module.
+unsafe fn report_ring(s: &ModuleState, sys: &SyscallTable, report: &ring_metrics::Report) {
+    let slot = &s.slots[report.group];
+    let dim = ring_metrics::group_dim(slot.partition_id, K_MAX);
+    report.run(sys, ring_at::WAL, dim, &wal::samples(&slot.wal));
+    report.run(
+        sys,
+        ring_at::SNAPSHOT,
+        dim,
+        &snapshot::samples(&slot.snapshot),
+    );
+    report.hist16(
+        sys,
+        ring_at::FSYNC_LATENCY,
+        dim,
+        &slot.wal.fsync_buckets.map(u64::from),
+    );
+    report.hist16(
+        sys,
+        ring_at::SNAPSHOT_TRANSFER,
+        dim,
+        &slot.snapshot.ring_transfer_buckets,
+    );
+    if report.group == 0 {
+        for (i, hist) in s.comp_step.iter().enumerate() {
+            report.hist8(sys, ring_at::STEP + i, hist.counts());
+        }
+    }
+}
 
 /// One Partition Raft Group's durability state.
 ///
@@ -328,6 +387,12 @@ struct ModuleState {
     bench_only: u8,
     /// The `wal_dir` param, fanned into every slot's `wal` and `snapshot`.
     wal_dir: store_dir::StoreDir,
+    /// The store marker check every slot waits on (disk builds; the
+    /// volatile variant has no store). See `store_marker.rs`.
+    store_gate: store_marker::Gate,
+    store_gated: bool,
+    /// The gate's verdict, or the answer holding it, has been logged.
+    store_logged: bool,
 
     /// The hosted groups.
     slots: [DurSlot; K_MAX],
@@ -341,20 +406,18 @@ struct ModuleState {
     /// How many of `slots` this instance hosts, from the `partitions`
     /// param. Clamped to `1..=K_MAX`.
     active_slots: u8,
-    /// Throttle for the kernel-ring telemetry emit (`dev_millis` of the last
-    /// round). The wal fsync-latency histogram goes out on TWO wires from
-    /// one set of accumulators: the kernel telemetry ring (id
-    /// `FSYNC_HIST_RING_ID`, one record per hosted slot, partition id as the
-    /// declared dimension) and the `MSG_METRIC_SAMPLE` channel export. The
-    /// ring is a pull surface and the channel export a push one, so a
-    /// deployment can scrape whichever its collector speaks.
-    last_ring_tlm_ms: u64,
+    /// The telemetry-ring round: one hosted group per step, its partition
+    /// id the `fluxor.slot` dimension.
+    ring: ring_metrics::RingClock,
     /// Frames whose envelope named a partition no slot hosts.
     frames_misrouted: u32,
-    /// One held frame per demuxed channel (entries, entry_request, ack).
-    carry: [Carry; 7],
-    /// Demux scratch — separate from any component's buffer.
-    demux_buf: [u8; CARRY_MAX],
+    /// The graph is stopping: `module_drain` asked every hosted log to
+    /// finish what it has in flight, and the step answers `Done` once
+    /// they all have.
+    draining: bool,
+    /// Demux scratch — separate from any component's buffer. A frame is
+    /// peeked into it and left on its channel until its slot takes it.
+    demux_buf: [u8; DEMUX_BUF],
 
     /// Per-component step-time histograms (§8 rule 8), owned by the
     /// dispatch table: [keys, wal, ledger, snapshot]. The volatile
@@ -414,15 +477,15 @@ pub unsafe extern "C" fn module_new(
         s.slots[0].self_id = 0;
         s.slots[0].voter_count = 1;
         s.active_slots = 1;
-        s.last_ring_tlm_ms = 0;
+        s.ring = ring_metrics::RingClock::new();
         s.frames_misrouted = 0;
-        for c in s.carry.iter_mut() {
-            *c = Carry::empty();
-        }
+        s.draining = false;
         s.root_path = 0;
         s.name_fence = 0;
         s.bench_only = 0;
         s.wal_dir = store_dir::StoreDir::named(WAL_DIR_DEFAULT);
+        s.store_gated = false;
+        s.store_logged = false;
         // EVERY slot, not just the hosted ones: `init` runs before the
         // params that say how many groups this instance hosts, and an
         // uninitialised slot is all-zeroes — which reads as channel
@@ -433,6 +496,7 @@ pub unsafe extern "C" fn module_new(
             #[cfg(not(feature = "volatile"))]
             ledger::init(&mut s.slots[i].ledger);
             snapshot::init(&mut s.slots[i].snapshot);
+            s.slots[i].snapshot.fs_optional = wal::VOLATILE;
             keys::init(&mut s.slots[i].keys, sys);
             s.slots[i].timer_epoch = s.slots[i].keys.dek_epoch;
         }
@@ -498,11 +562,32 @@ pub unsafe extern "C" fn module_new(
             dev_log(sys, 1, m.as_ptr(), m.len());
             return -22;
         }
-        // Root names hold one hex digit of partition id; refuse a hosted
+        // The store marker: before any slot reads or writes the store.
+        if !wal::VOLATILE {
+            let mut p = [0u8; store_marker::MARKER_PATH_MAX];
+            let root = s.root_path != 0;
+            let n = store_names::encode(
+                0,
+                store_names::Record::WalStoreMarker,
+                root,
+                &s.wal_dir,
+                &mut p,
+            );
+            let dir_len = if root { 0 } else { s.wal_dir.get().len() };
+            s.store_gate = store_marker::Gate::new(&p[..n], dir_len);
+            s.store_gated = true;
+        }
+        // Root names hold two hex digits of partition id; refuse a hosted
         // range that would reach past it rather than collide.
         let last_partition = s.slots[0].partition_id as u32 + s.active_slots as u32 - 1;
         if s.root_path != 0 && last_partition >= types::ROOT_LAYOUT_PARTITIONS as u32 {
-            let m = b"[wal] root_path=1 names partitions 0..15 only; partition range refused";
+            let m = b"[wal] root_path=1 names partitions 0..255 only; partition range refused";
+            dev_log(sys, 1, m.as_ptr(), m.len());
+            return -22;
+        }
+        if s.active_slots > 1 && app_snapshots_wired(s) {
+            let m =
+                b"[snap] app snapshots refused with partitions>1: their frames name no partition";
             dev_log(sys, 1, m.as_ptr(), m.len());
             return -22;
         }
@@ -536,34 +621,23 @@ pub unsafe extern "C" fn module_new(
     }
 }
 
-/// Largest frame the intake carry can hold.
-const CARRY_MAX: usize = wal_frame::MAX_ENTRY_BODY + 64;
-
-/// A frame consumed from a shared channel but not yet placed, because
-/// its owning slot's inbox was full. Same discipline as `consensus`'s
-/// twin.
-#[repr(C)]
-struct Carry {
-    active: bool,
-    partition_id: u16,
-    msg_type: u8,
-    len: u16,
-    buf: [u8; CARRY_MAX],
-}
-
-impl Carry {
-    const fn empty() -> Self {
-        Self {
-            active: false,
-            partition_id: 0,
-            msg_type: 0,
-            len: 0,
-            buf: [0u8; CARRY_MAX],
-        }
-    }
-}
+/// Largest partitioned frame the intake demux places: the shared
+/// entry-body cap plus envelope slack.
+const DEMUX_BUF: usize = wal_frame::MAX_ENTRY_BODY + 64;
+// An install frame at its longest fits, header included.
+const _: () = assert!(
+    DEMUX_BUF >= wire::PARTITIONED_HDR + wire::INSTALL_SNAPSHOT_HDR + wire::XFER_CHUNK_BODY
+);
 
 /// Index of the slot hosting `partition_id`, if any.
+/// Whether a state machine's snapshot ports are wired. Their frames name no
+/// partition, so every hosted group would read the others' captures: they
+/// go with one group an instance, at boot and at a later activation.
+fn app_snapshots_wired(s: &ModuleState) -> bool {
+    let snapshot = &s.slots[0].snapshot;
+    snapshot.out_app_ctl >= 0 || snapshot.in_app_body >= 0
+}
+
 /// Bring up a new hosted group at runtime — the durability half of a
 /// migration's PROVISIONING work.
 ///
@@ -603,13 +677,13 @@ unsafe fn drain_slot_activate(s: &mut ModuleState, sys: &SyscallTable) {
             continue;
         }
         let idx = s.active_slots as usize;
-        if idx == 0 || idx >= K_MAX {
+        if idx == 0 || idx >= K_MAX || app_snapshots_wired(s) {
             s.slot_activations_refused = s.slot_activations_refused.wrapping_add(1);
             continue;
         }
         if !types::layout_names_partition(s.root_path, partition_id) {
             s.slot_activations_refused = s.slot_activations_refused.wrapping_add(1);
-            let m = b"[dur] slot refused: root_path=1 names partitions 0..15 only";
+            let m = b"[dur] slot refused: root_path=1 names partitions 0..255 only";
             dev_log(sys, 1, m.as_ptr(), m.len());
             continue;
         }
@@ -638,6 +712,12 @@ fn slot_for(s: &ModuleState, partition_id: u16) -> Option<usize> {
 /// Route one shared partitioned channel's frames into the owning slots'
 /// inboxes.
 ///
+/// Peek, place, discard: a frame leaves the channel only once its slot's
+/// inbox has taken it. When the owner is full (or its arena is), the
+/// frame stays at the channel head, so the channel backpressures its
+/// producer in delivery order and no frame is held off-channel. A frame
+/// no slot hosts is taken and counted: nothing will ever make room for it.
+///
 /// # Safety
 ///
 /// Caller must supply a valid `&SyscallTable` per the module ABI.
@@ -645,67 +725,36 @@ unsafe fn demux_partitioned(
     s: &mut ModuleState,
     sys: &SyscallTable,
     chan: i32,
-    carry_idx: usize,
     budget: usize,
     which: fn(&mut DurSlot) -> &mut inbox::Inbox,
 ) {
     if chan < 0 {
         return;
     }
-    if s.carry[carry_idx].active {
-        let pid = s.carry[carry_idx].partition_id;
-        match slot_for(s, pid) {
-            None => {
-                s.carry[carry_idx].active = false;
-                s.frames_misrouted = s.frames_misrouted.wrapping_add(1);
-            }
-            Some(slot) => {
-                if !which(&mut s.slots[slot]).has_room() {
-                    return;
-                }
-                let mt = s.carry[carry_idx].msg_type;
-                let len = s.carry[carry_idx].len as usize;
-                let placed = {
-                    let (carry, slots) = (&s.carry[carry_idx], &mut s.slots);
-                    which(&mut slots[slot]).push(sys, mt, &carry.buf[..len])
-                };
-                if !placed {
-                    return;
-                }
-                s.carry[carry_idx].active = false;
-            }
-        }
-    }
-
     for _ in 0..budget {
         if !wire_channels::readable(sys, chan) {
             break;
         }
         let (partition_id, msg_type, plen) =
-            wire_channels::channel_read_partitioned(sys, chan, &mut s.demux_buf);
-        if plen == 0 && msg_type == 0 {
-            break;
-        }
-        let len = (plen as usize).min(s.demux_buf.len()).min(CARRY_MAX);
+            match wire_channels::peek_partitioned(sys, chan, &mut s.demux_buf) {
+                wire_channels::Read::Frame((pid, mt), n) => (pid, mt, n),
+                wire_channels::Read::Oversize(_) => continue,
+                wire_channels::Read::Empty => break,
+            };
         let Some(slot) = slot_for(s, partition_id) else {
+            wire_channels::discard_partitioned(sys, chan, plen);
             s.frames_misrouted = s.frames_misrouted.wrapping_add(1);
             continue;
         };
-        let placed = if which(&mut s.slots[slot]).has_room() {
+        let placed = {
             let (buf, slots) = (&s.demux_buf, &mut s.slots);
-            which(&mut slots[slot]).push(sys, msg_type, &buf[..len])
-        } else {
-            false
+            let inbox = which(&mut slots[slot]);
+            inbox.has_room() && inbox.push(sys, msg_type, &buf[..plen as usize])
         };
         if !placed {
-            let c = &mut s.carry[carry_idx];
-            c.active = true;
-            c.partition_id = partition_id;
-            c.msg_type = msg_type;
-            c.len = len as u16;
-            c.buf[..len].copy_from_slice(&s.demux_buf[..len]);
             break;
         }
+        wire_channels::discard_partitioned(sys, chan, plen);
     }
 }
 
@@ -716,25 +765,27 @@ unsafe fn demux_partitioned(
 /// Caller must supply a valid `&SyscallTable` per the module ABI.
 unsafe fn intake_demux(s: &mut ModuleState, sys: &SyscallTable) {
     let en = s.slots[0].wal.in_entries;
-    demux_partitioned(s, sys, en, 0, 16, |sl| &mut sl.wal.inbox_entries);
+    demux_partitioned(s, sys, en, 16, |sl| &mut sl.wal.inbox_entries);
     let er = s.slots[0].wal.in_entry_request;
-    demux_partitioned(s, sys, er, 1, 8, |sl| &mut sl.wal.inbox_entry_req);
+    demux_partitioned(s, sys, er, 8, |sl| &mut sl.wal.inbox_entry_req);
     #[cfg(not(feature = "volatile"))]
     {
         let ak = s.slots[0].ledger.in_ack;
-        demux_partitioned(s, sys, ak, 2, 32, |sl| &mut sl.ledger.inbox_ack);
+        demux_partitioned(s, sys, ak, 32, |sl| &mut sl.ledger.inbox_ack);
     }
     let im = s.slots[0].snapshot.in_import;
-    demux_partitioned(s, sys, im, 3, 8, |sl| &mut sl.snapshot.inbox_import);
+    demux_partitioned(s, sys, im, 8, |sl| &mut sl.snapshot.inbox_import);
     let ir = s.slots[0].snapshot.in_install_request;
-    demux_partitioned(s, sys, ir, 4, 4, |sl| &mut sl.snapshot.inbox_install_req);
+    demux_partitioned(s, sys, ir, 4, |sl| &mut sl.snapshot.inbox_install_req);
+    let cb = s.slots[0].wal.in_compact_before;
+    demux_partitioned(s, sys, cb, 8, |sl| &mut sl.wal.inbox_control);
     let rf = s.slots[0].wal.in_retention_floor;
-    demux_partitioned(s, sys, rf, 5, 8, |sl| &mut sl.wal.inbox_retention);
+    demux_partitioned(s, sys, rf, 8, |sl| &mut sl.wal.inbox_retention);
     // Cold reads name the partition whose WAL holds the index: raft
     // indexes are per-log, so a request served by whichever slot
     // drained first would answer from the wrong log.
     let cr = s.slots[0].wal.in_cold_read;
-    demux_partitioned(s, sys, cr, 6, 4, |sl| &mut sl.wal.inbox_cold_read);
+    demux_partitioned(s, sys, cr, 4, |sl| &mut sl.wal.inbox_cold_read);
 }
 
 /// Give slot `idx` slot 0's plumbing and the identity of one group.
@@ -864,6 +915,80 @@ fn fan_slot_identity(s: &mut ModuleState, i: usize) {
     s.slots[i].snapshot.self_id = s.slots[i].self_id;
 }
 
+/// Every hosted log has nothing it wrote left undecided (`wal::drained`).
+fn all_drained(s: &ModuleState) -> bool {
+    s.slots[..s.active_slots as usize]
+        .iter()
+        .all(|slot| wal::drained(&slot.wal))
+}
+
+/// The graph is stopping. Each hosted log stops taking entries and
+/// finishes what it has in flight: the staged batch written and fsynced
+/// and its entries acknowledged, any truncation, rotation or floor-sidecar
+/// persist completed. Entries still in the channel stay unacknowledged, so
+/// a restart replays a clean tail whose high-water is the last
+/// acknowledged index. Answers 1 when nothing is in flight, else 0, and the
+/// step answers `Done` once it is. Snapshot work is not waited for: a
+/// stream cut short leaves the published pointer on the previous root.
+#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
+#[link_section = ".text.module_drain"]
+pub extern "C" fn module_drain(state: *mut u8) -> i32 {
+    if state.is_null() {
+        return abi::answer::INVALID;
+    }
+    // SAFETY: as `module_step`.
+    let s = unsafe { &mut *(state as *mut ModuleState) };
+    s.draining = true;
+    for slot in s.slots[..s.active_slots as usize].iter_mut() {
+        wal::begin_drain(&mut slot.wal);
+    }
+    i32::from(all_drained(s))
+}
+
+/// One step of the store marker check, logging each verdict once and the
+/// answer holding it once.
+///
+/// # Safety
+///
+/// `sys` must reach live kernel routines per the module ABI.
+unsafe fn store_gate_step(s: &mut ModuleState, sys: &SyscallTable) -> store_marker::Verdict {
+    use store_marker::{Refusal, Verdict};
+    let was = s.store_gate.verdict();
+    let v = if was == Verdict::Pending {
+        s.store_gate.step(&fs_seam::SysFs(sys))
+    } else {
+        was
+    };
+    if v == was && (v != Verdict::Pending || s.store_gate.held == 0 || s.store_logged) {
+        return v;
+    }
+    s.store_logged = v == Verdict::Pending;
+    match v {
+        Verdict::Ready if s.store_gate.created => {
+            dev_log(sys, 3, b"[store] marker written".as_ptr(), 22);
+        }
+        Verdict::Ready => {}
+        Verdict::Refused(Refusal::Foreign(id)) => {
+            let mut m = *b"[store] REFUSED: another build wrote this store, format id=00000";
+            let mut v = id;
+            for d in (0..5).rev() {
+                m[59 + d] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+            dev_log(sys, 1, m.as_ptr(), m.len());
+        }
+        Verdict::Refused(Refusal::Damaged) => {
+            let m = b"[store] REFUSED: the store marker is damaged; remove it to recreate it";
+            dev_log(sys, 1, m.as_ptr(), m.len());
+        }
+        Verdict::Pending => {
+            let m = b"[store] marker check held: the fs answer proves nothing yet";
+            dev_log(sys, 2, m.as_ptr(), m.len());
+        }
+    }
+    v
+}
+
 #[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_step"]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
@@ -893,6 +1018,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // very first step — a consensus slot that starts replicating
         // before its durability slot exists has nowhere to persist.
         drain_slot_activate(s, sys);
+
+        // The store marker decides before any slot touches the store: a
+        // store another build wrote is refused, never read as empty.
+        if s.store_gated {
+            match store_gate_step(s, sys) {
+                store_marker::Verdict::Ready => {}
+                store_marker::Verdict::Pending => return StepReturn::Burst,
+                store_marker::Verdict::Refused(_) => return StepReturn::Continue,
+            }
+        }
 
         // Per-slot dispatch. Each hosted group runs the SAME component
         // sequence in the SAME order it ran as a standalone instance;
@@ -958,6 +1093,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         dev_log(sys, 1, m.as_ptr(), m.len());
                     }
                 }
+                if let Some(keep) = s.slots[i].wal.ledger_cut.take() {
+                    ledger::on_truncate(&mut s.slots[i].ledger, keep);
+                }
                 let local_advanced = if s.slots[i].wal.ledger_dirty {
                     s.slots[i].wal.ledger_dirty = false;
                     let (term, index) = s.slots[i].wal.ledger_ack;
@@ -973,6 +1111,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             #[cfg(feature = "volatile")]
             {
                 let _ = s.slots[i].wal.quorum_out.take();
+                let _ = s.slots[i].wal.ledger_cut.take();
             }
 
             // The configuration as the log has it, for the snapshot a
@@ -1062,43 +1201,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
-        // Kernel-ring histogram emit (see `last_ring_tlm_ms`). Zero-cost
-        // when no telemetry consumer is subscribed; one hist16 record per
-        // hosted slot every 5 s otherwise.
-        if dev_telemetry_enabled(sys) && now.wrapping_sub(s.last_ring_tlm_ms) >= 5000 {
-            s.last_ring_tlm_ms = now;
-            let me = dev_self_index(sys);
-            if me >= 0 {
-                let t = dev_micros(sys);
-                for i in 0..s.active_slots as usize {
-                    let src = &s.slots[i].wal.fsync_buckets;
-                    let mut b = [0u64; 16];
-                    for (k, v) in src.iter().enumerate() {
-                        b[k] = *v as u64;
-                    }
-                    let pid = s.slots[i].partition_id;
-                    let dim = if pid < FSYNC_DIM_MAX {
-                        pid
-                    } else {
-                        abi::contracts::telemetry::DIM_OTHER
-                    };
-                    dev_telemetry_histogram16(sys, -1, me as u16, t, FSYNC_HIST_RING_ID, dim, &b);
-                    // Snapshot transfers are rare; skip an all-zero row so a
-                    // node that never installed one emits no empty series.
-                    let sn = &s.slots[i].snapshot.ring_transfer_buckets;
-                    if sn.iter().any(|v| *v != 0) {
-                        dev_telemetry_histogram16(
-                            sys,
-                            -1,
-                            me as u16,
-                            t,
-                            SNAPSHOT_HIST_RING_ID,
-                            dim,
-                            sn,
-                        );
-                    }
-                }
-            }
+        if let Some(report) = s.ring.due(sys, now, s.active_slots as usize) {
+            report_ring(s, sys, &report);
         }
 
         // A step that did synchronous disk work (WAL replay's FS_OPEN, a
@@ -1107,6 +1211,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // the step guard, and Burst discards the step's elapsed instead of
         // checking it. Work per step is bounded, so this is headroom, not
         // unbounded I/O.
+        if s.draining && all_drained(s) {
+            dev_log(sys, 3, b"[durability] drained".as_ptr(), 20);
+            return StepReturn::Done;
+        }
         if wal_rc == StepReturn::Burst || cold_fs {
             StepReturn::Burst
         } else {

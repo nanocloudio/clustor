@@ -36,7 +36,7 @@ rides an internal envelope (`MSG_CLIENT_REJECT_INTERNAL`) keyed by an
 | `CLIENT_REJECT_READ_UNSUPPORTED` | 0x05 | A read arrived but the graph has no read path wired to consensus, so a structured reject replaces a silent drop. |
 | `CLIENT_REJECT_OUTCOME_UNKNOWN` | 0x07 | A write forwarded from a follower whose leader went silent (crashed, or partitioned away) before saying whether it appended it, and that no node that led the term could answer for within 4 s (`FWD_DEADLINE_MS`). It may commit or may not: it is never proposed a second time, so a blind retry of a non-idempotent write can apply it twice. The etcd equivalent is "request timed out, possibly due to previous leader failure". |
 | `CLIENT_REJECT_NO_SPACE` | 0x08 | The leader's WAL is out of disk space; the write was not appended (HTTP `/propose`: 507). Retry after backoff: the leader frees space by snapshot and compaction on its own ([lifecycle.md](lifecycle.md#disk-full)). |
-| `CLIENT_REJECT_TOO_LARGE` | 0x06 | The record's payload exceeds the largest proposal the log can carry (`MAX_ENTRY_BODY`, see [wire.md](wire.md#wal-frame-contract)). Rejected at the gateway surface before any bytes are consumed downstream — proposing a truncated prefix would commit a corrupted entry while acking the full write. |
+| `CLIENT_REJECT_TOO_LARGE` | 0x06 | The record's payload exceeds the largest proposal the log can carry (`MAX_ENTRY_BODY`, see [formats.md](formats.md#wal-segments)). Rejected at the gateway surface before any bytes are consumed downstream — proposing a truncated prefix would commit a corrupted entry while acking the full write. |
 
 `retry_after_ms` is only populated by the throttle: 5 ms when entry
 credits remain (the raft channel was momentarily full), 50 ms when
@@ -53,7 +53,7 @@ The first payload byte of an admin response is one of:
 | `ADMIN_STATUS_OK` | 0x00 | The op applied, or — for a controller-routed op — was accepted by the control-plane controller. |
 | `ADMIN_STATUS_DUPLICATE` | 0x01 | Idempotency collapse of a rapid retransmit — a command byte-identical to its immediate predecessor within the in-flight window. |
 | `ADMIN_STATUS_UNSUPPORTED` | 0x80 | The op code is outside the supported set, or it is a controller-routed op (migration, placement, tenant quota, shard map) on a graph with no controller wired or whose controller channel is full. |
-| `ADMIN_STATUS_REJECTED` | 0x81 | The command is malformed or names something it cannot act on: too large to stage in the admin envelope buffer, a short body, a transfer target that is this node or not a current voter, a durability mode outside strict / group_fsync / relaxed, or a membership change the group cannot make (see [lifecycle.md](lifecycle.md#membership-changes-and-joint-consensus)). |
+| `ADMIN_STATUS_REJECTED` | 0x81 | The command is malformed or names something it cannot act on: too large to stage in the admin envelope buffer, a short body, a transfer target that is this node or not a current voter, a durability mode outside strict / group_fsync / relaxed, a `FREEZE` or `THAW` while another change to the configuration is uncommitted (send it again), or a membership change the group cannot make (see [lifecycle.md](lifecycle.md#membership-changes-and-joint-consensus)). |
 | `ADMIN_STATUS_NOT_LEADER` | 0x82 | A leader-only op (transfer-leader, membership) on a follower that knows no leader to forward it to, or forwarded to a node that no longer leads the term. |
 | `ADMIN_STATUS_FALLBACK` | 0x83 | A replicated admin op refused on a frozen or strict-fallback leader before reaching the log. Under strict fallback only `THAW`, `REMOVE_VOTER` and `TRANSFER_LEADER` pass; under freeze alone every admin op passes. Retry once the node recovers. |
 
@@ -109,7 +109,8 @@ listener.
   answered 504 `admin outcome unknown`: the op may still apply. Where
   `admin_applied` is not wired the request is answered 202
   `accepted; outcome not routed back` at admission. 403 `forbidden`
-  when authorisation fails; 503 `admin body too large` when the body
-  cannot be staged; 503 `admin busy`, before the command is routed,
+  when authorisation fails, which is the default: HTTP admin evaluates
+  as `default_role`, observer unless the graph sets operator; 413 `admin body too large` when the body
+  is past the admin envelope's `ADMIN_BODY_MAX` (1021 bytes), as every size refusal; 503 `admin busy`, before the command is routed,
   when all 8 admin exchanges (`ADMIN_INFLIGHT`) are waiting on
   outcomes.

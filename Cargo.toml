@@ -181,6 +181,9 @@ strip = "symbols"
 #   config_validate  — renders every configs/*.yaml with fluxor.toml
 #                      defaults and runs `fluxor build --check` against
 #                      `target: linux`. Always runs (no E2E deps).
+#   config_check     — semantic rules over every configs/*.yaml and
+#                      packaging/stack/*.yaml: init posture, per-pair
+#                      must-have edges, app snapshot wiring.
 #   cluster          — multi-node fluxor-linux harness smoke tests.
 #                      Runtime-skips when fluxor-linux or the .fmod
 #                      artefacts under target/fluxor/<silicon>/modules/
@@ -198,6 +201,46 @@ strip = "symbols"
 name = "facade"
 path = "tests/facade.rs"
 
+# One entry limit from the facade to the WAL, and entry-carrying ports'
+# declared record sizes (WP-B1a).
+[[test]]
+name = "consumer_limits"
+path = "tests/consumer_limits.rs"
+
+# The surface digest: the labelled stream of clustor's contract items,
+# checked in as modules/common/surface.lock and pinned (WP-F2).
+[[test]]
+name = "surface_digest"
+path = "tests/surface_digest.rs"
+
+[[test]]
+name = "peer_surface"
+path = "tests/peer_surface.rs"
+
+[[test]]
+name = "committed_core"
+path = "tests/committed_core.rs"
+
+[[test]]
+name = "registry"
+path = "tests/registry.rs"
+
+[[test]]
+name = "store_names"
+path = "tests/store_names.rs"
+
+[[test]]
+name = "store_marker"
+path = "tests/store_marker.rs"
+
+[[test]]
+name = "delivery"
+path = "tests/delivery.rs"
+
+[[test]]
+name = "example_consumer_e2e"
+path = "tests/example_consumer_e2e.rs"
+
 # Ring-vs-binary telemetry parity (the kernel-ring and channel histogram
 # wires agree). Its own
 # binary: the export hook is env-driven and must not leak into cluster.rs's
@@ -205,6 +248,17 @@ path = "tests/facade.rs"
 [[test]]
 name = "ring_parity"
 path = "tests/ring_parity.rs"
+
+# Every module's `[observability]` list against the readings its source
+# reports: the ring names an instrument by its position there.
+[[test]]
+name = "ring_manifest"
+path = "tests/ring_manifest.rs"
+
+# The names clustor-scrape prints against the ids in `wire.rs`.
+[[test]]
+name = "metric_names"
+path = "tests/metric_names.rs"
 
 [[test]]
 name = "limit_register"
@@ -242,6 +296,14 @@ name = "config_validate"
 path = "tests/config_validate.rs"
 
 [[test]]
+name = "cli_store"
+path = "tests/cli_store.rs"
+
+[[test]]
+name = "config_check"
+path = "tests/config_check.rs"
+
+[[test]]
 name = "http_admin"
 path = "tests/http_admin.rs"
 
@@ -255,6 +317,20 @@ path = "tests/sdk_primitives.rs"
 [[test]]
 name = "wire_codec_truncation"
 path = "tests/wire_codec_truncation.rs"
+
+# Peek-based channel readers in `modules/common/wire_channels.rs` over a
+# mock kernel with ring and mailbox channels: whole frames only, partial
+# frames left in place, oversize frames dropped whole. No prereqs.
+[[test]]
+name = "wire_channels_read"
+path = "tests/wire_channels_read.rs"
+
+# WAL boot replay against the scripted fs-seam fake (`tests/support/
+# fs_fake.rs`): every fs call refused once must recover what plain replay
+# recovers. The kernel here panics on any fs opcode. No prereqs.
+[[test]]
+name = "wal_replay_seam"
+path = "tests/wal_replay_seam.rs"
 
 # Keyed-proposal placement contract: stable partition per routing key,
 # plus the keyed-proposal codec. Same shape as the codec suite above —
@@ -392,6 +468,12 @@ path = "tests/session_directory_e2e.rs"
 name = "directory_group_e2e"
 path = "tests/directory_group_e2e.rs"
 
+# The published replica-group stacks, disk and volatile, through a leader
+# kill and a member restart: also the conformance kit for a state machine.
+[[test]]
+name = "replica_group_e2e"
+path = "tests/replica_group_e2e.rs"
+
 # Site loss against a real multi-site group (5 voters / 3 sites, and
 # 3 voters / 2 sites at min_sites 2).
 [[test]]
@@ -426,6 +508,10 @@ path = "tests/wal_scan.rs"
 # before it is durable and no write lands between an fsync's ask and its
 # decision. Mounts `modules/app/durability/wal.rs` via `#[path]` against
 # a mock SyscallTable; no fluxor-linux / .fmod prereqs, always runs.
+[[test]]
+name = "cli_steer"
+path = "tests/cli_steer.rs"
+
 [[test]]
 name = "fs_async"
 path = "tests/fs_async.rs"
@@ -496,14 +582,13 @@ path = "tests/gateway_namespaces.rs"
 name = "operations_exchange"
 path = "tests/operations_exchange.rs"
 
-# `operations_tenant`, the type a workload may run: its manifest is
-# `operations`' less the `monitor` permission, both types build the one
-# body, and its telemetry never asks the kernel for step-time histograms
-# (the node's type does). Mounts operations/telemetry.rs via `#[path]`
-# against a mock SyscallTable; the directory stacks run the tenant type.
+# operations' `kernel_steps`: clear, its telemetry never asks the kernel
+# for step-time histograms and its manifest claims no grant, so a workload
+# may run it; the directory stacks set it so. Mounts
+# operations/telemetry.rs via `#[path]` against a mock SyscallTable.
 [[test]]
-name = "operations_tenant"
-path = "tests/operations_tenant.rs"
+name = "kernel_steps"
+path = "tests/kernel_steps.rs"
 
 # Host-side unit coverage for raft's write-then-adopt metadata
 # persistence discipline. Pulls `modules/app/consensus/raft.rs` in via
@@ -573,6 +658,34 @@ path = "tests/sealed_wal.rs"
 # sealing through a `key_vault` module persisted in a per-test image;
 # commit, kill, replay, and ciphertext-only segments.
 # Same skip semantics as `cluster`.
+[[test]]
+name = "lag_shape"
+path = "tests/lag_shape.rs"
+
+[[test]]
+name = "flow_control_e2e"
+path = "tests/flow_control_e2e.rs"
+
+[[test]]
+name = "linearizability"
+path = "tests/linearizability.rs"
+
+[[test]]
+name = "linearizable_chaos_e2e"
+path = "tests/linearizable_chaos_e2e.rs"
+
+[[test]]
+name = "partition_e2e"
+path = "tests/partition_e2e.rs"
+
+[[test]]
+name = "recovery_e2e"
+path = "tests/recovery_e2e.rs"
+
+[[test]]
+name = "cli_online_e2e"
+path = "tests/cli_online_e2e.rs"
+
 [[test]]
 name = "sealed_e2e"
 path = "tests/sealed_e2e.rs"

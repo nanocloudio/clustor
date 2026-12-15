@@ -21,7 +21,7 @@
 //!     by `FS_FSYNC_POLL`. Per-step work is O(1) submissions and O(1) polls
 //!     instead of a device round-trip, so its KB/s does measure how much
 //!     bandwidth the durable-write path sustains. Requires the FS provider
-//!     to advertise `FS_CAP_FSYNC_ASYNC`; without it the run aborts rather
+//!     to advertise `caps::FSYNC_ASYNC`; without it the run aborts rather
 //!     than degrading to L1a behind an L1b label.
 //!
 //! Both tiers fold their durability latency (submit→durable for a fence)
@@ -47,45 +47,25 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../common/fs_seam.rs"]
+pub mod fs_seam;
 #[path = "../../common/fs_step.rs"]
 pub mod fs_step;
 #[path = "../../common/log_fmt.rs"]
 pub mod log_fmt;
+use fs_seam::{Fs, SysFs, WriteOp};
 use fs_step::{later, Io};
+#[path = "../../common/chan_seam.rs"]
+pub mod chan_seam;
+#[path = "../../common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
 pub mod wire_channels;
 use log_fmt::{log_field, log_field_i32};
 
-use abi::contracts::storage::fs::seek;
-// dev_fs opcodes (mirror `abi::dev_fs`; see modules/app/wal/mod.rs).
-const FS_OPEN: u32 = abi::registry::fs::OPEN;
-const FS_READ: u32 = abi::registry::fs::READ;
-const FS_SEEK: u32 = abi::registry::fs::SEEK;
-const FS_CLOSE: u32 = abi::registry::fs::CLOSE;
-const FS_FSYNC: u32 = abi::registry::fs::FSYNC;
-const FS_WRITE: u32 = abi::registry::fs::WRITE;
-const FS_OPEN_CREATE: u32 = abi::registry::fs::OPEN_CREATE;
-/// Async durable-write tier (`fs.rs::{WRITE_ASYNC, FSYNC_SUBMIT,
-/// FSYNC_POLL}`). `FS_WRITE_ASYNC` takes the same args as `FS_WRITE` and
-/// returns bytes accepted; a short count is backpressure, not an error.
-/// `FS_FSYNC_SUBMIT` fills an 8-byte out buffer with a u64 LE ticket and
-/// returns 0; `FS_FSYNC_POLL` takes that ticket and returns 0 = durable,
-/// 1 = in flight, negative answer = a fenced write failed.
-const FS_WRITE_ASYNC: u32 = abi::registry::fs::WRITE_ASYNC;
-const FS_FSYNC_SUBMIT: u32 = abi::registry::fs::FSYNC_SUBMIT;
-const FS_FSYNC_POLL: u32 = abi::registry::fs::FSYNC_POLL;
-/// Capability discovery + the bit that gates the tier above. A provider
-/// that does not advertise it (the linux host FS) cannot serve `io_mode = 1`.
-const FS_CAPS: u32 = abi::registry::fs::CAPS;
-const FS_CAP_FSYNC_ASYNC: u32 = 1 << 10;
-/// Durable publication of the bench file's name (`fs.rs::FSYNC_NAME`,
-/// `caps::FSYNC_NAME`). `FS_FSYNC` covers the file's bytes, not the entry
-/// that finds it: the power-cycle `verify_only` run reads the file by
-/// name, so a run that created it fences the name before writing.
-const FS_FSYNC_NAME: u32 = abi::registry::fs::FSYNC_NAME;
-const FS_CAP_FSYNC_NAME: u32 = 1 << 11;
+use fluxor_abi::contracts::storage::fs::caps;
 
 /// `io_mode` selectors. `IO_MODE_SYNC` is the latency tier: queue-depth-1
 /// `FS_WRITE` + blocking `FS_FSYNC`, whose throughput number is the
@@ -116,12 +96,20 @@ const METRICS_INTERVAL_MS: u64 = 1000;
 /// that would not fit, so undersizing truncates rather than overruns.
 const LOG_BUF_LEN: usize = 17 + (wire::hist::FSYNC_LATENCY_US.len() + 1) * 11 + 9 + 10;
 
-/// Fallback per-step work budget when `step_budget_us` is unset, in µs.
-/// Sized under the kernel's 2000 µs default step deadline with room
-/// for the heartbeat. A deployment that raises `step_deadline_us`
-/// raises `step_budget_us` with it — the module cannot read the
-/// scheduler's deadline, so the two are declared together.
+/// Per-step work budget when `step_budget_us` is unset and the kernel does
+/// not answer its step deadline, in µs: three quarters of the 2000 µs
+/// default deadline, leaving room for the heartbeat.
 const DEFAULT_STEP_BUDGET_US: u32 = 1500;
+
+/// The budget an unset `step_budget_us` takes: three quarters of the step
+/// deadline the guard enforces on this module (`dev_step_deadline_us`), so
+/// a deployment that raises `step_deadline_us` raises the budget with it.
+unsafe fn derived_step_budget_us(sys: &SyscallTable) -> u32 {
+    match dev_step_deadline_us(sys) {
+        0 => DEFAULT_STEP_BUDGET_US,
+        d => d / 4 * 3,
+    }
+}
 
 // Phases.
 const PH_OPEN: u8 = 0;
@@ -198,14 +186,15 @@ fluxor_rt::define_params! {
 
     // Per-step work budget (µs). `step_batch` is the UPPER bound on
     // blocks per step; this is the real limiter — the batch stops early
-    // once the step has consumed its budget. Declare it just under the
-    // deployment's `step_deadline_us`: a fast device then does more work
-    // per step and a stalled one (fat32/NVMe cache flushes run 35-150 ms
-    // on the rig) yields immediately, instead of a fixed block count
-    // that is simultaneously unsafe on the default deadline and an
-    // override of a deliberately raised one.
-    11, step_budget_us, u32, DEFAULT_STEP_BUDGET_US
-        => |s, d, len| { s.step_budget_us = p_u32(d, len, 0, DEFAULT_STEP_BUDGET_US); };
+    // once the step has consumed its budget. Unset (0) it is three
+    // quarters of the step deadline the kernel enforces on this module:
+    // a fast device then does more work per step and a stalled one
+    // (fat32/NVMe cache flushes run 35-150 ms on the rig) yields
+    // immediately, instead of a fixed block count that is simultaneously
+    // unsafe on the default deadline and an override of a deliberately
+    // raised one.
+    11, step_budget_us, u32, 0
+        => |s, d, len| { s.step_budget_us = p_u32(d, len, 0, 0); };
     // 1 = write to a root-directory file "nvbench.bin"; 0 = "wal/nvbench.bin"
     // (the parent dir must already exist for 0). pi5/FAT32 has no mkdir, so
     // the bare-metal bench uses root. Default 0 preserves the linux path.
@@ -240,7 +229,7 @@ fluxor_rt::define_params! {
     // bounded by one device round-trip at a time. 1 = pipelined async
     // durability (FS_WRITE_ASYNC + FS_FSYNC_SUBMIT/FS_FSYNC_POLL) with
     // `fence_depth` fences in flight: a BANDWIDTH measurement. Mode 1
-    // requires the provider to advertise FS_CAP_FSYNC_ASYNC; on a provider
+    // requires the provider to advertise caps::FSYNC_ASYNC; on a provider
     // without it the run aborts rather than degrading to mode 0, so an
     // async baseline can never be a synchronous number under another name.
     12, io_mode, u16, IO_MODE_SYNC
@@ -253,6 +242,10 @@ fluxor_rt::define_params! {
     // measures the device rather than the scheduler. Ignored in mode 0.
     13, fence_depth, u16, 1
         => |s, d, len| { s.fence_depth = p_u16(d, len, 0, 1); };
+    // How often, in milliseconds, this module reports its metrics on the
+    // kernel telemetry ring. Costs nothing while nothing reads the ring.
+    14, metrics_interval_ms, u16, 5000
+        => |s, d, len| { s.ring.interval_ms = p_u16(d, len, 0, ring_metrics::INTERVAL_MS_DEFAULT); };
 }
 
 #[repr(C)]
@@ -278,7 +271,7 @@ struct ModuleState {
 
     // FS capability probe (one-shot, once the provider has returned an file).
     fs_caps: u32,
-    /// 1 when the provider advertises `FS_CAP_FSYNC_ASYNC`.
+    /// 1 when the provider advertises `caps::FSYNC_ASYNC`.
     fs_async: u16,
     // Outstanding-fence ring (FIFO): ticket and its submit timestamp, so a
     // completion folds submit→durable latency into the fsync histogram.
@@ -334,6 +327,7 @@ struct ModuleState {
     fsync_buckets: [u32; wire::hist::FSYNC_LATENCY_US.len() + 1],
 
     last_metrics_ms: u64,
+    ring: ring_metrics::RingClock,
     reported: bool,
 
     data_buf: [u8; BLOCK_MAX],
@@ -413,6 +407,7 @@ pub unsafe extern "C" fn module_new(
         s.rand_seeked = false;
         s.name_fenced = false;
 
+        s.ring = ring_metrics::RingClock::new();
         set_defaults(s);
         if !params.is_null() && params_len >= 4 {
             parse_tlv(s, params, params_len);
@@ -437,9 +432,6 @@ pub unsafe extern "C" fn module_new(
         }
         if s.fence_depth as usize > FENCE_RING_MAX {
             s.fence_depth = FENCE_RING_MAX as u16;
-        }
-        if s.step_budget_us == 0 {
-            s.step_budget_us = DEFAULT_STEP_BUDGET_US;
         }
         if s.open_retry_max == 0 {
             s.open_retry_max = OPEN_RETRY_MAX_DEFAULT;
@@ -494,14 +486,7 @@ unsafe fn fsync_timed(s: &mut ModuleState, sys: &SyscallTable) -> Option<i32> {
         s.fs_pending = true;
         s.fs_t0 = dev_micros(sys);
     }
-    let rc = (sys.provider_call)(
-        s.file,
-        FS_FSYNC,
-        core::ptr::null_mut(),
-        0,
-        core::ptr::null_mut(),
-        0,
-    );
+    let rc = SysFs(sys).fsync(s.file);
     if later(rc) {
         return None;
     }
@@ -538,11 +523,10 @@ unsafe fn sync_block(s: &mut ModuleState, sys: &SyscallTable) -> BlockStep {
     if !s.fs_pending {
         let mut moved = s.part as usize;
         let io = fs_step::write_from(
-            sys.provider_call,
-            FS_WRITE,
+            &SysFs(sys),
+            WriteOp::Sync,
             s.file,
-            s.data_buf.as_ptr(),
-            bs,
+            &s.data_buf[..bs],
             &mut moved,
         );
         s.part = moved as u32;
@@ -629,14 +613,14 @@ unsafe fn bench_abort(s: &mut ModuleState, sys: &SyscallTable, what: &[u8], rc: 
 /// # Safety
 /// `sys` must be live.
 unsafe fn probe_fs_caps(s: &mut ModuleState, sys: &SyscallTable) -> bool {
-    let mut caps = [0u8; 4];
-    let rc = (sys.provider_call)(-1, FS_CAPS, caps.as_mut_ptr(), 4, core::ptr::null_mut(), 0);
+    let mut word = [0u8; 4];
+    let rc = SysFs(sys).caps(&mut word);
     if later(rc) {
         // The volume is still attaching: never latched as "absent".
         return false;
     }
-    s.fs_caps = if rc == 0 { u32::from_le_bytes(caps) } else { 0 };
-    s.fs_async = u16::from(s.fs_caps & FS_CAP_FSYNC_ASYNC != 0);
+    s.fs_caps = if rc == 0 { u32::from_le_bytes(word) } else { 0 };
+    s.fs_async = u16::from(s.fs_caps & caps::FSYNC_ASYNC != 0);
     true
 }
 
@@ -657,14 +641,7 @@ unsafe fn probe_fs_caps(s: &mut ModuleState, sys: &SyscallTable) -> bool {
 unsafe fn fence_submit(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     let mut tb = [0u8; 8];
     let t0 = dev_micros(sys);
-    let rc = (sys.provider_call)(
-        s.file,
-        FS_FSYNC_SUBMIT,
-        tb.as_mut_ptr(),
-        8,
-        core::ptr::null_mut(),
-        0,
-    );
+    let rc = SysFs(sys).fsync_submit(s.file, &mut tb);
     if later(rc) {
         s.fence_again = s.fence_again.saturating_add(1);
         return false;
@@ -710,15 +687,7 @@ unsafe fn step_seq_async(s: &mut ModuleState, sys: &SyscallTable, step_t0: u64) 
     // ── Reap durable fences, oldest first (FIFO → in-order latencies). ──
     while s.fence_count > 0 {
         let head = s.fence_head as usize % FENCE_RING_MAX;
-        let mut tb = s.fence_tickets[head].to_le_bytes();
-        let rc = (sys.provider_call)(
-            s.file,
-            FS_FSYNC_POLL,
-            tb.as_mut_ptr(),
-            8,
-            core::ptr::null_mut(),
-            0,
-        );
+        let rc = SysFs(sys).fsync_poll(s.file, s.fence_tickets[head]);
         if rc == 1 || later(rc) {
             break;
         } // oldest still in flight; nothing newer can be done
@@ -754,14 +723,7 @@ unsafe fn step_seq_async(s: &mut ModuleState, sys: &SyscallTable, step_t0: u64) 
         // so the on-disk pattern stays one contiguous copy per block.
         let off = s.part as usize;
         let rem = bs - off;
-        let w = (sys.provider_call)(
-            s.file,
-            FS_WRITE_ASYNC,
-            core::ptr::null_mut(),
-            0,
-            s.data_buf.as_mut_ptr().add(off),
-            rem,
-        );
+        let w = SysFs(sys).write(WriteOp::Async, s.file, &s.data_buf[off..off + rem]);
         if later(w) || w == 0 {
             s.write_again = s.write_again.saturating_add(1);
             break;
@@ -856,6 +818,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
+        if let Some(report) = s.ring.due(sys, dev_millis(sys), 1) {
+            let node = ring_metrics::NODE;
+            report.run(sys, 0, node, &samples(s));
+            report.hist16(sys, METRICS, node, &s.fsync_buckets.map(u64::from));
+        }
         let bs = s.block_size as usize;
         // `step_batch` bounds the batch; `step_budget_us` ends it early
         // (see `step_budget_deadline`). Both loops below re-check the
@@ -884,6 +851,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // operations upstreams are non-deferred, so they are ready by
         // default and never gate it.)
         if s.steps == 1 {
+            // The deadline is the step guard's, so it is read in a step.
+            if s.step_budget_us == 0 {
+                s.step_budget_us = derived_step_budget_us(sys);
+            }
             emit_metrics(s, sys);
             return StepReturn::Ready; // StepOutcome::Ready
         }
@@ -898,6 +869,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::Continue;
         }
 
+        // The I/O phases move blocks every step they reach here, and a
+        // phase change is progress; the early returns above and below are
+        // waits and retries, which are not.
+        let phase_before = s.phase;
         match s.phase {
             PH_OPEN => {
                 // One-shot: the last bracket line before silence localises a
@@ -917,14 +892,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     PATH_WAL
                 };
                 if s.file < 0 {
-                    s.file = (sys.provider_call)(
-                        -1,
-                        FS_OPEN_CREATE,
-                        path.as_ptr() as *mut u8,
-                        path.len(),
-                        core::ptr::null_mut(),
-                        0,
-                    );
+                    s.file = SysFs(sys).open_create(&path[..path.len()]);
                     s.last_open_rc = s.file;
                 }
                 if s.file < 0 {
@@ -954,7 +922,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     }
                     // The file proves the provider is up, so its capability
                     // bitmap is now meaningful. `io_mode = 1` on a provider
-                    // without FS_CAP_FSYNC_ASYNC aborts with a named reason:
+                    // without caps::FSYNC_ASYNC aborts with a named reason:
                     // falling back to the synchronous path would publish a
                     // queue-depth-1 latency number as a pipelined-bandwidth
                     // one, which is the mislabelling this tier exists to end.
@@ -964,21 +932,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         return StepReturn::Continue;
                     }
                     if !s.name_fenced {
-                        if s.fs_caps & FS_CAP_FSYNC_NAME == 0 {
+                        if s.fs_caps & caps::FSYNC_NAME == 0 {
                             // Nothing can make the name durable: say so once;
                             // the throughput numbers stand, a later
                             // `verify_only` run proves nothing about the name.
                             dev_log(sys, 3, b"[nvbench] no name fence".as_ptr(), 23);
                             s.name_fenced = true;
                         } else {
-                            let rc = (sys.provider_call)(
-                                -1,
-                                FS_FSYNC_NAME,
-                                path.as_ptr() as *mut u8,
-                                path.len(),
-                                core::ptr::null_mut(),
-                                0,
-                            );
+                            let rc = SysFs(sys).fsync_name(&path[..path.len()]);
                             if later(rc) {
                                 // The same fence is asked again next step.
                                 emit_metrics(s, sys);
@@ -1065,15 +1026,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         s.rand_seeked = false;
                     }
                     if !s.rand_seeked {
-                        let mut arg = seek::encode(u64::from(s.rand_off));
-                        let src = (sys.provider_call)(
-                            s.file,
-                            FS_SEEK,
-                            arg.as_mut_ptr(),
-                            seek::ARG_LEN,
-                            core::ptr::null_mut(),
-                            0,
-                        );
+                        let src = SysFs(sys).seek(s.file, u64::from(s.rand_off));
                         if later(src) {
                             break; // the same block's seek is asked again
                         }
@@ -1134,14 +1087,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 // real verify failure — that IS the durability signal.
                 if s.dbg & DBG_VERIFY_OPEN == 0 {
                     if s.file >= 0 {
-                        (sys.provider_call)(
-                            s.file,
-                            FS_CLOSE,
-                            core::ptr::null_mut(),
-                            0,
-                            core::ptr::null_mut(),
-                            0,
-                        );
+                        SysFs(sys).close(s.file);
                         s.file = -1;
                     }
                     let path: &[u8] = if s.root_path != 0 {
@@ -1149,14 +1095,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     } else {
                         PATH_WAL
                     };
-                    let rfile = (sys.provider_call)(
-                        -1,
-                        FS_OPEN,
-                        path.as_ptr() as *mut u8,
-                        path.len(),
-                        core::ptr::null_mut(),
-                        0,
-                    );
+                    let rfile = SysFs(sys).open(&path[..path.len()]);
                     s.last_open_rc = rfile;
                     if later(rfile) {
                         // Provider not ready — retry next step (don't arm).
@@ -1195,14 +1134,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     let mut read_sectors = 0u32;
                     let mut bad = false;
                     while s.verify_off < total && read_sectors < VERIFY_SECTORS_PER_STEP {
-                        let n = (sys.provider_call)(
-                            s.file,
-                            FS_READ,
-                            core::ptr::null_mut(),
-                            0,
-                            s.vbuf.as_mut_ptr(),
-                            512,
-                        );
+                        let n = SysFs(sys).read(s.file, &mut s.vbuf[..512]);
                         if later(n) {
                             // Not cached yet: the read resumes at the same
                             // offset next step. Never a verify failure.
@@ -1235,14 +1167,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         read_sectors += 1;
                     }
                     if bad || s.verify_off >= total {
-                        (sys.provider_call)(
-                            s.file,
-                            FS_CLOSE,
-                            core::ptr::null_mut(),
-                            0,
-                            core::ptr::null_mut(),
-                            0,
-                        );
+                        SysFs(sys).close(s.file);
                         s.file = -1;
                         let mut p = 0usize;
                         if !bad {
@@ -1266,14 +1191,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
             PH_REPORT => {
                 if s.file >= 0 {
-                    (sys.provider_call)(
-                        s.file,
-                        FS_CLOSE,
-                        core::ptr::null_mut(),
-                        0,
-                        core::ptr::null_mut(),
-                        0,
-                    );
+                    SysFs(sys).close(s.file);
                     s.file = -1;
                 }
                 let mut p = 0usize;
@@ -1287,11 +1205,91 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             _ => {}
         }
 
+        if matches!(phase_before, PH_SEQ | PH_RAND | PH_VERIFY) || s.phase != phase_before {
+            dev_report_step_effect(sys, step_effect::WORK_DONE);
+        }
         // Emit metrics each second so /metrics carries live progress and
         // the final floor numbers.
         emit_metrics(s, sys);
         StepReturn::Continue
     }
+}
+
+/// Readings in [`samples`].
+const METRICS: usize = 16;
+
+/// What this module reports, in the order the manifest lists it. The
+/// metrics channel and the telemetry ring both publish this.
+#[must_use]
+fn samples(s: &ModuleState) -> [(u16, u8, i64); METRICS] {
+    let kc = wire::METRIC_KIND_COUNTER;
+    let kg = wire::METRIC_KIND_GAUGE;
+    [
+        (wire::metric_ids::NVBENCH_PHASE, kg, i64::from(s.phase)),
+        (
+            wire::metric_ids::NVBENCH_BYTES_WRITTEN,
+            kc,
+            s.bytes_written as i64,
+        ),
+        (
+            wire::metric_ids::NVBENCH_SEQ_KBPS,
+            kg,
+            i64::from(s.seq_kbps),
+        ),
+        (
+            wire::metric_ids::NVBENCH_RAND_KBPS,
+            kg,
+            i64::from(s.rand_kbps),
+        ),
+        (wire::metric_ids::NVBENCH_FSYNCS, kc, i64::from(s.fsyncs)),
+        (wire::metric_ids::NVBENCH_STEPS, kc, s.steps as i64),
+        (
+            wire::metric_ids::NVBENCH_OPEN_RC,
+            kg,
+            i64::from(s.last_open_rc),
+        ),
+        (
+            wire::metric_ids::NVBENCH_OPEN_RETRIES,
+            kc,
+            i64::from(s.open_retries),
+        ),
+        (
+            wire::metric_ids::NVBENCH_VERIFY_FAIL,
+            kg,
+            i64::from(s.verify_fail),
+        ),
+        (
+            wire::metric_ids::NVBENCH_IO_ERRORS,
+            kc,
+            i64::from(s.io_errors),
+        ),
+        (wire::metric_ids::NVBENCH_IO_MODE, kg, i64::from(s.io_mode)),
+        (
+            wire::metric_ids::NVBENCH_FENCES_SUBMITTED,
+            kc,
+            i64::from(s.fences_submitted),
+        ),
+        (
+            wire::metric_ids::NVBENCH_FENCES_DONE,
+            kc,
+            i64::from(s.fences_done),
+        ),
+        (
+            wire::metric_ids::NVBENCH_FENCES_OUTSTANDING,
+            kg,
+            i64::from(s.fence_count),
+        ),
+        (
+            wire::metric_ids::NVBENCH_WRITE_AGAIN,
+            kc,
+            i64::from(s.write_again),
+        ),
+        (
+            wire::metric_ids::NVBENCH_FENCE_AGAIN,
+            kc,
+            i64::from(s.fence_again),
+        ),
+    ]
 }
 
 /// Emit bench counters, throughput gauges, and the fsync-latency histogram
@@ -1367,169 +1365,13 @@ unsafe fn emit_metrics(s: &mut ModuleState, sys: &SyscallTable) {
         return;
     }
     let mid = wire::SOURCE_ID_NVME_BENCH;
-    emit_sample(
-        s,
+    wire_channels::emit_metrics(sys, s.out_metrics, mid, 0, &samples(s));
+    wire_channels::emit_buckets(
         sys,
+        s.out_metrics,
         mid,
-        wire::metric_ids::NVBENCH_PHASE,
-        wire::METRIC_KIND_GAUGE,
-        i64::from(s.phase),
+        0,
+        wire::hist::HIST_BASE,
+        &s.fsync_buckets,
     );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_BYTES_WRITTEN,
-        wire::METRIC_KIND_COUNTER,
-        s.bytes_written as i64,
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_SEQ_KBPS,
-        wire::METRIC_KIND_GAUGE,
-        i64::from(s.seq_kbps),
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_RAND_KBPS,
-        wire::METRIC_KIND_GAUGE,
-        i64::from(s.rand_kbps),
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_FSYNCS,
-        wire::METRIC_KIND_COUNTER,
-        i64::from(s.fsyncs),
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_STEPS,
-        wire::METRIC_KIND_COUNTER,
-        s.steps as i64,
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_OPEN_RC,
-        wire::METRIC_KIND_GAUGE,
-        i64::from(s.last_open_rc),
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_OPEN_RETRIES,
-        wire::METRIC_KIND_COUNTER,
-        i64::from(s.open_retries),
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_VERIFY_FAIL,
-        wire::METRIC_KIND_GAUGE,
-        i64::from(s.verify_fail),
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_IO_ERRORS,
-        wire::METRIC_KIND_COUNTER,
-        i64::from(s.io_errors),
-    );
-    // Pipeline occupancy: a depth sweep is only interpretable if the
-    // scrape can tell a full pipeline from a starved one.
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_IO_MODE,
-        wire::METRIC_KIND_GAUGE,
-        i64::from(s.io_mode),
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_FENCES_SUBMITTED,
-        wire::METRIC_KIND_COUNTER,
-        i64::from(s.fences_submitted),
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_FENCES_DONE,
-        wire::METRIC_KIND_COUNTER,
-        i64::from(s.fences_done),
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_FENCES_OUTSTANDING,
-        wire::METRIC_KIND_GAUGE,
-        i64::from(s.fence_count),
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_WRITE_AGAIN,
-        wire::METRIC_KIND_COUNTER,
-        i64::from(s.write_again),
-    );
-    emit_sample(
-        s,
-        sys,
-        mid,
-        wire::metric_ids::NVBENCH_FENCE_AGAIN,
-        wire::METRIC_KIND_COUNTER,
-        i64::from(s.fence_again),
-    );
-    // Cumulative bucket counts per the wire contract (wire::hist): emit the
-    // running prefix sum so bucket i = count of samples <= bound[i].
-    let base = wire::hist::HIST_BASE;
-    let mut cum: i64 = 0;
-    for i in 0..s.fsync_buckets.len() {
-        cum += i64::from(s.fsync_buckets[i]);
-        emit_sample(
-            s,
-            sys,
-            mid,
-            base + i as u16,
-            wire::METRIC_KIND_HISTOGRAM,
-            cum,
-        );
-    }
-}
-
-/// Emit one typed sample if `out_metrics` has write space.
-///
-/// # Safety
-/// `sys` must be a live syscall table.
-unsafe fn emit_sample(
-    s: &ModuleState,
-    sys: &SyscallTable,
-    module_id: u8,
-    metric_id: u16,
-    kind: u8,
-    value: i64,
-) {
-    if !wire_channels::writable(sys, s.out_metrics) {
-        return;
-    }
-    let mut buf = [0u8; wire::METRIC_SAMPLE_LEN];
-    wire::encode_metric_sample(&mut buf, module_id, 0, metric_id, kind, value);
-    wire_channels::channel_write_msg(sys, s.out_metrics, wire::MSG_METRIC_SAMPLE, &buf);
 }

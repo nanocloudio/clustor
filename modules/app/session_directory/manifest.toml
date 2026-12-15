@@ -83,18 +83,16 @@ index = 1
 direction = "input"
 content_type = "OctetStream"
 
-# State-machine snapshot install (MSG_APP_SNAPSHOT_CHUNK / RESET).
-# Optional; unwired in graphs that don't run snapshot installs.
+# Durability's `app_snapshot_ctl`: images to install
+# (MSG_APP_SNAPSHOT_RESET / CHUNK — a lagging follower's catch-up, or this
+# node's own snapshot at boot) and capture requests (MSG_APP_SNAPSHOT_REQUEST
+# for a local snapshot, MSG_APP_SNAPSHOT_EXPORT_REQUEST for a portable copy
+# durability relays to a peer). Wire it with `snapshot_export` and
+# `install_ack`, or not at all: a graph whose durability compacts needs all
+# three, or a follower behind the compaction floor waits at its gap forever.
 [[ports]]
-name = "snapshot_chunk"
+name = "snapshot_ctl"
 index = 2
-direction = "input"
-content_type = "OctetStream"
-
-# Snapshot export trigger (MSG_APP_SNAPSHOT_REQUEST). Optional.
-[[ports]]
-name = "snapshot_request"
-index = 3
 direction = "input"
 content_type = "OctetStream"
 
@@ -107,7 +105,7 @@ index = 4
 direction = "input"
 content_type = "OctetStream"
 
-# MSG_LEADER_HINT from consensus ([leader_id:u8][term:u64 LE]) — fences
+# MSG_MEMBERSHIP_STATE from consensus, this partition's — fences
 # the leader-only deterministic-timing producer: only the node that is
 # the current PRG leader samples wall time and proposes TimeAdvance /
 # TimeDrain entries. Optional; a
@@ -170,7 +168,10 @@ index = 2
 direction = "output"
 content_type = "OctetStream"
 
-# Snapshot export (MSG_APP_SNAPSHOT_CHUNK, done=1 terminated). Optional.
+# To durability's `app_snapshot_body`: the image answering a capture
+# request, done=1 terminated — MSG_APP_SNAPSHOT_CHUNK for a local capture,
+# MSG_APP_SNAPSHOT_EXPORT_CHUNK (carrying the request's xfer id) for a
+# portable copy. Optional, with `snapshot_ctl`.
 [[ports]]
 name = "snapshot_export"
 index = 3
@@ -186,18 +187,26 @@ index = 4
 direction = "output"
 content_type = "OctetStream"
 
+# To durability's `app_install_ack`: MSG_APP_SNAPSHOT_INSTALLED
+# ([partition_id:u16][index:u64]) once an installed image's state is
+# resident. Optional, with `snapshot_ctl`.
+[[ports]]
+name = "install_ack"
+index = 5
+direction = "output"
+content_type = "OctetStream"
+
 [observability]
-# Heartbeat snapshot on `metrics` (MSG_METRICS, ~1s cadence): applied
-# cursor plus the six counters below. Per-transition detail is also
-# emitted as MON_SESSION log lines.
+# On the kernel telemetry ring (`modules/common/ring_metrics.rs`): an id is a
+# position in this list, which is each component's `samples()` in turn.
+# `tests/ring_manifest.rs` holds the two to each other.
 metrics = [
-  "applied_ok",
-  "applied_rejected",
-  "requests_in",
-  "replies_out",
-  "stream_gaps",
-  "recovery_epoch",
+  # the directory
+  "sdir_applied_ok", "sdir_applied_rejected", "sdir_requests_in",
+  "sdir_replies_out", "sdir_stream_gaps", "sdir_recovery_epoch",
+  "sdir_applied_index",
+  # deterministic timing
+  "timing_logical_time_ms", "timing_logical_lag_ms", "timing_advance_total",
+  "timing_drain_total", "timing_deadlines_active", "timing_due_depth",
+  "timing_fired_total", "timing_noop_total", "timing_pause_reason",
 ]
-# Deterministic-timing series (MSG_METRIC_SAMPLE, source_id 0x19):
-# logical time, lag, advance/drain
-# totals, live deadlines, due depth, fired/no-op totals, pause reason.

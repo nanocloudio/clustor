@@ -1,16 +1,329 @@
-# Workload source manifest for the `clustor` CLI applet
-# (rfc_cli_execution.md §5). `fluxor install packaging/applet/clustor/workload.toml`
-# registers it so `fluxor exec clustor -- <cmd>` dispatches to the
-# clustor_cli PIC fmod. The graph (linux.yaml, beside this file) is the
-# cli-applet graph: cli_in → clustor_cli → cli_out.
+# Workload source manifest for the `clustor` CLI applet. `fluxor install
+# packaging/applet/clustor/workload.toml` registers it, and
+# `fluxor exec clustor <verb> …` runs it: `crc`, `wal-frame`, `wal-scan`
+# and `frame-decode` read standard input (`--input hex` for hex text), the
+# store verbs read the file their operand names, and the online verbs ask
+# the node `--node` names over its HTTP admin routes. The fluxor CLI
+# parses argv against the verbs below: it picks the verb's graph, binds
+# `--input` as the graph's `input` param, and answers `--help` and usage
+# errors (exit 2) itself. Each graph is cli_in.stdin_out → clustor_cli →
+# cli_out, with the verb named by the graph's `command`.
 [workload]
 name = "clustor"
-version = "1.0.0"
+version = "2.4.0"
 role = "cli"
+
+[[verb]]
+name = "crc"
+summary = "Print the CRC32C of standard input, the checksum WAL frames carry"
+option = [
+  { long = "input", short = "i", type = "string", values = ["binary", "hex"], default = "binary", param = "input", description = "Read standard input as raw bytes, or as hex text (whitespace ignored)" },
+]
+
+[[verb]]
+name = "wal-frame"
+summary = "Frame standard input as one WAL entry, printed in hex"
+option = [
+  { long = "input", short = "i", type = "string", values = ["binary", "hex"], default = "binary", param = "input", description = "Read standard input as raw bytes, or as hex text (whitespace ignored)" },
+]
+
+[[verb]]
+name = "wal-scan"
+summary = "Walk standard input as a WAL segment image and report its durable prefix, as replay would"
+option = [
+  { long = "input", short = "i", type = "string", values = ["binary", "hex"], default = "binary", param = "input", description = "Read standard input as raw bytes, or as hex text (whitespace ignored)" },
+]
+
+[[verb]]
+name = "frame-decode"
+summary = "Print each channel envelope in standard input, message types by name"
+option = [
+  { long = "input", short = "i", type = "string", values = ["binary", "hex"], default = "binary", param = "input", description = "Read standard input as raw bytes, or as hex text (whitespace ignored)" },
+  { long = "envelope", short = "e", type = "string", values = ["standard", "partitioned", "routed", "routed_partitioned"], default = "partitioned", param = "envelope", description = "The envelope around each message" },
+]
+
+[[verb]]
+name = "wal-ls"
+summary = "List the segments replay reaches, with their entries and verdicts"
+operand = [{ name = "file", type = "file", required = true, example = "wal/wal.store", param = "path", description = "A store marker (wal.store, WAL.STO) or segment floor for the whole store, or one segment file" }]
+option = [
+  { long = "partition", short = "p", type = "integer", min = 0, max = 65535, default = 0, param = "partition", description = "The partition, when the file's name carries none (a store marker)" },
+]
+
+[[verb]]
+name = "wal-verify"
+summary = "Walk a WAL store as replay would and report its durable prefix"
+operand = [{ name = "file", type = "file", required = true, example = "wal/wal.store", param = "path", description = "A store marker (wal.store, WAL.STO) or segment floor for the whole store, or one segment file" }]
+option = [
+  { long = "partition", short = "p", type = "integer", min = 0, max = 65535, default = 0, param = "partition", description = "The partition, when the file's name carries none (a store marker)" },
+]
+
+[[verb]]
+name = "wal-dump"
+summary = "Print every entry of a WAL store or segment"
+operand = [{ name = "file", type = "file", required = true, example = "wal/wal.store", param = "path", description = "A store marker (wal.store, WAL.STO) or segment floor for the whole store, or one segment file" }]
+option = [
+  { long = "partition", short = "p", type = "integer", min = 0, max = 65535, default = 0, param = "partition", description = "The partition, when the file's name carries none (a store marker)" },
+]
+
+[[verb]]
+name = "wal-tail"
+summary = "Print the last entries of a WAL store or segment"
+operand = [{ name = "file", type = "file", required = true, example = "wal/wal.store", param = "path", description = "A store marker (wal.store, WAL.STO) or segment floor for the whole store, or one segment file" }]
+option = [
+  { long = "partition", short = "p", type = "integer", min = 0, max = 65535, default = 0, param = "partition", description = "The partition, when the file's name carries none (a store marker)" },
+  { long = "count", short = "n", type = "integer", min = 1, max = 64, default = 10, param = "count", description = "How many entries" },
+]
+
+[[verb]]
+name = "wal-truncate"
+summary = "Cut a stopped replica's log after an index, as MSG_WAL_TRUNCATE_AFTER does"
+operand = [{ name = "file", type = "file", required = true, example = "wal/wal.store", param = "path", description = "A store marker (wal.store, WAL.STO) or segment floor" }]
+option = [
+  { long = "partition", short = "p", type = "integer", min = 0, max = 65535, default = 0, param = "partition", description = "The partition, when the file's name carries none (a store marker)" },
+  { long = "at", type = "string", required = true, example = "1234", param = "at", description = "The last index to keep" },
+]
+
+[[verb]]
+name = "meta-dump"
+summary = "Print both raft meta slots and the decision a boot would reach"
+operand = [{ name = "file", type = "file", required = true, example = "raft/meta.store", param = "path", description = "A meta store marker (meta.store, META.STO) or a meta slot file" }]
+option = [
+  { long = "partition", short = "p", type = "integer", min = 0, max = 65535, default = 0, param = "partition", description = "The partition, when the file's name carries none (a store marker)" },
+]
+
+[[verb]]
+name = "snapshot-inspect"
+summary = "Print the snapshot pointer and the header of the file it names"
+operand = [{ name = "file", type = "file", required = true, example = "wal/wal.store", param = "path", description = "A store marker or segment floor (its pointer), or a snapshot file" }]
+option = [
+  { long = "partition", short = "p", type = "integer", min = 0, max = 65535, default = 0, param = "partition", description = "The partition, when the file's name carries none (a store marker)" },
+]
+
+[[verb]]
+name = "snapshot-verify"
+summary = "Check a snapshot's header, body CRC and sealed chunk chain"
+operand = [{ name = "file", type = "file", required = true, example = "wal/wal.store", param = "path", description = "A store marker or segment floor (its pointer), or a snapshot file" }]
+option = [
+  { long = "partition", short = "p", type = "integer", min = 0, max = 65535, default = 0, param = "partition", description = "The partition, when the file's name carries none (a store marker)" },
+]
+
+[[verb]]
+name = "force-group"
+summary = "Make a stopped replica its group's only member, when a majority is lost for good"
+operand = [{ name = "file", type = "file", required = true, example = "raft/meta.store", param = "path", description = "The surviving replica's meta store marker (meta.store, META.STO) or a meta slot file" }]
+option = [
+  { long = "wal", type = "file", required = true, example = "wal/wal.store", param = "wal", description = "The same node's WAL store marker (wal.store, WAL.STO) or segment floor" },
+  { long = "replica", type = "integer", min = 0, max = 6, required = true, example = 0, param = "replica", description = "The surviving node's replica id" },
+  { long = "lost-majority", type = "boolean", default = false, param = "lost_majority", description = "Required: the other replicas are gone for good, and entries only they hold are given up" },
+  { long = "partition", short = "p", type = "integer", min = 0, max = 65535, default = 0, param = "partition", description = "The partition, when the files' names carry none (a store marker)" },
+]
+
+[[verb]]
+name = "status"
+summary = "Print each partition's role, indexes, members and follower lag"
+option = [
+  { long = "node", type = "string", required = true, example = "127.0.0.1:18180", param = "authority", description = "The node's HTTP address, host:port" },
+]
+
+[[verb]]
+name = "snapshot"
+summary = "Have a node snapshot its state now"
+option = [
+  { long = "node", type = "string", required = true, example = "127.0.0.1:18180", param = "authority", description = "The node's HTTP address, host:port" },
+]
+
+[[verb]]
+name = "freeze"
+summary = "Refuse new writes, cluster-wide"
+option = [
+  { long = "node", type = "string", required = true, example = "127.0.0.1:18180", param = "authority", description = "The node's HTTP address, host:port" },
+]
+
+[[verb]]
+name = "thaw"
+summary = "Take new writes again after a freeze"
+option = [
+  { long = "node", type = "string", required = true, example = "127.0.0.1:18180", param = "authority", description = "The node's HTTP address, host:port" },
+]
+
+[[verb]]
+name = "transfer-leader"
+summary = "Hand leadership to another voter"
+operand = [{ name = "replica", type = "integer", min = 0, max = 6, required = true, example = 2, param = "replica", description = "The replica id" }]
+option = [
+  { long = "node", type = "string", required = true, example = "127.0.0.1:18180", param = "authority", description = "The node's HTTP address, host:port" },
+]
+
+[[verb]]
+name = "add-learner"
+summary = "Start replicating to a replica that does not vote"
+operand = [{ name = "replica", type = "integer", min = 0, max = 6, required = true, example = 2, param = "replica", description = "The replica id" }]
+option = [
+  { long = "node", type = "string", required = true, example = "127.0.0.1:18180", param = "authority", description = "The node's HTTP address, host:port" },
+]
+
+[[verb]]
+name = "remove-learner"
+summary = "Stop replicating to a learner"
+operand = [{ name = "replica", type = "integer", min = 0, max = 6, required = true, example = 2, param = "replica", description = "The replica id" }]
+option = [
+  { long = "node", type = "string", required = true, example = "127.0.0.1:18180", param = "authority", description = "The node's HTTP address, host:port" },
+]
+
+[[verb]]
+name = "add-voter"
+summary = "Promote a caught-up learner to voter"
+operand = [{ name = "replica", type = "integer", min = 0, max = 6, required = true, example = 2, param = "replica", description = "The replica id" }]
+option = [
+  { long = "node", type = "string", required = true, example = "127.0.0.1:18180", param = "authority", description = "The node's HTTP address, host:port" },
+]
+
+[[verb]]
+name = "remove-voter"
+summary = "Retire a voter"
+operand = [{ name = "replica", type = "integer", min = 0, max = 6, required = true, example = 2, param = "replica", description = "The replica id" }]
+option = [
+  { long = "node", type = "string", required = true, example = "127.0.0.1:18180", param = "authority", description = "The node's HTTP address, host:port" },
+]
+
+[[verb]]
+name = "admit"
+summary = "Make a replica a voter: learner, caught up, promoted"
+operand = [{ name = "replica", type = "integer", min = 0, max = 6, required = true, example = 2, param = "replica", description = "The replica id" }]
+option = [
+  { long = "node", type = "string", required = true, example = "127.0.0.1:18180", param = "authority", description = "The node's HTTP address, host:port" },
+  { long = "wait", type = "integer", min = 1, max = 65535, default = 120, param = "wait", description = "Seconds to go on before giving up; run it again to carry on" },
+]
+
+[[verb]]
+name = "retire"
+summary = "Take a replica out of the group, handing off its leadership first"
+operand = [{ name = "replica", type = "integer", min = 0, max = 6, required = true, example = 2, param = "replica", description = "The replica id" }]
+option = [
+  { long = "node", type = "string", required = true, example = "127.0.0.1:18180", param = "authority", description = "The node's HTTP address, host:port" },
+  { long = "wait", type = "integer", min = 1, max = 65535, default = 120, param = "wait", description = "Seconds to go on before giving up; run it again to carry on" },
+]
 
 [[implementation]]
 target = "linux"
-graph = "linux.yaml"
+verb = "crc"
+graph = "crc.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "wal-frame"
+graph = "wal_frame.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "wal-scan"
+graph = "wal_scan.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "frame-decode"
+graph = "frame_decode.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "wal-ls"
+graph = "wal_ls.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "wal-verify"
+graph = "wal_verify.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "wal-dump"
+graph = "wal_dump.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "wal-tail"
+graph = "wal_tail.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "wal-truncate"
+graph = "wal_truncate.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "meta-dump"
+graph = "meta_dump.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "snapshot-inspect"
+graph = "snapshot_inspect.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "snapshot-verify"
+graph = "snapshot_verify.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "force-group"
+graph = "force_group.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "status"
+graph = "status.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "snapshot"
+graph = "snapshot.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "freeze"
+graph = "freeze.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "thaw"
+graph = "thaw.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "transfer-leader"
+graph = "transfer_leader.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "add-learner"
+graph = "add_learner.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "remove-learner"
+graph = "remove_learner.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "add-voter"
+graph = "add_voter.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "remove-voter"
+graph = "remove_voter.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "admit"
+graph = "admit.linux.yaml"
+
+[[implementation]]
+target = "linux"
+verb = "retire"
+graph = "retire.linux.yaml"
 
 [resources]
 state_bytes = 65536

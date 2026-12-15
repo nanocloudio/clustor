@@ -65,6 +65,8 @@ pub struct Commit {
 
     /// Last min-match retention floor emitted (see `emit_retention_floor`).
     last_floor_emitted: Index,
+    /// This node leads, so `match_indices` describes its followers.
+    leading: bool,
 
     // Durability state
     durable_index: Index,
@@ -120,7 +122,8 @@ pub fn init(s: &mut Commit) {
     s.joint_voters = NodeSet::empty();
     s.joint_active = false;
     s.match_indices = [0; MAX_NODES];
-    s.last_floor_emitted = 0;
+    s.last_floor_emitted = Index::MAX;
+    s.leading = false;
     s.durable_index = 0;
     s.dbg_matches = 0;
     s.committed_index = 0;
@@ -177,10 +180,13 @@ pub fn on_term_fence(s: &mut Commit, term: Term, index: Index) {
         // re-seed it from `durable_index` rather than zeroing it
         // (`drain_durability` only refreshes the slot on a proof
         // STRICTLY above `durable_index`, which a quiescent leader may
-        // not see for some time). Only on a term CHANGE — the armed and
+        // not see for some time). The durable index falls back to what is
+        // committed for the same reason: the ledger proves the rest again
+        // from this leadership's acks. Only on a term CHANGE — the armed and
         // resolved fences of one term must not reset it twice and drop
         // peer tallies already gathered under it.
         s.match_indices = [0; MAX_NODES];
+        s.durable_index = s.durable_index.min(s.committed_index);
         if (s.self_id as usize) < MAX_NODES {
             s.match_indices[s.self_id as usize] = s.durable_index;
         }
@@ -191,6 +197,11 @@ pub fn on_term_fence(s: &mut Commit, term: Term, index: Index) {
     s.match_changed = true;
 }
 
+/// Whether this node leads, from raft, each step.
+pub fn set_leading(s: &mut Commit, leading: bool) {
+    s.leading = leading;
+}
+
 /// Deliver a voter-set update from raft (seam E10). Anything that changes the active quorum forces
 /// a commit-advance recheck.
 pub fn on_voter_set(s: &mut Commit, current: u8, joint: u8, joint_active: bool) {
@@ -198,6 +209,12 @@ pub fn on_voter_set(s: &mut Commit, current: u8, joint: u8, joint_active: bool) 
     s.joint_voters = NodeSet(joint);
     s.joint_active = joint_active;
     s.match_changed = true;
+}
+
+/// The highest index proven durable, or `None` in `relaxed`, where the
+/// commit does not wait for a proof and durability lag means nothing.
+pub fn durable_index(s: &Commit) -> Option<Index> {
+    (s.durability_mode != DUR_RELAXED).then_some(s.durable_index)
 }
 
 /// One commit step.
@@ -254,6 +271,10 @@ pub unsafe fn step(s: &mut Commit, sys: &SyscallTable) {
 /// make install-based catch-up lossless; operators drop dead voters via
 /// membership change.
 ///
+/// Only a leader hears how far its followers have got. A node that stops
+/// leading releases its floor (`u64::MAX`): the last one it knew would
+/// otherwise keep its log from that point for good.
+///
 /// Emitted only on change, and the change latch moves only once the
 /// write has actually landed. Latching it on an attempt would be a
 /// silent loss with no repair: this function returns early while
@@ -279,7 +300,9 @@ unsafe fn emit_retention_floor(s: &mut Commit, sys: &SyscallTable) {
             }
         }
     }
-    if !any || floor == Index::MAX {
+    if !s.leading {
+        floor = Index::MAX;
+    } else if !any {
         return;
     }
     if floor == s.last_floor_emitted {
@@ -301,6 +324,38 @@ unsafe fn emit_retention_floor(s: &mut Commit, sys: &SyscallTable) {
     if n > 0 {
         s.last_floor_emitted = floor;
     }
+}
+
+/// Readings in [`samples`].
+pub const METRICS: usize = 2;
+
+/// What this component reports, in the order the manifest lists it. The
+/// metrics channel and the telemetry ring both publish this.
+/// [`durable_sample`] follows it there.
+#[must_use]
+pub fn samples(s: &Commit) -> [(u16, u8, i64); METRICS] {
+    let kc = wire::METRIC_KIND_COUNTER;
+    let kg = wire::METRIC_KIND_GAUGE;
+    [
+        (wire::metric_ids::COMMIT_INDEX, kg, s.committed_index as i64),
+        (
+            wire::metric_ids::COMMIT_ADVANCES,
+            kc,
+            i64::from(s.commit_advances),
+        ),
+    ]
+}
+
+/// The quorum-durable index, where this build knows one.
+#[must_use]
+pub fn durable_sample(s: &Commit) -> Option<(u16, u8, i64)> {
+    durable_index(s).map(|durable| {
+        (
+            wire::metric_ids::COMMIT_DURABLE_INDEX,
+            wire::METRIC_KIND_GAUGE,
+            durable as i64,
+        )
+    })
 }
 
 /// Emit commit-index gauge + commit-advance counter as typed samples.
@@ -341,24 +396,12 @@ unsafe fn emit_metrics(s: &mut Commit, sys: &SyscallTable) {
         return;
     }
 
-    wire_channels::emit_metrics(
-        sys,
-        s.out_metrics,
-        wire::SOURCE_ID_COMMIT,
-        s.partition_id,
-        &[
-            (
-                wire::metric_ids::COMMIT_INDEX,
-                wire::METRIC_KIND_GAUGE,
-                s.committed_index as i64,
-            ),
-            (
-                wire::metric_ids::COMMIT_ADVANCES,
-                wire::METRIC_KIND_COUNTER,
-                i64::from(s.commit_advances),
-            ),
-        ],
-    );
+    let mid = wire::SOURCE_ID_COMMIT;
+    let pid = s.partition_id;
+    wire_channels::emit_metrics(sys, s.out_metrics, mid, pid, &samples(s));
+    if let Some(durable) = durable_sample(s) {
+        wire_channels::emit_metrics(sys, s.out_metrics, mid, pid, &[durable]);
+    }
 }
 
 /// # Safety

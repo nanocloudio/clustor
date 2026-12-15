@@ -32,8 +32,12 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../common/chan_seam.rs"]
+pub mod chan_seam;
 #[path = "../../common/directory_front_core.rs"]
 pub mod core_front;
+#[path = "../../common/ring_metrics.rs"]
+pub mod ring_metrics;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
@@ -61,6 +65,29 @@ fluxor_rt::define_params! {
     // resend is a log entry.
     3, retry_ms, u32, 2000
         => |s, d, len| { s.retry_ms = p_u32(d, len, 0, 2000); };
+    // How often, in milliseconds, this module reports its metrics on the
+    // kernel telemetry ring. Costs nothing while nothing reads the ring.
+    4, metrics_interval_ms, u16, 5000
+        => |s, d, len| { s.ring.interval_ms = p_u16(d, len, 0, ring_metrics::INTERVAL_MS_DEFAULT); };
+}
+
+/// Readings in [`samples`].
+const METRICS: usize = 6;
+
+/// What this module reports, in the order the manifest lists it. The
+/// metrics channel and the telemetry ring both publish this.
+#[must_use]
+fn samples(f: &FrontCore) -> [(u16, u8, i64); METRICS] {
+    let kc = wire::METRIC_KIND_COUNTER;
+    let kg = wire::METRIC_KIND_GAUGE;
+    [
+        (wire::metric_ids::FRONT_ADMITTED, kc, i64::from(f.admitted)),
+        (wire::metric_ids::FRONT_REFUSED, kc, i64::from(f.refused)),
+        (wire::metric_ids::FRONT_ANSWERED, kc, i64::from(f.answered)),
+        (wire::metric_ids::FRONT_RESENT, kc, i64::from(f.resent)),
+        (wire::metric_ids::FRONT_FOREIGN, kc, i64::from(f.foreign)),
+        (wire::metric_ids::FRONT_IN_FLIGHT, kg, f.in_flight() as i64),
+    ]
 }
 
 #[repr(C)]
@@ -76,6 +103,7 @@ struct ModuleState {
     _pad: [u8; 2],
     retry_ms: u32,
     last_metrics_ms: u64,
+    ring: ring_metrics::RingClock,
     front: FrontCore,
     /// A reply taken off `directory_in` that `answer_out` had no room
     /// for: placed before anything else is read.
@@ -126,6 +154,7 @@ pub unsafe extern "C" fn module_new(
         s._pad = [0; 2];
         s.retry_ms = 2000;
         s.last_metrics_ms = 0;
+        s.ring = ring_metrics::RingClock::new();
         s.held_len = 0;
         s.held_msg = 0;
         set_defaults(s);
@@ -171,12 +200,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let sys = &*s.syscalls;
         let now = dev_millis(sys);
 
+        // Any frame consumed or sent: the step's effect for the pacer.
+        let mut worked = false;
+
         // 1) Replies: a held one first, then the directory's port, each
         //    of ours handed back under the consumer's id.
         if s.held_len > 0 {
             let n = usize::from(s.held_len);
             if wire_channels::channel_write_msg(sys, s.out_answer, s.held_msg, &s.held[..n]) > 0 {
                 s.held_len = 0;
+                worked = true;
             }
         }
         let mut k = 0;
@@ -185,6 +218,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let Some((msg, plen)) = wire_channels::next_msg(sys, s.in_directory, &mut s.buf) else {
                 break;
             };
+            worked = true;
             let plen = usize::from(plen);
             let Some(a) = s.front.reply(msg, &s.buf[..plen], now) else {
                 continue;
@@ -206,6 +240,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let Some((msg, plen)) = wire_channels::next_msg(sys, s.in_request, &mut s.buf) else {
                 break;
             };
+            worked = true;
             let plen = usize::from(plen);
             if plen < 8 {
                 // No request id to answer under.
@@ -253,27 +288,25 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 break;
             }
             s.front.sent(slot, now);
+            worked = true;
         }
 
         // 4) Heartbeat.
         if s.out_metrics >= 0 && now.wrapping_sub(s.last_metrics_ms) >= 1000 {
             s.last_metrics_ms = now;
-            let f = &s.front;
-            let vals = [
-                f.admitted,
-                f.refused,
-                f.answered,
-                f.resent,
-                f.foreign,
-                f.in_flight() as u32,
-            ];
             let mut b = [0u8; 24];
-            for (i, v) in vals.iter().enumerate() {
-                b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            for (i, &(_, _, v)) in samples(&s.front).iter().enumerate() {
+                b[i * 4..i * 4 + 4].copy_from_slice(&(v as u32).to_le_bytes());
             }
             if wire_channels::writable(sys, s.out_metrics) {
                 let _ = wire_channels::channel_write_msg(sys, s.out_metrics, wire::MSG_METRICS, &b);
             }
+        }
+        if let Some(report) = s.ring.due(sys, now, 1) {
+            report.run(sys, 0, ring_metrics::NODE, &samples(&s.front));
+        }
+        if worked {
+            dev_report_step_effect(sys, step_effect::WORK_DONE);
         }
         StepReturn::Continue
     }

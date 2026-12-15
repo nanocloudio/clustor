@@ -9,194 +9,19 @@
 //! through `modules/common/replica_facade.rs` instead of importing
 //! these constants directly.
 
-// ── Fixed-layout codec primitives ───────────────────────────────────────────
-//
-// Every payload in this file is a fixed sequence of little-endian
-// scalars, and every codec below reads and writes it through `Reader` /
-// `Writer`. Access is positional: fields come off the cursor in
-// declaration order, so an encoder and its decoder can be compared line
-// for line and neither can drift to an offset the other does not share.
-// The length check lives at `Reader::new` — one check per payload, in
-// the decoder rather than in each caller.
-//
-// Both are `#[inline]` and every offset is a compile-time constant, so
-// each accessor folds to the same indexed load or store a literal
-// `buf[9..17]` spells out. Nothing here is benchmarked separately —
-// `benches/wire_codec.rs` covers the facade's codecs, not these — so
-// treat that as the design intent it is built to, not a measured
-// result.
+#[path = "wire_config.rs"]
+mod config;
+#[path = "wire_cursor.rs"]
+mod cursor;
+#[path = "wire_metrics.rs"]
+mod metrics;
+#[path = "wire_shards.rs"]
+mod shards;
 
-/// Sequential little-endian reader over a payload slice.
-///
-/// Construct with [`Reader::new`], which is where the single length
-/// check lives: a payload shorter than the codec's fixed width yields
-/// `None` and the decoder returns `None` in turn, so a truncated frame
-/// is reported as absent rather than decoded into zeros.
-///
-/// The accessors below are unchecked by design — one check per payload,
-/// not one per field. That makes `need` a contract: it MUST cover every
-/// byte the decoder goes on to consume, skips included. Understating it
-/// indexes past the slice, and a `no_std` module cannot unwind, so the
-/// panic kills the module rather than failing the frame.
-///
-/// Each accessor advances the cursor, so call order IS field order.
-/// Decoders here build their tuple inline (`Some((r.u64(), r.u8()))`),
-/// which is well defined: Rust evaluates a tuple expression's operands
-/// left to right.
-pub struct Reader<'a> {
-    buf: &'a [u8],
-    off: usize,
-}
-
-impl<'a> Reader<'a> {
-    /// Bind a reader to `buf`, requiring at least `need` readable bytes.
-    ///
-    /// `need` is the codec's whole fixed width — see the type-level note
-    /// on why it must cover every subsequent read.
-    #[inline]
-    pub fn new(buf: &'a [u8], need: usize) -> Option<Self> {
-        if buf.len() < need {
-            return None;
-        }
-        Some(Self { buf, off: 0 })
-    }
-
-    #[inline]
-    pub fn u64(&mut self) -> u64 {
-        let b = &self.buf[self.off..self.off + 8];
-        self.off += 8;
-        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-    }
-
-    #[inline]
-    pub fn u32(&mut self) -> u32 {
-        let b = &self.buf[self.off..self.off + 4];
-        self.off += 4;
-        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-    }
-
-    #[inline]
-    pub fn u16(&mut self) -> u16 {
-        let b = &self.buf[self.off..self.off + 2];
-        self.off += 2;
-        u16::from_le_bytes([b[0], b[1]])
-    }
-
-    #[inline]
-    pub fn u8(&mut self) -> u8 {
-        let v = self.buf[self.off];
-        self.off += 1;
-        v
-    }
-
-    #[inline]
-    pub fn i64(&mut self) -> i64 {
-        self.u64() as i64
-    }
-
-    #[inline]
-    pub fn i32(&mut self) -> i32 {
-        self.u32() as i32
-    }
-
-    #[inline]
-    pub fn i16(&mut self) -> i16 {
-        self.u16() as i16
-    }
-
-    /// A `u8` field carrying a boolean. Any non-zero byte is `true`, so
-    /// a peer that writes `1` and one that writes `0xFF` agree.
-    #[inline]
-    pub fn bool(&mut self) -> bool {
-        self.u8() != 0
-    }
-
-    /// Advance past `n` bytes the decoder does not surface — a field
-    /// present on the wire that this caller has no use for, or a
-    /// reserved span. Counts toward the `need` the reader was built
-    /// with, and keeps every following field positional.
-    #[inline]
-    pub fn skip(&mut self, n: usize) -> &mut Self {
-        self.off += n;
-        self
-    }
-}
-
-/// Sequential little-endian writer over a destination slice.
-///
-/// Encoders here take a buffer the caller has already sized against the
-/// codec's published width — usually a `[u8; N]`, otherwise behind an
-/// explicit length check — so `Writer` indexes directly and a short
-/// buffer panics rather than silently truncating the frame.
-pub struct Writer<'a> {
-    buf: &'a mut [u8],
-    off: usize,
-}
-
-impl<'a> Writer<'a> {
-    #[inline]
-    pub fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, off: 0 }
-    }
-
-    #[inline]
-    pub fn u64(&mut self, v: u64) -> &mut Self {
-        self.buf[self.off..self.off + 8].copy_from_slice(&v.to_le_bytes());
-        self.off += 8;
-        self
-    }
-
-    #[inline]
-    pub fn u32(&mut self, v: u32) -> &mut Self {
-        self.buf[self.off..self.off + 4].copy_from_slice(&v.to_le_bytes());
-        self.off += 4;
-        self
-    }
-
-    #[inline]
-    pub fn u16(&mut self, v: u16) -> &mut Self {
-        self.buf[self.off..self.off + 2].copy_from_slice(&v.to_le_bytes());
-        self.off += 2;
-        self
-    }
-
-    #[inline]
-    pub fn u8(&mut self, v: u8) -> &mut Self {
-        self.buf[self.off] = v;
-        self.off += 1;
-        self
-    }
-
-    #[inline]
-    pub fn i64(&mut self, v: i64) -> &mut Self {
-        self.u64(v as u64)
-    }
-
-    #[inline]
-    pub fn i32(&mut self, v: i32) -> &mut Self {
-        self.u32(v as u32)
-    }
-
-    #[inline]
-    pub fn i16(&mut self, v: i16) -> &mut Self {
-        self.u16(v as u16)
-    }
-
-    #[inline]
-    pub fn bool(&mut self, v: bool) -> &mut Self {
-        self.u8(u8::from(v))
-    }
-
-    /// Copy a byte run verbatim: a magic prefix, a nested body, or a
-    /// variable-length tail. Keeps a payload that mixes scalars and
-    /// opaque bytes on one cursor.
-    #[inline]
-    pub fn bytes(&mut self, v: &[u8]) -> &mut Self {
-        self.buf[self.off..self.off + v.len()].copy_from_slice(v);
-        self.off += v.len();
-        self
-    }
-}
+pub use config::*;
+pub use cursor::*;
+pub use metrics::*;
+pub use shards::*;
 
 // ── Message type constants ──────────────────────────────────────────────────
 
@@ -444,10 +269,9 @@ pub const MSG_ADMIN_RESPONSE: u8 = 0x13;
 /// throttle rejection, NotLeader, stale-epoch, read-unsupported, etc.
 pub const MSG_CLIENT_REJECT: u8 = 0x15;
 /// Linearizable read request from a client. Payload
-/// `[conn_id:u16 LE][read_id:u64 LE][body]`; the conn_id prefix is
-/// supplied by gateway. The substrate does not yet
-/// implement linearizable reads end-to-end — gateway answers every read with
-/// `CLIENT_REJECT_READ_UNSUPPORTED`.
+/// `[conn_id:u16 LE][read_id:u64 LE][body]` on the client wire; on
+/// `consensus.read` the gateway (or a module of the graph) sends
+/// `[correlation_id:u64 LE][body]`, answered on `consensus.applied`.
 pub const MSG_CLIENT_READ_REQUEST: u8 = 0x16;
 /// Internal rejection envelope used between the gateway's throttle
 /// reject path and its response egress, and on `consensus.applied` for a
@@ -574,42 +398,8 @@ pub fn is_tenant_record(buf: &[u8]) -> bool {
 /// has, and a restart cannot lose a placement an operator set.
 pub const ADMIN_OP_SHARD_MAP: u8 = 0x13;
 
-/// Op-body length of [`ADMIN_OP_SHARD_MAP`]: shard + prg.
-pub const SHARD_MAP_BODY_LEN: usize = 6;
-
 /// Magic prefixing a committed shard-map record.
 pub const SHARD_MAP_CMD_MAGIC: [u8; 2] = *b"SM";
-
-/// Body length of a shard-map record (magic + shard_id + prg).
-pub const SHARD_MAP_RECORD_LEN: usize = 2 + 4 + 2;
-
-/// True when `buf` is a committed shard-map record.
-#[inline]
-pub fn is_shard_map_record(buf: &[u8]) -> bool {
-    buf.len() >= SHARD_MAP_RECORD_LEN && buf[..2] == SHARD_MAP_CMD_MAGIC
-}
-
-/// Encode a committed shard-map record.
-pub fn encode_shard_map_record(buf: &mut [u8], shard: u32, prg: u16) -> usize {
-    if buf.len() < SHARD_MAP_RECORD_LEN {
-        return 0;
-    }
-    buf[..2].copy_from_slice(&SHARD_MAP_CMD_MAGIC);
-    buf[2..6].copy_from_slice(&shard.to_le_bytes());
-    buf[6..8].copy_from_slice(&prg.to_le_bytes());
-    SHARD_MAP_RECORD_LEN
-}
-
-/// Decode a committed shard-map record into `(shard, prg)`.
-pub fn decode_shard_map_record(buf: &[u8]) -> Option<(u32, u16)> {
-    if !is_shard_map_record(buf) {
-        return None;
-    }
-    Some((
-        u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]),
-        u16::from_le_bytes([buf[6], buf[7]]),
-    ))
-}
 
 /// Migration command carried from the admin surface to the controller
 /// that owns the state machine. Body:
@@ -656,13 +446,13 @@ pub fn has_admin_magic(buf: &[u8]) -> bool {
 /// `consensus` → `consensus` admin commit signal. Emitted when a
 /// committed entry's body begins with `ADMIN_MAGIC` so consensus
 /// can apply the op locally. Payload: same body bytes that landed in
-/// the WAL minus the 8-byte magic:
-/// `[command_id:u32 LE][op_code:u8][op_body...]`.
+/// the WAL minus the 8-byte magic, behind the entry's term and index:
+/// `[term:u64][index:u64][command_id:u32 LE][op_code:u8][op_body...]`.
 pub const MSG_ADMIN_COMMITTED: u8 = 0x1A;
 /// `consensus` → `consensus` config-change commit. Emitted when a committed
-/// entry's body begins with `CONFIG_CHANGE_MAGIC`. Payload is the entry body
-/// verbatim — the magic STAYS, so the consumer validates with
-/// `decode_config_change`.
+/// entry's body begins with `CONFIG_CHANGE_MAGIC`. Payload is
+/// `[term:u64][index:u64]` of the entry, then its body verbatim — the magic
+/// STAYS, so the consumer validates with `decode_config_change`.
 pub const MSG_CONFIG_COMMITTED: u8 = 0x1B;
 
 /// Client proposal carrying a proposer-chosen virtual-shard id.
@@ -683,238 +473,6 @@ pub const MSG_CLIENT_PROPOSAL_KEYED: u8 = 0x1C;
 /// Magic prefix of a Raft config-change entry body. See [`ADMIN_MAGIC`]
 /// for the sizing rationale.
 pub const CONFIG_CHANGE_MAGIC: [u8; 8] = [0xCC, 0x46, 0x47, 0x21, 0x9E, 0x1F, 0x5C, 0xA7];
-
-/// True when `buf` begins with [`CONFIG_CHANGE_MAGIC`].
-#[inline]
-pub fn has_config_change_magic(buf: &[u8]) -> bool {
-    buf.len() >= 8 && buf[..8] == CONFIG_CHANGE_MAGIC
-}
-pub const CONFIG_CHANGE_OP_JOINT: u8 = 0x01;
-pub const CONFIG_CHANGE_OP_NEW: u8 = 0x02;
-/// Replace the learner set. Learners receive the log but count toward
-/// NO quorum — not the commit tally, not the durability tally, not an
-/// election. They exist so a replica can catch up on the real log
-/// before it is made a voter: a voter added cold would join with an
-/// empty log and immediately count toward both majorities, which can
-/// stall commit until it catches up and can lose entries if the leader
-/// fails meanwhile.
-///
-/// Body is the same shape as the voter ops — the id list is the
-/// COMPLETE learner set, not a delta, so replay is idempotent.
-pub const CONFIG_CHANGE_OP_LEARNER: u8 = 0x03;
-
-/// Fixed prefix of a config-change body: the 8-byte magic, the op code
-/// and the id count. A buffer must be `CONFIG_CHANGE_HDR + voters.len()`
-/// or [`encode_config_change`] refuses it and returns 0.
-pub const CONFIG_CHANGE_HDR: usize = 10;
-
-/// Encode a config-change entry body for the WAL log. Layout:
-///   `[CONFIG_CHANGE_MAGIC:8][op_code:u8][voter_count:u8][voter_id_0..n-1:u8]`
-/// Returns total bytes written or 0 on buffer-too-small.
-#[inline]
-pub fn encode_config_change(buf: &mut [u8], op_code: u8, voters: &[u8]) -> usize {
-    let n = voters.len().min(0xFF);
-    let total = CONFIG_CHANGE_HDR + n;
-    if buf.len() < total {
-        return 0;
-    }
-    Writer::new(buf)
-        .bytes(&CONFIG_CHANGE_MAGIC)
-        .u8(op_code)
-        .u8(n as u8)
-        .bytes(&voters[..n]);
-    total
-}
-
-/// Decode a config-change body. Returns `(op_code, voter_ids_offset, voter_count)`
-/// or `None` if the body doesn't start with `CONFIG_CHANGE_MAGIC` or is
-/// truncated.
-#[inline]
-pub fn decode_config_change(buf: &[u8]) -> Option<(u8, usize, usize)> {
-    if !has_config_change_magic(buf) || buf.len() < 10 {
-        return None;
-    }
-    let op_code = buf[8];
-    let n = buf[9] as usize;
-    if buf.len() < 10 + n {
-        return None;
-    }
-    Some((op_code, 10, n))
-}
-
-/// Replica ids a configuration names: `types::MAX_NODES`. An id at or
-/// above it is ignored wherever a configuration is applied.
-pub const MEMBERSHIP_IDS: u8 = 7;
-
-/// A group's configuration as bitmasks of replica ids: the voters, the
-/// joint set while a change is under way (empty otherwise), and the
-/// learners. On the wire, `[current:u8][joint:u8][learners:u8]`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Membership {
-    pub current: u8,
-    pub joint: u8,
-    pub learners: u8,
-}
-
-pub const MEMBERSHIP_LEN: usize = 3;
-
-impl Membership {
-    /// The first `voters` replicas, as a group starts.
-    pub fn initial(voters: u8) -> Self {
-        let n = voters.min(MEMBERSHIP_IDS);
-        Membership {
-            current: ((1u16 << n) - 1) as u8,
-            joint: 0,
-            learners: 0,
-        }
-    }
-
-    pub fn joint_active(&self) -> bool {
-        self.joint != 0
-    }
-
-    /// Apply a committed config-change body, as consensus applies it:
-    /// JOINT layers the joint set, NEW installs the voters and ends the
-    /// joint state (a new voter stops being a learner), LEARNER replaces
-    /// the learners (never a voter). Anything else changes nothing.
-    pub fn apply_config(&mut self, body: &[u8]) {
-        let Some((op, off, n)) = decode_config_change(body) else {
-            return;
-        };
-        let mut set = 0u8;
-        for &id in &body[off..off + n] {
-            if id < MEMBERSHIP_IDS {
-                set |= 1 << id;
-            }
-        }
-        match op {
-            CONFIG_CHANGE_OP_JOINT => self.joint = set,
-            CONFIG_CHANGE_OP_NEW => {
-                self.current = set;
-                self.joint = 0;
-                self.learners &= !set;
-            }
-            CONFIG_CHANGE_OP_LEARNER => self.learners = set & !self.current & !self.joint,
-            _ => {}
-        }
-    }
-
-    pub fn encode(&self) -> [u8; MEMBERSHIP_LEN] {
-        [self.current, self.joint, self.learners]
-    }
-
-    pub fn decode(b: &[u8]) -> Option<Self> {
-        Some(Membership {
-            current: *b.first()?,
-            joint: *b.get(1)?,
-            learners: *b.get(2)?,
-        })
-    }
-}
-
-/// Config entries the log holds above its configuration base. Raft
-/// takes one membership change at a time, so all but the newest one or
-/// two are committed; when the list is full the oldest is folded into
-/// the base.
-const CFG_LOG: usize = 16;
-
-/// The configuration after the config entry at `index`.
-#[derive(Clone, Copy)]
-struct CfgPoint {
-    index: u64,
-    membership: Membership,
-}
-
-const NO_CFG_POINT: CfgPoint = CfgPoint {
-    index: 0,
-    membership: Membership {
-        current: 0,
-        joint: 0,
-        learners: 0,
-    },
-};
-
-/// A group's configuration as a log has it: as of `base_index`, and
-/// after each config entry above it (oldest first), so a snapshot at any
-/// index the log holds records the configuration as of that index.
-#[derive(Clone, Copy)]
-pub struct CfgTrack {
-    base: Membership,
-    base_index: u64,
-    points: [CfgPoint; CFG_LOG],
-    len: u8,
-}
-
-pub const NO_CFG_TRACK: CfgTrack = CfgTrack {
-    base: Membership {
-        current: 0,
-        joint: 0,
-        learners: 0,
-    },
-    base_index: 0,
-    points: [NO_CFG_POINT; CFG_LOG],
-    len: 0,
-};
-
-impl CfgTrack {
-    /// The configuration as of `index` (at most the newest the log holds).
-    pub fn at(&self, index: u64) -> Membership {
-        let mut m = self.base;
-        for p in &self.points[..self.len as usize] {
-            if p.index > index {
-                break;
-            }
-            m = p.membership;
-        }
-        m
-    }
-
-    /// The configuration is `m` as of `index`: a snapshot's, or the
-    /// group's initial one. Nothing the log held at or below it says
-    /// otherwise.
-    pub fn set(&mut self, index: u64, m: Membership) {
-        let n = self.len as usize;
-        let keep = self.points[..n].iter().filter(|p| p.index > index).count();
-        self.points.copy_within(n - keep..n, 0);
-        self.len = keep as u8;
-        self.base = m;
-        self.base_index = index;
-    }
-
-    /// A config entry, `body`, taken at `index` (above every one held).
-    pub fn note(&mut self, index: u64, body: &[u8]) {
-        if index <= self.base_index {
-            return;
-        }
-        let mut m = self.at(index);
-        m.apply_config(body);
-        if self.len as usize == CFG_LOG {
-            let oldest = self.points[0];
-            self.set(oldest.index, oldest.membership);
-        }
-        self.points[self.len as usize] = CfgPoint {
-            index,
-            membership: m,
-        };
-        self.len += 1;
-    }
-
-    /// Everything through `index` is committed: its config entries are
-    /// the base now.
-    pub fn fold_through(&mut self, index: u64) {
-        if index > self.base_index {
-            let m = self.at(index);
-            self.set(index, m);
-        }
-    }
-
-    /// The log above `keep` is gone: so are its config entries.
-    pub fn truncate(&mut self, keep: u64) {
-        while self.len > 0 && self.points[self.len as usize - 1].index > keep {
-            self.len -= 1;
-        }
-    }
-}
 
 /// Magic prefix of a deterministic-timing substrate entry. Followed by
 /// `[op:u8 (1 = TimeAdvance, 2 = TimeDrain)][time_ms:u64 LE]`. TimeAdvance
@@ -970,67 +528,44 @@ pub fn decode_time_entry(buf: &[u8]) -> Option<(u8, u64)> {
 /// tallies fsync acks under exactly the voter sets and site map that
 /// consensus commits under, as this message states them.
 ///
-/// Raft owes one at boot, after loading persisted metadata, and on every
+/// Raft owes one at boot, after loading persisted metadata, on every
 /// configuration change (a committed config entry or a snapshot's), and
-/// writes no further WAL entry until the one owed is on the channel. The
+/// on taking office, and writes no further WAL entry until the one owed is on the channel. The
 /// configuration therefore sits in FIFO order with the entries whose acks
 /// it governs.
 ///
 /// Payload ([`QUORUM_CONFIG_LEN`] bytes):
 ///   `[current:u8][joint:u8][joint_active:u8][learners:u8][initial:u8]`
-///   `[site_map:u32 LE][min_sites:u8]`
+///   `[site_map:u32 LE][min_sites:u8][leader_term:u64 LE]`
 ///
 /// The sets are [`super::types::NodeSet`] bitmasks; `current` is never
 /// empty. `learners` receive the log but count toward no quorum.
 /// `initial` is the group's configuration before any config entry, its
 /// first `initial` replica ids. `site_map` packs `SITE_BITS` per replica
 /// id; `min_sites` is the fewest distinct sites a quorum spans.
+/// `leader_term` is the term this node leads, 0 when it leads none: the
+/// ledger drops what it knew of the other replicas' fsyncs when it rises,
+/// since the entries they covered may since have been replaced.
 pub const MSG_QUORUM_CONFIG: u8 = 0x76;
 
-/// Payload length of [`MSG_QUORUM_CONFIG`].
-pub const QUORUM_CONFIG_LEN: usize = 10;
-
-/// A group's quorum configuration, as [`MSG_QUORUM_CONFIG`] carries it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct QuorumConfig {
-    pub current: u8,
-    pub joint: u8,
-    pub joint_active: bool,
-    pub learners: u8,
-    pub initial: u8,
-    pub site_map: u32,
-    pub min_sites: u8,
-}
-
-#[inline]
-pub fn encode_quorum_config(buf: &mut [u8; QUORUM_CONFIG_LEN], c: &QuorumConfig) {
-    Writer::new(buf)
-        .u8(c.current)
-        .u8(c.joint)
-        .bool(c.joint_active)
-        .u8(c.learners)
-        .u8(c.initial)
-        .u32(c.site_map)
-        .u8(c.min_sites);
-}
-
-/// `None` for a short payload or one naming no current voter: no quorum
-/// can be tallied over an empty set.
-#[inline]
-pub fn decode_quorum_config(buf: &[u8]) -> Option<QuorumConfig> {
-    if buf.len() < QUORUM_CONFIG_LEN || buf[0] == 0 {
-        return None;
-    }
-    Some(QuorumConfig {
-        current: buf[0],
-        joint: buf[1],
-        joint_active: buf[2] != 0,
-        learners: buf[3],
-        initial: buf[4],
-        site_map: u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]),
-        min_sites: buf[9],
-    })
-}
+/// One group's leader and configuration, on `consensus.leader_state`
+/// beside [`MSG_LEADER_HINT`]: state, not an event. Each record is
+/// complete and replaces the last one for its `partition_id`, so a
+/// consumer keeps the newest and derives its quorum from the sets rather
+/// than from parameters of its own. Every hosted group sends one at boot,
+/// when its leader or term changes, when a configuration commits, and
+/// when a learner catches up or falls behind.
+///
+/// Payload ([`MEMBERSHIP_STATE_LEN`] bytes):
+///   `[partition_id:u16 LE][leader:u8 (0xFF = unknown)][term:u64 LE]`
+///   `[membership: Membership][caught_up:u8][durability_mode:u8]`
+///
+/// `(membership.epoch, membership.config_index)` is the configuration's
+/// version: it only rises, and the configuration is committed.
+/// `caught_up` is the learners the leader would promote now, by its own
+/// `catchup_lag_max` gate; 0 from any other replica, which cannot judge.
+/// `durability_mode` is the `DUR_*` this replica commits under.
+pub const MSG_MEMBERSHIP_STATE: u8 = 0x77;
 
 /// `MSG_CLIENT_REJECT` status codes (status byte, after the conn_id /
 /// correlation_id prefix depending on envelope variant).
@@ -1160,7 +695,8 @@ pub const MSG_PROPOSAL_ASSIGNED: u8 = 0x14;
 pub const MSG_WAL_ENTRY: u8 = 0x20;
 pub const MSG_FSYNC_ACK: u8 = 0x21;
 pub const MSG_DURABILITY_PROOF: u8 = 0x22;
-pub const MSG_COMMITTED_BATCH: u8 = 0x23;
+// 0x23 is retired: it was `MSG_COMMITTED_BATCH`, a commit-horizon update
+// consensus no longer emits (it fuses the horizon internally). Not reused.
 /// WAL entry random-access request from `replicator` (or any other
 /// consumer that needs to read back a specific log index). Payload
 /// (12 bytes): `[request_id:u32 LE][wal_index:u64 LE]`. The WAL
@@ -1186,8 +722,11 @@ pub const MSG_WAL_COMPACT_BEFORE: u8 = 0x2C;
 /// WAL → consensus boot-time replay-complete signal. Emitted exactly once
 /// after the WAL finishes its replay scan (PHASE_REPLAY → NORMAL), carrying
 /// the EXACT on-disk high-water it reconstructed. Payload
-/// (`REPLAY_COMPLETE_LEN` = 17 bytes): `[term:u64 LE][high_water_index:u64
-/// LE][flags:u8]` (the first 16 via `encode_term_index`). `flags` bit 0
+/// (`REPLAY_COMPLETE_LEN` = 25 bytes): `[term:u64 LE][high_water_index:u64
+/// LE][flags:u8][first_index:u64 LE]` (the first 16 via
+/// `encode_term_index`). `first_index` is the oldest entry the log still
+/// holds when a snapshot holds everything before it, else 0: apply can
+/// start no lower. `flags` bit 0
 /// (`REPLAY_FLAG_SKIPPED`) says replay stopped at a mid-log fault with
 /// non-empty segments beyond it — entries past the high-water were lost,
 /// not merely torn off the tail; raft then enters its repairing posture. On a crash-recovery boot raft loads only a
@@ -1195,13 +734,13 @@ pub const MSG_WAL_COMPACT_BEFORE: u8 = 0x2C;
 /// which lags the WAL's true replayed high-water; resuming at the stale hint
 /// makes new post-recovery appends collide with the replayed index space.
 /// raft HOLDS proposal intake until this signal arrives, then resumes
-/// `last_log_index` at `high_water_index` and re-seeds consensus. This needs
+/// `last_log_index` at `high_water_index`; what is committed, only a leader says. This needs
 /// its OWN dedicated edge — it CANNOT ride the shared `wal.flushed` fan-out
 /// (which also feeds durability; a one-shot signal there is consumed by the
 /// wrong consumer and the boot deadlocks).
 pub const MSG_WAL_REPLAY_COMPLETE: u8 = 0x2D;
 /// `MSG_WAL_REPLAY_COMPLETE` payload length.
-pub const REPLAY_COMPLETE_LEN: usize = 17;
+pub const REPLAY_COMPLETE_LEN: usize = 25;
 /// `MSG_WAL_REPLAY_COMPLETE` flags bit: replay skipped non-empty segments
 /// past a mid-log fault.
 pub const REPLAY_FLAG_SKIPPED: u8 = 0x01;
@@ -1379,8 +918,8 @@ pub fn decode_wal_entry_reply(buf: &[u8]) -> Option<(u32, u64, u64, u64, usize)>
 /// (use [`decode_committed_entry_hdr`]). Same body bytes the
 /// proposer originally submitted via `MSG_CLIENT_PROPOSAL` (or, for
 /// tagged proposals, after the 8-byte correlation_id is stripped). The
-/// stream is in strict commit-index order and only contains entries
-/// whose index has been observed in a `MSG_COMMITTED_BATCH` horizon.
+/// stream is in strict commit-index order within each partition, and
+/// holds only entries at or below the partition's commit index.
 /// Consumers MUST treat the body as opaque.
 pub const MSG_COMMITTED_ENTRY: u8 = 0x24;
 
@@ -1393,6 +932,9 @@ pub const MSG_READ_PERMIT: u8 = 0x33;
 // Flow control
 pub const MSG_THROTTLE_CREDITS: u8 = 0x40;
 pub const MSG_THROTTLE_ENVELOPE: u8 = 0x41;
+/// How far behind a leader's followers and its own disk are, in entries:
+/// `[replication:u32][durability:u32]`. Repeated while either is non-zero;
+/// silence means neither is.
 pub const MSG_LAG_SIGNAL: u8 = 0x42;
 /// Additive wall-clock refill: `[entry_grant:i32][byte_grant:i32]
 /// [entry_capacity:i32][byte_capacity:i32]`.
@@ -1423,11 +965,10 @@ pub const MSG_SNAPSHOT_INSTALLED: u8 = 0x55;
 /// retention floor (a NOT_FOUND `MSG_WAL_ENTRY_REPLY` is the canonical
 /// signal). Payload: `[target_replica_id:u8][commit_index:u64]` — the
 /// replica to install, and the leader's commit index. `durability`
-/// answers with `MSG_INSTALL_SNAPSHOT` at its snapshot, or, for a
-/// manifest whose index runs ahead of commit, at the commit index: a
-/// follower adopts the installed index as committed, so what is shipped
-/// must be committed. A snapshot carrying state is at an applied index
-/// and needs no clamp; a manifest's index is where a rotation reached.
+/// answers with `MSG_INSTALL_SNAPSHOT` at that commit index: a follower
+/// adopts the installed index as committed, and a manifest's own index is
+/// only where a rotation reached. A snapshot carrying state is at an
+/// applied index and ships there.
 pub const MSG_SNAPSHOT_INSTALL_REQUEST: u8 = 0x56;
 pub const SNAPSHOT_INSTALL_REQUEST_LEN: usize = 9;
 
@@ -1454,9 +995,8 @@ pub fn decode_snapshot_install_request(buf: &[u8]) -> Option<(u8, u64)> {
 }
 
 /// The request with the asking leader's current term appended
-/// (`[target][commit][leader_term:u64]`): a portable install is shipped
-/// under it, because a follower ignores an install from a term older
-/// than its own and the copy's own term can be any earlier one.
+/// (`[target][commit][leader_term:u64]`), which is the install frame's
+/// `term`. The snapshot's own can be any earlier one.
 pub const SNAPSHOT_INSTALL_REQUEST_TERM_LEN: usize = SNAPSHOT_INSTALL_REQUEST_LEN + 8;
 
 #[inline]
@@ -1524,6 +1064,14 @@ pub const XFER_CHUNK_BODY: usize = 2048;
 /// bound identity for the connection: the peer offered no usable
 /// credential, or one that failed a check the profile required.
 pub const MSG_PEER_IDENTITY: u8 = 0xC8;
+
+/// `[digest:32]` — the sender's `surface::CLUSTOR_SURFACE_DIGEST`, sent by
+/// `peer_router` on a peer link once it binds a replica, after the 3-byte
+/// identity frame, as a partitioned record (partition 0). A link carries
+/// no raft record until the peer's digest has arrived and equals ours
+/// (`peer_router/surface_gate.rs`).
+pub const MSG_PEER_SURFACE: u8 = 0xC9;
+pub const PEER_SURFACE_LEN: usize = 32;
 
 /// `MSG_PEER_IDENTITY` fixed payload size; fingerprint and principal
 /// follow.
@@ -1779,7 +1327,7 @@ pub fn decode_app_snapshot_chunk(buf: &[u8]) -> Option<(u64, u64, u64, bool, usi
 }
 
 /// `[term:u64][last_included_index:u64][last_included_term:u64]
-/// [offset:u64][done:u8][membership:3]`, then the data: the snapshot's
+/// [offset:u64][done:u8][membership:24]`, then the data: the snapshot's
 /// configuration travels with every chunk, so the install that ends the
 /// stream knows it.
 pub const INSTALL_SNAPSHOT_HDR: usize = 33 + MEMBERSHIP_LEN;
@@ -1838,17 +1386,19 @@ pub fn decode_install_snapshot(buf: &[u8]) -> Option<InstallSnapshotHdr> {
 }
 
 /// `MSG_SNAPSHOT_INSTALLED` payload: `[term:u64][last_included_index:u64]
-/// [last_included_term:u64][membership:3][state:u8]`. The membership is
+/// [last_included_term:u64][membership:24][basis:u8]`. The membership is
 /// the configuration as of the snapshot's index, which a replica
-/// installing it past config entries it never applied adopts. `state`
-/// says whether the snapshot carries application state that is now
-/// held (1) or is a manifest alone (0). The two name different kinds
-/// of index: state is captured at an applied index, so one that carries
-/// it is committed by construction and raft may base commit and apply
-/// on it; a manifest marks the log position a rotation reached, which
-/// may run ahead of commit, so it can only raise the compaction floor
-/// as far as commit already stands.
+/// installing it past config entries it never applied adopts. The last
+/// byte (`SNAPSHOT_*` bits) says why the index is known to be committed.
+/// With neither bit set it is not: a replica's own manifest marks the log
+/// position a rotation reached, which may run ahead of commit, so it can
+/// only raise the compaction floor as far as commit already stands.
 pub const SNAPSHOT_INSTALLED_LEN: usize = 24 + MEMBERSHIP_LEN + 1;
+/// The snapshot carries application state, now held. State is captured at
+/// an applied index.
+pub const SNAPSHOT_HAS_STATE: u8 = 1 << 0;
+/// A leader sent it, at its commit index.
+pub const SNAPSHOT_FROM_LEADER: u8 = 1 << 1;
 
 #[inline]
 pub fn encode_snapshot_installed(
@@ -1857,27 +1407,27 @@ pub fn encode_snapshot_installed(
     last_included_index: u64,
     last_included_term: u64,
     membership: Membership,
-    state: bool,
+    basis: u8,
 ) {
     Writer::new(buf)
         .u64(term)
         .u64(last_included_index)
         .u64(last_included_term)
         .bytes(&membership.encode())
-        .u8(u8::from(state));
+        .u8(basis);
 }
 
-/// `(term, last_included_index, last_included_term, membership, state)`,
+/// `(term, last_included_index, last_included_term, membership, basis)`,
 /// or `None` on a short frame.
 #[inline]
-pub fn decode_snapshot_installed(buf: &[u8]) -> Option<(u64, u64, u64, Membership, bool)> {
+pub fn decode_snapshot_installed(buf: &[u8]) -> Option<(u64, u64, u64, Membership, u8)> {
     let mut r = Reader::new(buf, SNAPSHOT_INSTALLED_LEN)?;
     let term = r.u64();
     let last_idx = r.u64();
     let last_term = r.u64();
     let membership = Membership::decode(&buf[24..24 + MEMBERSHIP_LEN])?;
-    let state = buf[24 + MEMBERSHIP_LEN] != 0;
-    Some((term, last_idx, last_term, membership, state))
+    let basis = buf[24 + MEMBERSHIP_LEN];
+    Some((term, last_idx, last_term, membership, basis))
 }
 
 // Key management
@@ -2024,441 +1574,6 @@ pub const SOURCE_ID_HTTP: u8 = 0x18;
 pub const SOURCE_ID_TIMING: u8 = 0x19;
 // 0x1A is retired and reserved — do not reassign.
 
-/// Per-module metric ids. Each module owns a small private space
-/// (0x00..0xFF). Documented next to the module's metric emission.
-pub mod metric_ids {
-    // consensus — raft component (source_id = 0x01)
-    pub const RAFT_ROLE: u16 = 0x0001;
-    pub const RAFT_CURRENT_TERM: u16 = 0x0002;
-    pub const RAFT_PROPOSALS_RECEIVED: u16 = 0x0003;
-    pub const RAFT_ENTRIES_APPENDED: u16 = 0x0004;
-    pub const RAFT_ELECTIONS_STARTED: u16 = 0x0005;
-    pub const RAFT_PROPOSALS_DROPPED_FROZEN: u16 = 0x0006;
-    pub const RAFT_PROPOSALS_DROPPED_STRICT: u16 = 0x0007;
-    pub const RAFT_FROZEN_FLAG: u16 = 0x0008;
-    pub const RAFT_STRICT_FALLBACK_FLAG: u16 = 0x0009;
-    /// Counter: proposal-batch flushes deferred because `wal.entries`
-    /// (out_log) had no write space — the durability-backpressure signal.
-    /// Non-zero means raft held the log at WAL durability rather than
-    /// over-producing; sustained growth = WAL-bound plateau.
-    pub const RAFT_FLUSHES_DEFERRED: u16 = 0x000A;
-    /// Gauge: uncommitted-inflight window (`last_log_index - commit_index`).
-    /// Sitting at `MAX_UNCOMMITTED_INFLIGHT` means the leader is holding
-    /// intake to keep the log from running past quorum-durable commit.
-    pub const RAFT_UNCOMMITTED_INFLIGHT: u16 = 0x000B;
-    /// Gauge: raft's `last_log_index` (highest appended index). After a
-    /// crash-recovery boot this reflects whether raft RESUMED its index from
-    /// the persisted metadata (high) or restarted fresh (low) — the L4
-    /// recovery-coherence diagnostic.
-    pub const RAFT_LAST_LOG_INDEX: u16 = 0x000C;
-    /// Gauge: raft's own `commit_index` view (fed from consensus).
-    pub const RAFT_COMMIT_INDEX: u16 = 0x000D;
-    /// Gauge: 1 while raft is holding proposal intake awaiting the WAL's
-    /// replay-complete high-water (recovery boot), else 0. Diagnostic.
-    pub const RAFT_AWAITING_REPLAY: u16 = 0x000E;
-    /// Gauge: the WAL replay high-water raft last RESUMED at via
-    /// MSG_WAL_REPLAY_COMPLETE (0 if none received). Diagnostic.
-    pub const RAFT_REPLAY_HW: u16 = 0x000F;
-    /// Gauge: log index raft loaded from its metadata slots at boot
-    /// (0 = fresh).
-    pub const RAFT_META_HINT: u16 = 0x0010;
-    /// Counter: Raft §5.3 conflict-repair truncations driven (divergent
-    /// suffix discarded). Steady-state replication should hold this at 0;
-    /// non-zero marks log divergence + repair (e.g. post-failover).
-    pub const RAFT_LOG_TRUNCATIONS: u16 = 0x0011;
-    /// Gauge (readiness sub-signal): 1 once boot replay is complete,
-    /// metadata is loaded, no truncation is outstanding (a node holding
-    /// one refuses every AppendEntries, so it is not carrying
-    /// replication), and consensus is established (we are leader, or we
-    /// know the leader). Consumed by operations to drive a real
-    /// `/readyz` instead of a fixed boot timer. 0 until all four hold.
-    pub const RAFT_READY: u16 = 0x0012;
-    /// Counter: WAL continuity rejections repaired — times raft rolled its
-    /// tip back to the index the WAL actually holds (`MSG_WAL_REJECT`).
-    /// Steady state is 0. Non-zero means raft's log had claimed entries the
-    /// WAL never persisted; sustained growth means something upstream is
-    /// repeatedly desynchronising the two.
-    pub const RAFT_WAL_RESYNCS: u16 = 0x0013;
-    /// Counter: appends held because the log was already `MAX_WAL_UNACKED`
-    /// ahead of the local durable index. Non-zero = the WAL is the
-    /// bottleneck and durability backpressure is engaging (healthy under
-    /// load); it is what keeps the log from diverging from the WAL.
-    pub const RAFT_WAL_UNACKED_HOLDS: u16 = 0x0014;
-    /// Counter: AppendEntries refused because the carried `entry_index` was
-    /// not `last_log_index + 1` even though `prev_log_*` matched — i.e. the
-    /// leader shipped a mis-sequenced entry. Refusing turns what would have
-    /// been an unrepairable WAL hole into ordinary Raft log repair.
-    pub const RAFT_AE_NONCONTIGUOUS: u16 = 0x0015;
-    /// Counter: hard Raft metadata persist failures (term/vote/durable
-    /// hint could not be written). Steady state 0. Non-zero means the
-    /// node's stable term/vote store is broken: vote grants and
-    /// election starts are being withheld (they gate on the persist),
-    /// so the node follows and serves but cannot move elections.
-    /// Transient FS-initialising outcomes are not counted.
-    pub const RAFT_META_WRITE_ERRORS: u16 = 0x0016;
-    /// Counter: AppendEntries held (`busy`) because a conflict-repair
-    /// truncation was still unacknowledged by the WAL. Non-zero means
-    /// log repair is waiting on durability, which is the fail-closed
-    /// behaviour; sustained growth means the WAL cannot complete the
-    /// truncation and this node is stuck out of the repair path.
-    pub const RAFT_TRUNCATE_HOLDS: u16 = 0x0017;
-    /// Counter: truncation requests the WAL refused as not durable.
-    /// Steady state 0. Non-zero means the new log tail could not be
-    /// persisted; the old tip is retained and the request is re-sent.
-    pub const RAFT_TRUNCATE_NACKS: u16 = 0x0018;
-    /// Gauge: the provider's name-publication disposition for the
-    /// election-metadata slots. `0` = not probed, `1` =
-    /// `caps::FSYNC_NAME` advertised and each slot's name is fenced
-    /// when it is created, `2` = absent.
-    pub const RAFT_NAME_FENCE: u16 = 0x0019;
-    /// Counter: metadata slot names published without a name fence
-    /// because the provider does not advertise `caps::FSYNC_NAME`. In
-    /// the strict posture this is always 0 — the publication is
-    /// refused instead, so a non-zero value is the auto posture
-    /// reporting what it could not fence.
-    pub const RAFT_NAME_UNFENCED: u16 = 0x001A;
-    /// Counter: AppendEntries answered without a verdict because the
-    /// follower's tail ring held no term for the index the leader named.
-    /// The follower keeps its log and reports its tip; the leader's next
-    /// append past that tip resolves it. Steady state 0; a climbing value
-    /// on a node that just restarted means its WAL replay acks are not
-    /// reaching raft.
-    pub const RAFT_AE_UNVERIFIED: u16 = 0x001B;
-    /// Gauge: why raft holds this node not ready (`RAFT_HOLD_*`), 0 when
-    /// it does not. Served in `GET /why`.
-    pub const RAFT_HOLD_REASON: u16 = 0x001C;
-    /// Gauge: 1 while raft is in its repairing posture (replay lost
-    /// entries; no votes, no campaigns, no reads), else 0.
-    pub const RAFT_REPAIRING: u16 = 0x001D;
-    /// Gauge: entries recovery found missing below the persisted durable
-    /// mark (`durable_hint - replay_high_water`, 0 when replay skipped
-    /// segments it could not count). Stays at the boot value.
-    pub const RAFT_REPLAY_LOST_ENTRIES: u16 = 0x001E;
-
-    // wal (module_id = 0x02)
-    pub const WAL_ENTRIES_WRITTEN: u16 = 0x0001;
-    pub const WAL_BYTES_WRITTEN: u16 = 0x0002;
-    pub const WAL_SEGMENT_SEQ: u16 = 0x0003;
-    /// UpDownCounter: entries written but not yet group-fsynced.
-    pub const WAL_PENDING_DEPTH: u16 = 0x0004;
-    /// Gauge: last FS_OPEN_CREATE return (>=0 = disk file, <0 = answer;
-    /// in-memory fallback diagnostic).
-    pub const WAL_OPEN_RC: u16 = 0x0005;
-    /// Counter: module_step invocations (frozen = not being stepped).
-    pub const WAL_STEPS: u16 = 0x0006;
-    /// Gauge: high-water (current_index) the WAL handed raft in
-    /// MSG_WAL_REPLAY_COMPLETE (0 until emitted). Diagnostic.
-    pub const WAL_REPLAY_HW: u16 = 0x0007;
-    /// Counter: entries re-emitted during boot replay. Diagnostic — lets a
-    /// scraper tell replayed entries apart from fresh appends in
-    /// `entries_written`.
-    pub const WAL_REPLAYED: u16 = 0x0008;
-    /// Gauge: FS_STAT size (bytes) of the FIRST segment opened during replay.
-    /// Diagnostic — distinguishes a physically-truncated on-disk segment from
-    /// a read-back that stops at a cluster boundary.
-    pub const WAL_REPLAY_FSIZE: u16 = 0x0009;
-    /// Counter: entry-request lookups that hit (served a body). Diagnostic.
-    pub const WAL_ENTRYREQ_SERVED: u16 = 0x000A;
-    /// Counter: entry-request lookups that returned NOT_FOUND (below ring /
-    /// disk read failed). Diagnostic for the apply-refetch stall.
-    pub const WAL_ENTRYREQ_NOTFOUND: u16 = 0x000B;
-    /// Counter: durable-write failures (FS_WRITE short/error, FS_FSYNC error,
-    /// or segment open failure). Non-zero means entries went un-acked rather
-    /// than being falsely reported durable.
-    pub const WAL_WRITE_ERRORS: u16 = 0x000C;
-    /// Counter: WAL replay entries rejected because the stored CRC32C did not
-    /// match the recomputed payload checksum (torn / corrupt entry). A torn
-    /// tail stops replay at that point rather than replaying garbage.
-    pub const WAL_CHECKSUM_FAILURES: u16 = 0x000D;
-    /// Counter: WAL log-suffix truncations applied (Raft §5.3 conflict
-    /// repair discarded a divergent uncommitted tail).
-    pub const WAL_TRUNCATIONS: u16 = 0x000E;
-    /// Gauge: live byte grant resolved from the classed WAL input edge.
-    pub const WAL_INPUT_BUDGET_BYTES: u16 = 0x000F;
-    /// Gauge: records persisted by the most recent non-empty input pump.
-    pub const WAL_PUMP_RECORDS: u16 = 0x0010;
-    /// Counter: non-contiguous append indices observed at the WAL input.
-    pub const WAL_CONTINUITY_ERRORS: u16 = 0x0011;
-    /// Counter: records consumed from the input channel that could not be
-    /// staged this step and were STASHED for re-drive rather than dropped.
-    /// Non-zero is healthy backpressure at the WAL; it is what keeps the
-    /// index sequence contiguous. (Dropping them was the cause of the
-    /// continuity faults this counter now prevents.)
-    pub const WAL_STASHED_HOLDS: u16 = 0x0012;
-    /// Gauge: the WAL's own `current_index` — the value continuity is
-    /// compared against. Distinct from `entries_written` (a count, which
-    /// diverges from the index across replay/ephemeral paths).
-    pub const WAL_CURRENT_INDEX: u16 = 0x0013;
-    /// Gauge: index the WAL expected / actually got at the first continuity
-    /// break. The pair IS the diagnosis.
-    pub const WAL_FAULT_EXPECTED: u16 = 0x0014;
-    pub const WAL_FAULT_GOT: u16 = 0x0015;
-    /// Counter: truncation requests refused because the new tail could
-    /// not be made durable. Nothing was published for these: the
-    /// high-water is unchanged and the requester keeps its old tip.
-    pub const WAL_TRUNCATE_FAILURES: u16 = 0x0016;
-    /// Gauge: how the current segment file is being written.
-    /// `0` = dynamically grown because fixed segments were not
-    /// requested, `1` = protected fixed-capacity operation
-    /// (`PREALLOCATE` active), `2` = compatibility fallback — fixed
-    /// segments were requested but the provider has no `PREALLOCATE`,
-    /// so the segment grows dynamically. `2` is the only value where
-    /// the configured mode and the achieved mode differ.
-    pub const WAL_SEGMENT_MODE: u16 = 0x0017;
-    /// Counter: segment admissions refused because `PREALLOCATE`
-    /// reported an allocation or device failure rather than a missing
-    /// opcode. A full disk or a failing device never becomes a
-    /// different segment mode; the segment stays unopened and entries
-    /// go un-acked.
-    pub const WAL_PREALLOCATE_FAILURES: u16 = 0x0018;
-    /// Gauge: the answer of the most recent `PREALLOCATE` refusal
-    /// (negative), or `0` when preallocation has never been refused.
-    /// Pairs with `WAL_SEGMENT_MODE` to say WHY a node is not in
-    /// protected fixed-segment operation.
-    pub const WAL_PREALLOCATE_ERRNO: u16 = 0x0019;
-    /// Gauge: the provider's name-publication disposition. `0` = not
-    /// probed yet, `1` = `caps::FSYNC_NAME` advertised and every
-    /// segment name is fenced, `2` = absent.
-    pub const WAL_NAME_FENCE: u16 = 0x001A;
-    /// Counter: segment names created or retired without a name fence
-    /// because the provider does not advertise `caps::FSYNC_NAME`. In
-    /// the strict posture this is always 0 — the publication is
-    /// refused instead.
-    pub const WAL_NAME_UNFENCED: u16 = 0x001B;
-    /// Counter: compactions whose trim point a retention floor (an
-    /// application's window, or the slowest voter's match) pulled
-    /// below the snapshot index. Rising means the floor, not the
-    /// snapshot cadence, bounds disk.
-    pub const WAL_COMPACT_FLOORED: u16 = 0x001C;
-    /// Gauge: 1 while the WAL is out of disk space (a write or a segment
-    /// preallocation answered `NO_SPACE`), else 0.
-    pub const WAL_NO_SPACE: u16 = 0x001D;
-    /// Gauge: 1 while the disk reserve file is in place, else 0.
-    pub const WAL_RESERVE_PRESENT: u16 = 0x001E;
-    /// Gauge: size in bytes of the reserve in place (0 when absent).
-    pub const WAL_RESERVE_BYTES: u16 = 0x001F;
-    /// Counter: reserve releases (each one a disk-full recovery).
-    pub const WAL_RESERVE_RELEASES: u16 = 0x0020;
-    /// Gauge: retention-floor table slots holding a floor.
-    pub const WAL_FLOOR_SLOTS_USED: u16 = 0x0021;
-    /// Gauge: 1 while the retention-floor table has overflowed (compaction
-    /// retires nothing until it settles), else 0.
-    pub const WAL_FLOOR_OVERFLOW: u16 = 0x0022;
-
-    // replicator (module_id = 0x03)
-    pub const REPL_RPCS_SENT: u16 = 0x0001;
-    pub const REPL_ACKS_RECEIVED: u16 = 0x0002;
-    pub const REPL_NACKS_RECEIVED: u16 = 0x0003;
-    pub const REPL_CATCHUP_SENT: u16 = 0x0004;
-    /// UpDownCounter: AppendEntries RPCs in flight (sent, not yet acked).
-    pub const REPL_INFLIGHT_DEPTH: u16 = 0x0005;
-    /// Counter: failure responses caused by follower WAL backpressure (busy),
-    /// as distinct from log-divergence NACKs. Retire an in-flight RPC without
-    /// rolling next_index back.
-    pub const REPL_BACKPRESSURE: u16 = 0x0006;
-    /// Gauge: consecutive leader steps that replicated nothing because the
-    /// WAL has not answered a tip probe (`last_emitted_index == 0`). 0 in
-    /// steady state INCLUDING an idle leader with nothing to ship; sustained
-    /// non-zero on a leader means it is silently not replicating at all.
-    pub const REPL_TIP_UNRESOLVED: u16 = 0x0007;
-    /// Counter: snapshot-install escalations dropped because the
-    /// `snapshot_request` port is unwired. Non-zero = a follower has fallen
-    /// past this WAL's read-back retention and this graph cannot recover it.
-    pub const REPL_SNAPSHOT_DROPPED: u16 = 0x0008;
-
-    // consensus — commit component (source_id = 0x04)
-    pub const COMMIT_INDEX: u16 = 0x0001;
-    pub const COMMIT_ADVANCES: u16 = 0x0002;
-
-    // durability (module_id = 0x07)
-    pub const SNAP_SNAPSHOTS_TAKEN: u16 = 0x0001;
-    pub const SNAP_CHUNKS_IMPORTED: u16 = 0x0002;
-    pub const SNAP_TRIGGERS_DEFERRED: u16 = 0x0003;
-    /// Counter: snapshot body bytes durably written to disk.
-    pub const SNAP_BYTES_WRITTEN: u16 = 0x0004;
-    /// Counter: durable-install failures (short write / fsync error) — the
-    /// install signal was withheld so consensus never trusts a torn body.
-    pub const SNAP_INSTALL_FAILURES: u16 = 0x0005;
-    /// Counter: complete app-snapshot bodies received from the state
-    /// machine.
-    pub const SNAP_APP_BODIES_RECEIVED: u16 = 0x0006;
-    /// Counter: app-snapshot captures that timed out with no body — the
-    /// app refused (capacity denial) or is wedged; either way the WAL
-    /// cannot compact until a capture completes.
-    pub const SNAP_APP_CAPTURES_TIMED_OUT: u16 = 0x0007;
-    /// Gauge: the provider's name-publication disposition for snapshot
-    /// artefacts and pointer slots. `0` = not probed, `1` =
-    /// `caps::FSYNC_NAME` advertised, `2` = absent.
-    pub const SNAP_NAME_FENCE: u16 = 0x0008;
-    /// Counter: snapshot names published or retired without a name
-    /// fence. Non-zero means a recovery root's discoverability rests
-    /// on the provider's own flushing policy; the strict posture
-    /// refuses the publication instead and leaves this at 0.
-    pub const SNAP_NAME_UNFENCED: u16 = 0x0009;
-    /// Gauge: boot refused this replica's snapshot pointer
-    /// (`snapshot::PTR_REFUSED_*`: 1 another build's record, 2 both slots
-    /// damaged, 3 a legacy flat pointer only); boot holds while non-zero.
-    pub const SNAP_PTR_REFUSED: u16 = 0x000A;
-    /// Gauge: body bytes of the last local snapshot made durable (0 until
-    /// one is). The disk reserve is sized from it.
-    pub const SNAP_LAST_BYTES: u16 = 0x000B;
-
-    // consensus — apply component (source_id = 0x06)
-    pub const APPLY_ENTRIES_APPLIED: u16 = 0x0001;
-    pub const APPLY_DEDUP_DROPS: u16 = 0x0002;
-    /// UpDownCounter: committed entries queued, not yet delivered.
-    pub const APPLY_QUEUE_DEPTH: u16 = 0x0003;
-    /// Counter: committed entries refetched from the WAL after the lossy
-    /// `log_observe` fan-out dropped the body under overdrive (apply-side
-    /// gap recovery). Non-zero means the observer stream gapped but apply
-    /// stayed lossless by reading the durable entry back from the WAL.
-    pub const APPLY_REFETCHED: u16 = 0x0004;
-    /// Gauge (readiness sub-signal): 1 when the apply cursor has caught up to
-    /// the committed horizon (`apply_index >= commit_horizon`). Consumed by
-    /// the operations module's real `/readyz`.
-    pub const APPLY_CAUGHT_UP: u16 = 0x0005;
-    /// Counter: pending committed entries evicted from the body buffer before
-    /// they could be applied (overdrive backpressure surfaced as a drop).
-    pub const APPLY_ENTRIES_EVICTED: u16 = 0x0006;
-    /// Counter: refetch read-back slots evicted before consumption.
-    pub const APPLY_READS_EVICTED: u16 = 0x0007;
-    /// Counter: apply passes that ended holding a committed entry one of
-    /// its destinations refused (client ack, admin seam, or the
-    /// per-entry stream). NOT a loss count — the entry keeps its buffer
-    /// slot and is re-offered on the next step, and `apply_index` is
-    /// deliberately frozen behind it. A value climbing steadily means a
-    /// consumer has stopped draining; `APPLY_CAUGHT_UP` will read 0 for
-    /// the same reason.
-    pub const APPLY_DELIVERY_STALLS: u16 = 0x0008;
-
-    // the http component (module_id = 0x18)
-    pub const HTTP_CORRELATIONS_INFLIGHT: u16 = 0x0001;
-    pub const HTTP_INDICES_INFLIGHT: u16 = 0x0002;
-    pub const HTTP_INFLIGHT_HIGH_WATER: u16 = 0x0003;
-    pub const HTTP_PROPOSAL_TIMEOUTS: u16 = 0x0004;
-    pub const HTTP_COMMIT_TIMEOUTS: u16 = 0x0005;
-    pub const HTTP_ASSIGNMENTS_UNMATCHED: u16 = 0x0006;
-    pub const HTTP_ASSIGNMENTS_NO_SLOT: u16 = 0x0007;
-    pub const HTTP_APPLIES_UNMATCHED: u16 = 0x0008;
-    pub const HTTP_REJECTIONS: u16 = 0x0009;
-    pub const HTTP_QUEUE_UNAVAILABLE: u16 = 0x000A;
-    pub const HTTP_COMMITTED: u16 = 0x000B;
-    pub const HTTP_REQUESTS: u16 = 0x000C;
-    pub const HTTP_REQUESTS_404: u16 = 0x000D;
-    pub const HTTP_RESPONSES_DROPPED: u16 = 0x000E;
-    pub const HTTP_ADMIN_DROPPED: u16 = 0x000F;
-
-    // the gateway's throttle (module_id = 0x0A)
-    pub const THROTTLE_ADMITTED: u16 = 0x0001;
-    pub const THROTTLE_REJECTED: u16 = 0x0002;
-
-    // the gateway's surface (module_id = 0x0D)
-    /// Counter: responses dropped because the retry slot still held one.
-    pub const SURFACE_RESPONSES_DROPPED: u16 = 0x0001;
-    /// Counter: replies to `client_requests` producers that read none,
-    /// discarded.
-    pub const SURFACE_CLIENT_REPLIES_DISCARDED: u16 = 0x0002;
-
-    // admission (module_id = 0x0B)
-    /// UpDownCounter: remaining entry-credit pool.
-    pub const FLOW_ENTRY_CREDITS: u16 = 0x0001;
-    /// UpDownCounter: remaining byte-credit pool.
-    pub const FLOW_BYTE_CREDITS: u16 = 0x0002;
-
-    // peer_router (module_id = 0x0E)
-    /// UpDownCounter: open peer connections.
-    pub const PEER_CONNECTIONS_OPEN: u16 = 0x0001;
-    /// Counter: total data bytes received from the network.
-    pub const PEER_BYTES_IN: u16 = 0x0002;
-    /// Counter: total data bytes sent to the network.
-    pub const PEER_BYTES_OUT: u16 = 0x0003;
-    /// Counter: frames the router dropped (oversize chunk / route
-    /// frame / undeliverable response).
-    pub const PEER_FRAMES_DROPPED: u16 = 0x0004;
-    /// Counter: outbound peer writes `net_out` refused and retried. A
-    /// rising count means the peer net edge is undersized for the
-    /// traffic; nothing was lost.
-    pub const PEER_TX_REFUSED: u16 = 0x0005;
-    /// Counter: client chunks the `cleartext` consumer refused and the
-    /// router retained (see `peer_router::client_stash`). A refusal
-    /// used as a drop corrupts that connection's protocol stream for
-    /// good — the codec parses a continuous byte stream — so the chunk
-    /// is held and inbound draining pauses until it lands. Steady
-    /// state 0; a climbing value means the codec's input edge is too
-    /// small for the connection count.
-    pub const PEER_CLIENT_REFUSED: u16 = 0x0006;
-
-    // operations (module_id = 0x15) — the aggregator's self-metrics.
-    pub const TELE_MESSAGES_INGESTED: u16 = 0x0001;
-    pub const TELE_TYPED_SAMPLES: u16 = 0x0002;
-    pub const TELE_METRIC_SLOTS_USED: u16 = 0x0003;
-    /// Counter: metric-table slots evicted (oldest-write LRU) because the
-    /// fixed table filled. Non-zero means the table is undersized for the
-    /// live metric cardinality — surfaces silent loss before it bites.
-    pub const TELE_METRICS_EVICTED: u16 = 0x0004;
-    /// Counter: export records dropped this scrape because the ~8 KiB channel
-    /// ring budget was hit (table tail or per-module step histograms). Makes
-    /// export truncation observable instead of silent.
-    pub const TELE_RECORDS_DROPPED: u16 = 0x0005;
-
-    // nvme_bench (module_id = 0x16) — L0 NVMe floor bench.
-    pub const NVBENCH_PHASE: u16 = 0x0001;
-    pub const NVBENCH_BYTES_WRITTEN: u16 = 0x0002;
-    pub const NVBENCH_SEQ_KBPS: u16 = 0x0003;
-    pub const NVBENCH_RAND_KBPS: u16 = 0x0004;
-    pub const NVBENCH_FSYNCS: u16 = 0x0005;
-    pub const NVBENCH_STEPS: u16 = 0x0006;
-    pub const NVBENCH_OPEN_RC: u16 = 0x0007;
-    pub const NVBENCH_OPEN_RETRIES: u16 = 0x0008;
-    pub const NVBENCH_VERIFY_FAIL: u16 = 0x0009;
-    /// Counter: failed FS_WRITE/FS_SEEK/FS_FSYNC ops (short write, answer).
-    /// Non-zero invalidates the throughput figures for the run.
-    pub const NVBENCH_IO_ERRORS: u16 = 0x000A;
-    /// Gauge: 0 = synchronous QD1 tier, 1 = pipelined async-fence tier.
-    pub const NVBENCH_IO_MODE: u16 = 0x000B;
-    /// Counter: durability fences opened (`FS_FSYNC_SUBMIT`).
-    pub const NVBENCH_FENCES_SUBMITTED: u16 = 0x000C;
-    /// Counter: durability fences reaped durable (`FS_FSYNC_POLL` == 0).
-    pub const NVBENCH_FENCES_DONE: u16 = 0x000D;
-    /// Gauge: fences currently in flight. Sitting below the configured
-    /// depth with no backpressure means the bench, not the device, is
-    /// the limiter.
-    pub const NVBENCH_FENCES_OUTSTANDING: u16 = 0x000E;
-    /// Counter: `FS_WRITE_ASYNC` backpressure events (answer::RETRY or short).
-    pub const NVBENCH_WRITE_AGAIN: u16 = 0x000F;
-    /// Counter: `FS_FSYNC_SUBMIT` backpressure events (answer::RETRY).
-    pub const NVBENCH_FENCE_AGAIN: u16 = 0x0010;
-
-    // consensus_bench (module_id = 0x17) — L2 consensus load injector.
-    pub const CBENCH_PHASE: u16 = 0x0001;
-    pub const CBENCH_PROPOSALS_SENT: u16 = 0x0002;
-    pub const CBENCH_BLOCKED: u16 = 0x0003;
-
-    // timing (source_id = 0x19) — deterministic replicated timing, emitted
-    // by the deadline-enabled consumer module (the session directory).
-    /// Gauge: committed PRG logical time (ms since epoch).
-    pub const TIMING_LOGICAL_TIME_MS: u16 = 0x0001;
-    /// Gauge: disciplined wall time minus logical time on the leader
-    /// (staleness / lateness signal). 0 on followers.
-    pub const TIMING_LOGICAL_LAG_MS: u16 = 0x0002;
-    /// Counter: committed TimeAdvance entries applied.
-    pub const TIMING_ADVANCE_TOTAL: u16 = 0x0003;
-    /// Counter: committed TimeDrain entries applied.
-    pub const TIMING_DRAIN_TOTAL: u16 = 0x0004;
-    /// Gauge: live deadlines in the index.
-    pub const TIMING_DEADLINES_ACTIVE: u16 = 0x0005;
-    /// Gauge: due-but-undelivered backlog (drain depth).
-    pub const TIMING_DUE_DEPTH: u16 = 0x0006;
-    /// Counter: due handlers that performed their domain transition.
-    pub const TIMING_FIRED_TOTAL: u16 = 0x0007;
-    /// Counter: due handlers that were deterministic no-ops
-    /// (generation mismatch / object gone).
-    pub const TIMING_NOOP_TOTAL: u16 = 0x0008;
-    /// Gauge: why time production is paused on this node
-    /// (`TIMING_PAUSE_*`), 0 = producing / not applicable.
-    pub const TIMING_PAUSE_REASON: u16 = 0x0009;
-}
-
 /// `RAFT_HOLD_REASON` gauge values.
 pub const RAFT_HOLD_NONE: u8 = 0;
 /// Raft refused to boot on its metadata: a slot written by another
@@ -2482,164 +1597,6 @@ pub const TIMING_PAUSE_NOT_LEADER: u8 = 1;
 pub const TIMING_PAUSE_CLOCK_ALARM: u8 = 2;
 pub const TIMING_PAUSE_DRAIN_BACKLOG: u8 = 3;
 pub const TIMING_PAUSE_IDLE: u8 = 4;
-
-/// Fixed-bucket histograms.
-///
-/// Each histogram occupies a contiguous per-module `metric_id` range
-/// starting at [`hist::HIST_BASE`]: bucket `i` is emitted as a
-/// `METRIC_KIND_HISTOGRAM` sample at `metric_id = HIST_BASE + i`,
-/// `value = cumulative count in that bucket` (monotone high-water).
-/// There are `bounds.len() + 1` buckets — the final one is the implicit
-/// `+Inf` overflow bucket, so saturation of the top bucket is itself a
-/// signal. Bounds are stored in the producer's native sampling unit
-/// (µs or ms) so classification stays integer-only in `no_std`.
-pub mod hist {
-    /// First `metric_id` of any histogram bucket range. Chosen above the
-    /// scalar `metric_ids` space so the two never collide within a module.
-    pub const HIST_BASE: u16 = 0x1000;
-
-    /// First `metric_id` for the operations module's PER-MODULE kernel step-timing
-    /// histogram. Each scheduler module's 8 step buckets are
-    /// emitted under `module_id = SOURCE_ID_TELEMETRY`,
-    /// `partition_id = scheduler_module_idx`, `metric_id = STEP_PERMOD_BASE + i`
-    /// — distinct from the global step histogram (which uses HIST_BASE,
-    /// partition 0) so the two never collide.
-    pub const STEP_PERMOD_BASE: u16 = 0x1100;
-
-    /// `clustor.wal.fsync_latency_ms` — inclusive upper bounds, microseconds.
-    pub const FSYNC_LATENCY_US: [u64; 15] = [
-        250, 500, 1_000, 2_000, 4_000, 6_000, 8_000, 10_000, 15_000, 20_000, 30_000, 40_000,
-        60_000, 80_000, 100_000,
-    ];
-    /// `clustor.raft.commit_latency_ms` — inclusive upper bounds, microseconds.
-    pub const COMMIT_LATENCY_US: [u64; 14] = [
-        500, 1_000, 2_000, 4_000, 6_000, 8_000, 10_000, 15_000, 20_000, 30_000, 40_000, 60_000,
-        80_000, 100_000,
-    ];
-    /// `clustor.flow.apply_batch_latency_ms` — inclusive upper bounds, microseconds.
-    pub const APPLY_BATCH_US: [u64; 8] = [250, 500, 1_000, 2_000, 4_000, 6_000, 8_000, 10_000];
-    /// `clustor.snapshot.transfer_seconds` — inclusive upper bounds, milliseconds.
-    pub const SNAPSHOT_MS: [u64; 9] = [
-        1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000,
-    ];
-
-    // ── Kernel-ring (METRIC_HISTOGRAM_16) ladders ──────────────────────
-    //
-    // The fluxor ring's 16-bucket kind takes EXACTLY 15 declared bounds.
-    // `FSYNC_LATENCY_US` already has 15, so the fsync histogram rides both
-    // wires off one ladder; the commit, apply and snapshot ladders above
-    // have 14, 8 and 9. Padding those to 15 would declare resolution that
-    // does not exist, and widening them would shift the binary /metrics
-    // bucket ranges that recorded baselines pin — so those three carry
-    // their OWN ring ladders and their own accumulators, and the classify
-    // sites bucket twice, once per wire, at commit/apply/snapshot event
-    // rates where the extra scan is noise. Each ring ladder deliberately
-    // reaches further than its channel counterpart: commit adds a 200 ms top
-    // bound, apply the fsync tail above its 10 ms ceiling, snapshot a
-    // sub-second low end and a 4096 s top (the u32-µs blob ceiling).
-
-    /// `commit_latency_us` on the kernel ring — 15 bounds, µs.
-    pub const COMMIT_LATENCY_RING_US: [u64; 15] = [
-        500, 1_000, 2_000, 4_000, 6_000, 8_000, 10_000, 15_000, 20_000, 30_000, 40_000, 60_000,
-        80_000, 100_000, 200_000,
-    ];
-    /// `apply_batch_us` on the kernel ring — 15 bounds, µs.
-    pub const APPLY_BATCH_RING_US: [u64; 15] = [
-        250, 500, 1_000, 2_000, 4_000, 6_000, 8_000, 10_000, 15_000, 20_000, 30_000, 40_000,
-        60_000, 80_000, 100_000,
-    ];
-    /// `snapshot_transfer_us` on the kernel ring — 15 bounds, µs.
-    pub const SNAPSHOT_RING_US: [u64; 15] = [
-        250_000,
-        500_000,
-        1_000_000,
-        2_000_000,
-        4_000_000,
-        8_000_000,
-        16_000_000,
-        32_000_000,
-        64_000_000,
-        128_000_000,
-        256_000_000,
-        512_000_000,
-        1_024_000_000,
-        2_048_000_000,
-        4_096_000_000,
-    ];
-
-    /// Per-component step-time histogram (fluxor-modules.md §8 rule 8)
-    /// — inclusive upper bounds, microseconds. Mirrors the kernel
-    /// scheduler's per-module step bucket edges (`<2, <4, <8, <16,
-    /// <32, <64, <256 µs, +Inf` expressed as inclusive integer-µs
-    /// bounds) so component and module histograms compare directly.
-    pub const COMP_STEP_US: [u64; 7] = [1, 3, 7, 15, 31, 63, 255];
-
-    /// First `metric_id` of the per-component step histogram range.
-    /// Bucket i is emitted at `COMP_STEP_BASE + i` under
-    /// `module_id = SOURCE_ID_<component>` — distinct from HIST_BASE
-    /// (module-scalar histograms) and STEP_PERMOD_BASE (kernel
-    /// per-slot step histograms) so the three never collide.
-    pub const COMP_STEP_BASE: u16 = 0x1200;
-
-    /// Classify `v` (same unit as `bounds`) into a bucket index in
-    /// `0..=bounds.len()`. The returned index is the first bound `v`
-    /// is `<=`; `bounds.len()` is the `+Inf` overflow bucket.
-    #[inline]
-    #[must_use]
-    pub fn bucket(bounds: &[u64], v: u64) -> usize {
-        let mut i = 0usize;
-        while i < bounds.len() {
-            if v <= bounds[i] {
-                return i;
-            }
-            i += 1;
-        }
-        bounds.len()
-    }
-}
-
-/// `/metrics` export payload (operations → the http component → `GET /metrics`).
-///
-/// Layout: `[magic:u8=0xC7][version:u8=1][record_count:u16 LE]` followed by
-/// `record_count` 14-byte records, each identical to the
-/// [`MSG_METRIC_SAMPLE`] body (`encode_metric_sample`): `module_id:u8`,
-/// `partition_id:u16 LE`, `metric_id:u16 LE`, `kind:u8`, `value:i64 LE`.
-/// A scraper iterates fixed-width records with no per-module parser.
-pub const METRICS_EXPORT_MAGIC: u8 = 0xC7;
-pub const METRICS_EXPORT_VERSION: u8 = 1;
-pub const METRICS_EXPORT_HDR: usize = 4;
-pub const METRICS_RECORD_LEN: usize = METRIC_SAMPLE_LEN;
-
-/// `MSG_METRIC_SAMPLE` payload size (14 bytes).
-pub const METRIC_SAMPLE_LEN: usize = 14;
-
-#[inline]
-pub fn encode_metric_sample(
-    buf: &mut [u8; METRIC_SAMPLE_LEN],
-    module_id: u8,
-    partition_id: u16,
-    metric_id: u16,
-    kind: u8,
-    value: i64,
-) {
-    Writer::new(buf)
-        .u8(module_id)
-        .u16(partition_id)
-        .u16(metric_id)
-        .u8(kind)
-        .i64(value);
-}
-
-#[inline]
-pub fn decode_metric_sample(buf: &[u8]) -> Option<(u8, u16, u16, u8, i64)> {
-    let mut r = Reader::new(buf, METRIC_SAMPLE_LEN)?;
-    let module_id = r.u8();
-    let partition_id = r.u16();
-    let metric_id = r.u16();
-    let kind = r.u8();
-    let value = r.i64();
-    Some((module_id, partition_id, metric_id, kind, value))
-}
 
 // Session directory (fluxor / — the replicated session-registry
 // consumer in `modules/app/session_directory/`).
@@ -2727,28 +1684,20 @@ pub const MSG_RS_REPLY: u8 = 0x9F;
 // same shape (reason 3: a malformed command). (`directory_scope.rs` holds
 // the tier rule and its reasons.)
 pub const MSG_DIR_OUT_OF_SCOPE: u8 = 0xA0;
+// `MSG_DIR_NOT_LEADER`: `[request_id:u64 LE][request msg id:u8]
+// [leader:u8]` — consensus refused the request's proposal `NOT_LEADER`, so
+// it was never appended and will never be answered here. `leader` is the
+// replica id the refusing node believes leads, `0xFF` for none known; the
+// requester sends the same request (same request id, same bytes) to that
+// replica's directory, or retries here once a leader is elected. Sent only
+// for a request taken on `requests`; an anchor verb's refusal stays a
+// reply timeout.
+pub const MSG_DIR_NOT_LEADER: u8 = 0x8F;
+/// `MSG_DIR_NOT_LEADER` payload size.
+pub const DIR_NOT_LEADER_LEN: usize = 10;
 
 // Routing
 pub const MSG_PLACEMENT_UPDATE: u8 = 0x80;
-
-// ── Shard map ────────────────────────────────────────────────────────────────
-//
-// Which Partition Raft Group owns a virtual shard. The control plane
-// owns this mapping; `partition_router` consumes it.
-//
-// The map is a MODULO BASELINE plus SPARSE OVERRIDES, not a dense table. A
-// dense `VIRTUAL_SHARDS`-entry array is 512 KiB, which no module can hold
-// and no channel should carry; and at steady state the baseline is what
-// every shard uses anyway. An override exists only for a shard the control
-// plane has deliberately placed somewhere other than its baseline — which is
-// exactly what a migration produces, a bounded batch at a time (: a
-// migration moves a named shard list, not the whole space).
-//
-// The override table is what makes a MIGRATION cheap. A RESIZE is cheap
-// because of the baseline: `baseline_prg` is a jump consistent hash, so
-// growing the PRG count from N to N+1 moves exactly the 1/(N+1) of shards
-// that land on the new PRG and nothing else, and shrinking moves only the
-// departing PRG's shards. No dense map is needed for either.
 
 /// Shard-map update. Payload:
 ///   `[epoch:u64 LE][count:u16 LE]` then `count` × `[shard:u32 LE][prg:u16 LE]`.
@@ -2757,104 +1706,6 @@ pub const MSG_PLACEMENT_UPDATE: u8 = 0x80;
 /// overriding the modulo baseline. `prg == SHARD_OVERRIDE_CLEAR`
 /// removes the override and returns the shard to its baseline.
 pub const MSG_SHARD_MAP_UPDATE: u8 = 0x81;
-
-/// Header length of a [`MSG_SHARD_MAP_UPDATE`] payload.
-/// Largest override set a consumer is required to hold, and therefore
-/// the largest batch one migration may move.
-///
-/// The wire contract states it because the PRODUCER must not emit a map
-/// bigger than every consumer can apply: a consumer that dropped the
-/// tail would resolve those shards to their baseline owner while other
-/// nodes used the override, which is split ownership. Quantum's
-/// `edge_routing_core::MAX_SHARD_OVERRIDES` is sized to match.
-pub const SHARD_MAP_MAX_ENTRIES: usize = 256;
-
-pub const SHARD_MAP_HDR: usize = 10;
-/// Bytes per shard-map entry.
-pub const SHARD_MAP_ENTRY: usize = 6;
-/// `prg` value that clears an override rather than setting one.
-/// `0xFFFF` is already wire-reserved as "never a real partition id".
-pub const SHARD_OVERRIDE_CLEAR: u16 = 0xFFFF;
-
-// ── Migration state machine ──────────────────────────────────────────────────
-//
-// One executable, durable state machine covers every elastic operation:
-// shard move, PRG activation, node add, node drain, replica move.
-//
-//   PLANNED -> PROVISIONING -> COPYING -> CATCHING_UP -> FENCED
-//           -> ACTIVE -> RETIRING -> DONE
-//                     \
-//                      -> ABORTED   (only before FENCED)
-//
-// The phase is written to the durable record BEFORE the work of that
-// phase begins (MIG-DURABLE), so a controller crash resumes by reading
-// the phase and re-running it — which every phase must tolerate
-// (MIG-IDEMPOTENT). FENCED is the point of no return (MIG-ONEWAY):
-// before it, abort restores the old map at the old epoch; after it, the
-// target has begun accepting and only roll-forward is safe.
-
-pub const MIG_PLANNED: u8 = 0;
-pub const MIG_PROVISIONING: u8 = 1;
-pub const MIG_COPYING: u8 = 2;
-pub const MIG_CATCHING_UP: u8 = 3;
-pub const MIG_FENCED: u8 = 4;
-pub const MIG_ACTIVE: u8 = 5;
-pub const MIG_RETIRING: u8 = 6;
-pub const MIG_DONE: u8 = 7;
-pub const MIG_ABORTED: u8 = 8;
-
-/// True when `phase` is past the point of no return. Abort is refused
-/// from here on: the target has begun accepting at the new epoch, so
-/// restoring the old placement would give two groups the same shards.
-#[inline]
-pub fn mig_is_committed(phase: u8) -> bool {
-    matches!(phase, MIG_FENCED | MIG_ACTIVE | MIG_RETIRING | MIG_DONE)
-}
-
-/// True when `phase` is terminal — no further transition is legal.
-#[inline]
-pub fn mig_is_terminal(phase: u8) -> bool {
-    matches!(phase, MIG_DONE | MIG_ABORTED)
-}
-
-/// The phase that follows `phase` on the success path, or `None` at a
-/// terminal phase.
-#[inline]
-pub fn mig_next(phase: u8) -> Option<u8> {
-    match phase {
-        MIG_PLANNED => Some(MIG_PROVISIONING),
-        MIG_PROVISIONING => Some(MIG_COPYING),
-        MIG_COPYING => Some(MIG_CATCHING_UP),
-        MIG_CATCHING_UP => Some(MIG_FENCED),
-        MIG_FENCED => Some(MIG_ACTIVE),
-        MIG_ACTIVE => Some(MIG_RETIRING),
-        MIG_RETIRING => Some(MIG_DONE),
-        _ => None,
-    }
-}
-
-/// Whether `from -> to` is a legal transition.
-///
-/// Advancing one step on the success path is legal; so is aborting, but
-/// only from a phase that has not yet fenced. Everything else — a skip,
-/// a rewind, a move out of a terminal phase — is refused, so a
-/// controller bug cannot walk a migration into a state its invariants
-/// were never checked against.
-#[inline]
-pub fn mig_transition_ok(from: u8, to: u8) -> bool {
-    if mig_is_terminal(from) {
-        return false;
-    }
-    if to == MIG_ABORTED {
-        return !mig_is_committed(from);
-    }
-    mig_next(from) == Some(to)
-}
-
-/// Migration record payload:
-///   `[migration_id:u64 LE][phase:u8][source_prg:u16 LE][target_prg:u16 LE]`
-///   `[epoch:u64 LE][shard_count:u16 LE][deadline_ms:u64 LE]`
-pub const MIGRATION_RECORD_LEN: usize = 35;
 
 /// Activate a hosted Raft group at runtime — the WORK of a migration's
 /// PROVISIONING phase. Body: `[partition_id:u16
@@ -2907,6 +1758,39 @@ pub const EPOCH_CMD_MAGIC: [u8; 2] = *b"RE";
 /// Body length of a routing-epoch record (magic + epoch).
 pub const EPOCH_RECORD_LEN: usize = 2 + 4;
 
+/// `session_directory`'s token-check log barrier: an entry of this prefix
+/// alone, changing no state. Its commit orders the check after every
+/// command committed before the check arrived (raft appends it behind
+/// them all), so a replica whose applied state has reached it answers as
+/// the group's committed state then stood, never from a lagging view.
+pub const CK_CMD_MAGIC: [u8; 2] = *b"CK";
+
+/// Two-byte prefix on every replicated `session_directory` registry
+/// command, so registry entries are unambiguous in the shared raft log
+/// (admin ops, client KV commands and consumers share the same entry
+/// stream: an opcode byte alone is not a namespace). One per namespace:
+/// sessions.
+pub const SR_CMD_MAGIC: [u8; 2] = *b"SR";
+/// The transport namespace's prefix (`transport_registry.rs`).
+pub const TR_CMD_MAGIC: [u8; 2] = *b"TR";
+/// The VIP namespace's prefix (`vip_registry.rs`).
+pub const VB_CMD_MAGIC: [u8; 2] = *b"VB";
+/// The failover-operation namespace's prefix (`failover_registry.rs`).
+pub const FO_CMD_MAGIC: [u8; 2] = *b"FO";
+/// The global tier's prefix (`region_registry.rs`).
+pub const RG_CMD_MAGIC: [u8; 2] = *b"RG";
+/// The operation store's prefix (`operation_registry.rs`).
+pub const OP_CMD_MAGIC: [u8; 2] = *b"OP";
+/// The attachment boundaries' prefix (`attachment_registry.rs`).
+pub const AT_CMD_MAGIC: [u8; 2] = *b"AT";
+/// The reservations' prefix (`reservation_registry.rs`).
+pub const RS_CMD_MAGIC: [u8; 2] = *b"RS";
+
+/// Prefix of a keyed proposal body: `[IDK1][proposer_id:u64][seq:u64]`
+/// then the command. Written by `proposer_core.rs`, judged by
+/// `dedup_core.rs` in the state machine that applies it.
+pub const IDEMPOTENCY_CMD_MAGIC: [u8; 4] = *b"IDK1";
+
 /// Body length of a routing-epoch record that also carries the PRG
 /// topology: `[RE][epoch:u32][prg_count:u16]`.
 ///
@@ -2944,99 +1828,6 @@ pub fn is_epoch_record(buf: &[u8]) -> bool {
 
 /// Envelope carrying a migration record.
 pub const MSG_MIGRATION_RECORD: u8 = 0x82;
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per wire field; the record is a flat struct"
-)]
-#[inline]
-pub fn encode_migration_record(
-    buf: &mut [u8; MIGRATION_RECORD_LEN],
-    migration_id: u64,
-    phase: u8,
-    source_prg: u16,
-    target_prg: u16,
-    epoch: u64,
-    shard_count: u16,
-    deadline_ms: u64,
-    base_shard: u32,
-) {
-    Writer::new(buf)
-        .u64(migration_id)
-        .u8(phase)
-        .u16(source_prg)
-        .u16(target_prg)
-        .u64(epoch)
-        .u16(shard_count)
-        .u64(deadline_ms)
-        .u32(base_shard);
-}
-
-/// Returns `(migration_id, phase, source_prg, target_prg, epoch,
-/// shard_count, deadline_ms, base_shard)`.
-#[inline]
-#[expect(
-    clippy::type_complexity,
-    reason = "one element per wire field; a struct here would be a second \
-              definition of the record layout, which is how this header \
-              acquired six drifting copies"
-)]
-pub fn decode_migration_record(buf: &[u8]) -> Option<(u64, u8, u16, u16, u64, u16, u64, u32)> {
-    let mut r = Reader::new(buf, MIGRATION_RECORD_LEN)?;
-    let migration_id = r.u64();
-    let phase = r.u8();
-    let source_prg = r.u16();
-    let target_prg = r.u16();
-    let epoch = r.u64();
-    let shard_count = r.u16();
-    let deadline_ms = r.u64();
-    let base_shard = r.u32();
-    Some((
-        migration_id,
-        phase,
-        source_prg,
-        target_prg,
-        epoch,
-        shard_count,
-        deadline_ms,
-        base_shard,
-    ))
-}
-
-/// Encode a shard-map update header. Returns bytes written.
-#[inline]
-pub fn encode_shard_map_header(buf: &mut [u8], epoch: u64, count: u16) -> usize {
-    if buf.len() < SHARD_MAP_HDR {
-        return 0;
-    }
-    Writer::new(buf).u64(epoch).u16(count);
-    SHARD_MAP_HDR
-}
-
-/// Decode a shard-map update header into `(epoch, count)`.
-#[inline]
-pub fn decode_shard_map_header(buf: &[u8]) -> Option<(u64, u16)> {
-    let mut r = Reader::new(buf, SHARD_MAP_HDR)?;
-    Some((r.u64(), r.u16()))
-}
-
-/// Write one `(shard, prg)` entry at `buf`. Returns bytes written.
-#[inline]
-pub fn encode_shard_map_entry(buf: &mut [u8], shard: u32, prg: u16) -> usize {
-    if buf.len() < SHARD_MAP_ENTRY {
-        return 0;
-    }
-    Writer::new(buf).u32(shard).u16(prg);
-    SHARD_MAP_ENTRY
-}
-
-/// Read the `i`-th `(shard, prg)` entry of a shard-map payload.
-#[inline]
-pub fn decode_shard_map_entry(buf: &[u8], i: usize) -> Option<(u32, u16)> {
-    let off = SHARD_MAP_HDR + i * SHARD_MAP_ENTRY;
-    let mut r = Reader::new(buf.get(off..)?, SHARD_MAP_ENTRY)?;
-    Some((r.u32(), r.u16()))
-}
 
 /// `control_plane` → any downstream session-bearing consumer: a kpg's
 /// placement has changed, and a session bound to that kpg should
@@ -3082,6 +1873,10 @@ pub const MSG_PLACEMENT_EPOCH_EVENT: u8 = 0xD5;
 /// closed until a whole republish period passes with no floor going
 /// unrecorded. No floor ever expires: expiring a slow consumer's floor
 /// would retire entries it still reads.
+///
+/// `consensus` sends the same message on `compact_before`, with its own
+/// partition as the kpg: the slowest voter's match index while it leads,
+/// `u64::MAX` when it stops. The partition envelope is on every frame.
 pub const MSG_COMPACTION_FLOOR: u8 = 0xE1;
 
 /// Envelope header size (1 byte type + 2 bytes length).
@@ -3230,6 +2025,26 @@ pub fn decode_committed_entry_hdr(buf: &[u8]) -> Option<(u16, u64, u64)> {
 pub fn decode_term_index(buf: &[u8]) -> Option<(u64, u64)> {
     let mut r = Reader::new(buf, 16)?;
     Some((r.u64(), r.u64()))
+}
+
+// ── Cluster epoch ──────────────────────────────────────────────────────────
+//
+// Every frame one replica of a group sends another, on `rpc` and `peer_tx`,
+// ends with the sender's cluster epoch. A forced reconfiguration
+// (`clustor force-group`) opens a new one, and a frame of another epoch is
+// dropped whole: a member of the old group that comes back can neither
+// vote in the new one, nor be counted by it, nor have its log repaired
+// into it.
+
+/// The epoch at the end of a peer frame's payload.
+pub const RPC_EPOCH_LEN: usize = 4;
+
+/// Split a peer frame's payload into what it carries and its sender's
+/// cluster epoch, or `None` when it is too short to hold one.
+pub fn split_rpc_epoch(payload: &[u8]) -> Option<(usize, u32)> {
+    let at = payload.len().checked_sub(RPC_EPOCH_LEN)?;
+    let e = payload.get(at..)?;
+    Some((at, u32::from_le_bytes([e[0], e[1], e[2], e[3]])))
 }
 
 // ── Extended AppendEntries envelope ────────────────────────────────────────
@@ -3491,6 +2306,22 @@ pub fn decode_credits(buf: &[u8]) -> Option<(i32, i32)> {
     Some((r.i32(), r.i32()))
 }
 
+/// Encode a LagSignal payload: the worst replication lag and the
+/// durability lag, in entries.
+#[inline]
+pub fn encode_lag_signal(buf: &mut [u8; LAG_SIGNAL_LEN], replication: u32, durability: u32) {
+    Writer::new(buf).u32(replication).u32(durability);
+}
+
+/// Decode a LagSignal payload as `(replication, durability)`, or `None` on
+/// a short frame.
+#[inline]
+pub fn decode_lag_signal(buf: &[u8]) -> Option<(u32, u32)> {
+    let mut r = Reader::new(buf, LAG_SIGNAL_LEN)?;
+    Some((r.u32(), r.u32()))
+}
+
+pub const LAG_SIGNAL_LEN: usize = 8;
 pub const THROTTLE_REFILL_LEN: usize = 16;
 
 #[inline]
@@ -3611,62 +2442,6 @@ pub fn decode_tagged_proposal(buf: &[u8]) -> Option<(u64, usize)> {
 // while the partition count changes, which is the whole point — growing
 // the partition count moves shards between partitions instead of
 // rehashing every key.
-
-/// Size of the virtual-shard space. Fixed for the life of a cluster:
-/// changing it rehashes every key and is a full-cluster migration, not an
-/// operation. Sized so that a cluster of thousands of partitions still
-/// gets tens of shards per partition, keeping the smallest possible load
-/// movement small.
-pub const VIRTUAL_SHARDS: u32 = 1 << 18;
-
-/// Reduce a routing-key hash to a virtual-shard id.
-///
-/// Callers hash their own routing key with [`fnv1a_64`] — an MQTT
-/// `(tenant, client_id)` or `(tenant, normalized_topic)`, a Kafka
-/// `(tenant, topic, partition)` — and pass the result here. Both sides
-/// of a forward therefore agree on the shard without either publishing
-/// a private hash variant.
-#[inline]
-pub fn shard_for_key(key_hash: u64) -> u32 {
-    (key_hash % VIRTUAL_SHARDS as u64) as u32
-}
-
-/// The PRG a shard belongs to when no override names another: jump
-/// consistent hash (Lamping & Veach, 2014) over `prg_count` PRGs.
-///
-/// Chosen over `shard % prg_count` for what happens when the count
-/// changes. Under modulo a resize re-homes most of the shard space;
-/// under jump hash growing N -> N+1 moves exactly the 1/(N+1) of shards
-/// that land on the NEW PRG and leaves every other shard where it was,
-/// and shrinking moves only the departing PRG's shards. That is the
-/// property a dense shard map was going to be built to provide, and it
-/// costs six lines and no table.
-///
-/// One implementation for the whole cluster: the edge core in quantum
-/// mirrors this function byte for byte and the two are pinned to the
-/// same vectors by test. A node running a different baseline would
-/// resolve a different owner for every shard, so a cluster is rebuilt
-/// together when this changes (the ABI-epoch discipline).
-///
-/// `prg_count == 0` is treated as 1 — the wire's "unchanged" sentinel
-/// must never divide.
-#[inline]
-pub fn baseline_prg(shard: u32, prg_count: u16) -> u16 {
-    let buckets = i64::from(prg_count.max(1));
-    let mut key = u64::from(shard);
-    let mut b: i64 = -1;
-    let mut j: i64 = 0;
-    while j < buckets {
-        b = j;
-        key = key.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(1);
-        // (b + 1) * (2^31 / (high 31 bits of key + 1)), in the paper's
-        // double arithmetic — reproduced exactly so every implementation
-        // agrees on every shard.
-        let denom = ((key >> 33) + 1) as f64;
-        j = ((b + 1) as f64 * (2_147_483_648.0_f64 / denom)) as i64;
-    }
-    b as u16
-}
 
 /// Header size of a keyed proposal envelope (shard_id prefix only).
 pub const KEYED_PROPOSAL_HDR: usize = 4;

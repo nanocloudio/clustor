@@ -29,9 +29,11 @@ single node or a three-node cluster; only the config changes.
 ## Architecture reference
 
 - [architecture/concepts.md](architecture/concepts.md) — terms,
-  roles, system model, on-disk entities
+  roles, system model, data entities
 - [architecture/wire.md](architecture/wire.md) — envelope formats,
-  message catalog, WAL frame contract
+  message catalog, entry magics
+- [architecture/formats.md](architecture/formats.md) — every file on
+  disk, its layout, and what an unrecognised one does to boot
 - [architecture/replication.md](architecture/replication.md) —
   elections, log replication, durable watermarks, agreement without
   durability, the read gate, flow control
@@ -61,6 +63,10 @@ single node or a three-node cluster; only the config changes.
 ## Guides
 
 - [running.md](guides/running.md) — bring-up, smoke checks, port overrides
+- [building_on_clustor.md](guides/building_on_clustor.md) — writing a
+  replicated state machine: the stacks, the rules, the conformance test
+- [operating.md](guides/operating.md) — health, rolling restarts, replacing
+  a node, inspecting a store, troubleshooting, soak runs
 - [proposal_correlation.md](guides/proposal_correlation.md) —
   tagged-proposal correlation across the propose/commit boundary
 - [net_http.md](guides/net_http.md) — the diagnostic HTTP surface and its
