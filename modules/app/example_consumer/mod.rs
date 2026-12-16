@@ -23,9 +23,8 @@
 //!
 //!   in[0]  committed_entries  <- consensus.committed_entries
 //!   in[1]  snapshot_ctl       <- durability.app_snapshot_ctl
-//!   out[0] metrics            -> (optional)
-//!   out[1] snapshot_export    -> durability.app_snapshot_body
-//!   out[2] install_ack        -> durability.app_install_ack
+//!   out[0] snapshot_export    -> durability.app_snapshot_body
+//!   out[1] install_ack        -> durability.app_install_ack
 //!
 //! Non-essential to the cluster: it never proposes, never gates
 //! anything. Strip it from a graph and the cluster runs unchanged.
@@ -81,9 +80,8 @@ struct ModuleState {
     syscalls: *const SyscallTable,
     in_entries: i32,          // in[0]: MSG_COMMITTED_ENTRY
     in_snapshot_ctl: i32,     // in[1]: MSG_APP_SNAPSHOT_REQUEST / _RESET / _CHUNK
-    out_metrics: i32,         // out[0]
-    out_snapshot_export: i32, // out[1]: MSG_APP_SNAPSHOT_CHUNK
-    out_install_ack: i32,     // out[2]: MSG_APP_SNAPSHOT_INSTALLED
+    out_snapshot_export: i32, // out[0]: MSG_APP_SNAPSHOT_CHUNK
+    out_install_ack: i32,     // out[1]: MSG_APP_SNAPSHOT_INSTALLED
 
     /// Cursors and installs: what each frame is to this state machine.
     core: CommittedCore,
@@ -102,7 +100,7 @@ struct ModuleState {
     gap_steps: u32,
     installs: u32,
     snapshot_chunks_out: u32,
-    last_metrics_ms: u64,
+    last_heartbeat_ms: u64,
 
     msg_buf: [u8; SCRATCH_BUF_BYTES],
 }
@@ -137,9 +135,8 @@ pub extern "C" fn module_new(
         s.syscalls = sys;
         s.in_entries = in_chan;
         s.in_snapshot_ctl = dev_channel_port(sys, 0, 1);
-        s.out_metrics = out_chan;
-        s.out_snapshot_export = dev_channel_port(sys, 1, 1);
-        s.out_install_ack = dev_channel_port(sys, 1, 2);
+        s.out_snapshot_export = out_chan;
+        s.out_install_ack = dev_channel_port(sys, 1, 1);
         s.core = CommittedCore::new();
         s.accumulator = 0;
         s.ack_owed = 0;
@@ -148,7 +145,7 @@ pub extern "C" fn module_new(
         s.gap_steps = 0;
         s.installs = 0;
         s.snapshot_chunks_out = 0;
-        s.last_metrics_ms = 0;
+        s.last_heartbeat_ms = 0;
         dev_log(sys, 3, b"[example] init".as_ptr(), 14);
         0
     }
@@ -346,10 +343,10 @@ unsafe fn export(s: &mut ModuleState, sys: &SyscallTable, capture: Capture) {
 /// `sys` must reach live kernel routines.
 unsafe fn heartbeat(s: &mut ModuleState, sys: &SyscallTable) {
     let now = dev_millis(sys);
-    if now.wrapping_sub(s.last_metrics_ms) < HEARTBEAT_INTERVAL_MS {
+    if now.wrapping_sub(s.last_heartbeat_ms) < HEARTBEAT_INTERVAL_MS {
         return;
     }
-    s.last_metrics_ms = now;
+    s.last_heartbeat_ms = now;
     let cursor = s.core.cursor(PARTITION);
     let mut line = [0u8; 48];
     let head = b"[example] acc=";
@@ -380,14 +377,4 @@ unsafe fn heartbeat(s: &mut ModuleState, sys: &SyscallTable) {
         n += 1;
     }
     dev_log(sys, 3, line.as_ptr(), n);
-
-    if s.out_metrics >= 0 && wire_channels::writable(sys, s.out_metrics) {
-        let mut buf = [0u8; 24];
-        buf[0..8].copy_from_slice(&cursor.to_le_bytes());
-        buf[8..12].copy_from_slice(&s.applied_count.to_le_bytes());
-        buf[12..16].copy_from_slice(&s.accumulator.to_le_bytes());
-        buf[16..20].copy_from_slice(&s.gap_steps.to_le_bytes());
-        buf[20..24].copy_from_slice(&s.installs.to_le_bytes());
-        wire_channels::channel_write_msg(sys, s.out_metrics, wire::MSG_METRICS, &buf);
-    }
 }

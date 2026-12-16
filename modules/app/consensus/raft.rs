@@ -40,7 +40,7 @@ mod log_tail;
 #[path = "raft_meta.rs"]
 mod meta;
 #[path = "raft_metrics.rs"]
-mod metrics;
+pub mod metrics;
 #[path = "raft_propose.rs"]
 mod propose;
 #[path = "raft_reads.rs"]
@@ -52,12 +52,12 @@ use election::*;
 use forward::*;
 use log_tail::*;
 pub use meta::*;
-pub use metrics::*;
 use propose::*;
 use reads::*;
 
 use super::abi::SyscallTable;
 use super::inbox;
+use super::ring_metrics;
 use fluxor_abi::answer;
 // The fs syscall seam, mounted at the crate root (`mod.rs`).
 use super::fs_seam;
@@ -83,7 +83,7 @@ const PROPOSAL_BATCH_CAP: usize = wal_frame::MAX_ENTRY_BODY;
 const ORIGIN_LOCAL: u8 = 0xFF;
 
 /// Per-batch correlation slot count. The slot is set non-zero only for
-/// proposals that arrived via the tagged port; legacy proposals from the
+/// proposals that arrived via the tagged port; proposals from the
 /// untagged port leave the slot zero and produce no MSG_PROPOSAL_ASSIGNED.
 const MAX_BATCH_PROPOSALS: usize = 256;
 /// What `owed_kind` says the owed correlation ids are owed.
@@ -407,7 +407,7 @@ use fluxor_abi::contracts::storage::fs::caps;
 /// cannot fence).
 const NAME_FENCE_STRICT: u8 = 1;
 
-/// `name_fence_probe` / `RAFT_NAME_FENCE` dispositions.
+/// `name_fence_probe` / `raft_name_fence` dispositions.
 const NAME_FENCE_UNPROBED: u8 = 0;
 const NAME_FENCE_PRESENT: u8 = 1;
 const NAME_FENCE_ABSENT: u8 = 2;
@@ -424,17 +424,17 @@ enum PersistOutcome {
 }
 
 // Metadata file path scheme:
-//   single-partition graphs (partition_id = 0):  <meta_dir>/meta
-//   per-partition graphs   (partition_id = N>0): <meta_dir>/p<NNNN>/meta
+//   partition 0:     <meta_dir>/meta<slot>
+//   partition N > 0: <meta_dir>/p<NNNN>/meta<slot>
 // (`meta_dir` param, default `raft`)
 // Width is enough for u16; we'll never have more than 65k partitions
 // per node and the volatile-FS provider keys files by hash of path.
 
 /// The store marker says another build wrote `meta_dir`
 /// (`store_marker.rs`).
-pub const META_REFUSED_FOREIGN_STORE: u8 = 5;
+pub const META_REFUSED_FOREIGN_STORE: u8 = 4;
 /// The store marker is torn or damaged.
-pub const META_REFUSED_STORE_DAMAGED: u8 = 6;
+pub const META_REFUSED_STORE_DAMAGED: u8 = 5;
 
 /// The engine's store marker verdict, handed to every slot before its
 /// metadata load (`store_gate`).
@@ -502,7 +502,6 @@ pub struct Raft {
     pub in_wal_replay_complete: i32,   // in[8]: MSG_WAL_REPLAY_COMPLETE (recovery resume)
     pub out_rpc: i32,                  // out[0]: Vote/Heartbeat RPC to peer_router
     pub out_log: i32,                  // out[2]: WalEntry to wal
-    pub out_metrics: i32,              // out[3]: MetricsPayload (shared module port)
     pub out_proposal_assigned: i32,    // out[4]: MSG_PROPOSAL_ASSIGNED back to proposer
     pub out_leader_state: i32,         // out[5]: MSG_LEADER_HINT (leader_id, term)
     pub out_admin_applied: i32,        // out[6]: MSG_ADMIN_APPLIED back to operations
@@ -808,10 +807,10 @@ pub struct Raft {
     local_durable_term: Term,
 
     // ── Persistent metadata (term/vote/durable index) ───────
-    /// 1 = persist metadata to a ROOT-level 8.3 file (`RAFT<pppp>.MET`)
+    /// 1 = persist metadata to ROOT-level 8.3 files (`RAFT<pppp>.M<slot>`)
     /// via FS_OPEN_CREATE, mirroring `wal.root_path`. Required on bare-metal
-    /// FAT32 (no mkdir, so the `raft/meta` path can't be created). Default 0
-    /// keeps the `raft/meta` layout for the linux volatile-FS provider.
+    /// FAT32 (no mkdir, so `<meta_dir>` can't be created). Default 0
+    /// keeps the `<meta_dir>/meta<slot>` layout for the linux volatile-FS provider.
     pub meta_root_path: u8,
     /// The `meta_dir` param: the directory the metadata slots live in when
     /// `meta_root_path = 0` (default `raft`).
@@ -834,7 +833,7 @@ pub struct Raft {
     /// instead). 1 (default) = persist via the FS contract.
     pub persist_meta: u8,
     /// Hard metadata persist failures (counter; metric
-    /// RAFT_META_WRITE_ERRORS). Transient answer::RETRY outcomes are not
+    /// raft_meta_write_errors). Transient answer::RETRY outcomes are not
     /// counted.
     meta_write_errors: u32,
     /// One-shot guard for the `[raft] meta write fail` log.
@@ -847,7 +846,7 @@ pub struct Raft {
     name_fence_logged: bool,
     /// One-shot guard for the `[raft] name fence FAIL` log.
     name_fence_fail_logged: bool,
-    /// Counter behind `RAFT_NAME_UNFENCED`: slot names published without
+    /// Counter behind `raft_name_unfenced`: slot names published without
     /// a fence because the provider does not advertise the capability.
     /// Zero under the strict posture, which refuses instead.
     name_unfenced: u32,
@@ -905,7 +904,7 @@ pub struct Raft {
     awaiting_replay: bool,
     /// Diagnostic: the WAL replay high-water raft last resumed at (0 if none).
     replay_hw_received: Index,
-    /// Diagnostic: the log index raft loaded from RAFT0000.MET at boot
+    /// Diagnostic: the log index raft loaded from its metadata at boot
     /// (0 = none / fresh). Exposes whether the persisted hint is present.
     meta_hint_loaded: Index,
     /// Repairing posture (`types::replay_lost`): recovery lost entries
@@ -929,9 +928,6 @@ pub struct Raft {
     // No fs call waits on the device, so the load, the slot
     // materialisation and every persist are step machines that keep
     // their request here and resume it on a later step.
-    /// Boot load: phase (`ML_*`), next slot, descriptor, bytes read, the
-    /// buffer, and the best record seen so far.
-    ml_phase: u8,
     ml_slot: u8,
     ml_file: i32,
     ml_got: u8,
@@ -1004,7 +1000,7 @@ pub struct Raft {
     /// than loses them. Cleared on the next successful flush, and on every
     /// role transition (the batch it describes is discarded there).
     flush_deferred: bool,
-    /// Count of flush deferrals — emitted as RAFT_FLUSHES_DEFERRED.
+    /// Count of flush deferrals — emitted as raft_flushes_deferred.
     flushes_deferred: u32,
     /// Tagged proposals refused `NOT_LEADER` because a role change
     /// discarded the batch holding them.
@@ -1130,19 +1126,14 @@ pub struct Raft {
     /// relay is fire-and-forget, so a proposer offers again; this is the
     /// count that says how often it has to.
     pub forwards_dropped: u32,
-    last_metrics_ms: u64,
-    /// Append→commit timestamp ring for `clustor.raft.commit_latency_ms`.
+    /// Append→commit timestamp ring for `commit_latency_us`.
     /// Keyed by `log_index % COMMIT_TS_RING`; the parallel `commit_ts_us`
     /// array holds the leader-local `dev_micros` stamp taken when the entry
     /// was appended. On commit-advance the matching slot's age is folded
     /// into `commit_latency_buckets` and cleared.
     commit_ts_index: [Index; COMMIT_TS_RING],
     commit_ts_us: [u64; COMMIT_TS_RING],
-    commit_latency_buckets: [u32; wire::hist::COMMIT_LATENCY_US.len() + 1],
-    /// Kernel-ring twin of the above: the same latencies classified against
-    /// `COMMIT_LATENCY_RING_US` (16 buckets, its own deliberate ladder —
-    /// see wire::hist), emitted per slot as a METRIC_HISTOGRAM_16.
-    pub ring_commit_buckets: [u64; wire::hist::COMMIT_LATENCY_RING_US.len() + 1],
+    pub commit_latency_buckets: [u32; wire::hist::COMMIT_LATENCY_US.len() + 1],
 
     // ── Leader-state hint ───────────────────────────────────
     // Last (leader_id, term) we broadcast on `leader_state`. Re-emit
@@ -1209,7 +1200,6 @@ pub fn init(s: &mut Raft) {
     s.in_wal_replay_complete = -1;
     s.out_rpc = -1;
     s.out_log = -1;
-    s.out_metrics = -1;
     s.out_proposal_assigned = -1;
     s.out_leader_state = -1;
     s.out_admin_applied = -1;
@@ -1368,7 +1358,6 @@ pub fn init(s: &mut Raft) {
     s.voted_for = REPLICA_NONE;
     s.frozen = false;
     s.meta_fs_step = false;
-    s.ml_phase = ML_SLOTS;
     s.ml_slot = 0;
     s.ml_file = -1;
     s.ml_got = 0;
@@ -1417,11 +1406,9 @@ pub fn init(s: &mut Raft) {
     s.proposals_dropped_frozen = 0;
     s.proposals_dropped_strict = 0;
     s.forwards_dropped = 0;
-    s.last_metrics_ms = 0;
     s.commit_ts_index = [0; COMMIT_TS_RING];
     s.commit_ts_us = [0; COMMIT_TS_RING];
     s.commit_latency_buckets = [0u32; wire::hist::COMMIT_LATENCY_US.len() + 1];
-    s.ring_commit_buckets = [0u64; wire::hist::COMMIT_LATENCY_RING_US.len() + 1];
     s.last_hint_leader_id = -2;
     s.last_hint_term = 0;
     s.out_membership_state = -1;
@@ -1782,9 +1769,6 @@ pub unsafe fn step(
 
     // 5. Carry a leadership transfer on.
     drive_transfer(s, sys, now);
-
-    // 6. Emit metrics periodically
-    emit_metrics(s, sys, now);
 
     // 7. Broadcast a leader-state hint on every change so the codec
     //    can short-circuit non-leader proposals with CLIENT_REJECT_NOT_LEADER.

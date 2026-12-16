@@ -757,18 +757,11 @@ pub unsafe fn next_applied(c: &mut Codec, sys: &SyscallTable) -> Option<Outbound
     let pl = plen as usize;
 
     match msg_type {
-        wire::MSG_CLIENT_RESPONSE if pl >= 16 => {
-            // Internal v2 from consensus:
-            // `[partition_id:u16][term:u64][index:u64]`.
-            // Legacy v1 is still accepted as `[term:u64][index:u64]`
-            // and implies partition 0.
-            let (partition_id, term_off) = if pl >= 18 {
-                (u16::from_le_bytes([c.msg_buf[0], c.msg_buf[1]]), 2usize)
-            } else {
-                (0u16, 0usize)
-            };
+        wire::MSG_CLIENT_RESPONSE if pl >= 18 => {
+            // From consensus: `[partition_id:u16][term:u64][index:u64]`.
+            let partition_id = u16::from_le_bytes([c.msg_buf[0], c.msg_buf[1]]);
             let mut body = [0u8; 16];
-            body.copy_from_slice(&c.msg_buf[term_off..term_off + 16]);
+            body.copy_from_slice(&c.msg_buf[2..18]);
             let term = u64::from_le_bytes([
                 body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
             ]);

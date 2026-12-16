@@ -61,8 +61,8 @@ These are the ports a downstream graph may wire. They are the
 palette's API: shapes are stable, names are stable, and a change to
 either is a change to every consuming repo. Ports not listed here
 exist on the manifests to carry palette-internal plumbing (the
-`consensus ⇄ durability` append/flush/refetch legs, the metric
-fan-in, the `peer_router` transport legs); a deployment wires them
+`consensus ⇄ durability` append/flush/refetch legs, the
+`peer_router` transport legs); a deployment wires them
 exactly as the graph embedded in [running.md](running.md) does,
 rather than treating them as extension points.
 
@@ -75,7 +75,7 @@ table and a manifest ever disagree.
 | Direction | Ports |
 |---|---|
 | in | `net_in`, `peer_tx`, `repl_tx`, `client_resp`, `tls_identity` |
-| out | `net_out`, `cleartext`, `peer_rx`, `raft_rpc`, `metrics` |
+| out | `net_out`, `cleartext`, `peer_rx`, `raft_rpc`, `client_identity` |
 
 The transport anchor. A downstream graph that terminates its own
 protocol attaches to `cleartext` / `client_resp`; one that adds a
@@ -86,7 +86,7 @@ second peer producer attaches to `peer_tx` or `repl_tx`.
 | Direction | Ports |
 |---|---|
 | in | `proposals`, `proposals_tagged`, `proposals_partitioned`, `proposals_partitioned_tagged`, `read`, `read_permits`, `admin_proposals`, `rpc`, `ack`, `snapshot_rx` |
-| out | `proposal_assigned`, `committed_entries`, `applied`, `leader_state`, `admin_applied`, `log_maintenance`, `durable_horizon`, `snapshot_import`, `snapshot_request`, `rpc_out`, `metrics` |
+| out | `proposal_assigned`, `committed_entries`, `applied`, `leader_state`, `admin_applied`, `log_maintenance`, `durable_horizon`, `snapshot_import`, `snapshot_request`, `rpc_out`, `partition_state` |
 
 `committed_entries` is the per-entry replicated stream every
 downstream state machine consumes; `proposals_tagged` +
@@ -96,7 +96,9 @@ carries two record types: group 0's leader hint, and every group's leader
 and configuration (`MSG_MEMBERSHIP_STATE`). Read the type and skip what you
 do not use. The
 `proposals_partitioned*` pair carries the 5-byte partition
-envelope for multi-Raft graphs.
+envelope for multi-Raft graphs. `partition_state` is what each hosted
+group says of itself four times a second (`wire::state::PartitionState`);
+wire it to `operations.partition_state`.
 
 Read probes and the strict-fallback signal are not separately
 attachable: the read-probe exchange is interior to the module, and
@@ -107,8 +109,8 @@ alongside `MSG_CACHE_STATE`, demuxed by frame type.
 
 | Direction | Ports |
 |---|---|
-| in | `trigger`, `install_request`, `retention_floor`, `app_snapshot_body`, `import_chunks`, `compact_before` |
-| out | `flushed`, `replay_complete`, `quorum_durable`†, `compaction_signal`, `export_chunks`, `app_snapshot_ctl`, `manifest_auth`, `installed_local`, `cert_refresh`, `metrics` |
+| in | `trigger`, `install_request`, `retention_floor`, `app_snapshot_body`, `import_chunks`, `compact_before`, `cold_read`, `app_install_ack` |
+| out | `flushed`, `replay_complete`, `quorum_durable`†, `compaction_signal`, `export_chunks`, `app_snapshot_ctl`, `manifest_auth`, `installed_local`, `cert_refresh`, `cold_read_reply` |
 
 † `disk` variant only. The `volatile` variant compiles the ledger
 component out and omits both `ack` and `quorum_durable`, so a
@@ -118,7 +120,9 @@ that wires one fails validation rather than degrading silently.
 `app_snapshot_ctl` / `app_snapshot_body` are the state-machine
 snapshot round trip: the substrate asks the consumer for a payload
 on `app_snapshot_ctl` and takes the bytes back on
-`app_snapshot_body`. Key epochs reach a consumer's certificate
+`app_snapshot_body`. `app_install_ack` is where it says an installed
+payload is in place. `cold_read` / `cold_read_reply` read committed entries
+back from the log. Key epochs reach a consumer's certificate
 material on `cert_refresh`; the DEK epoch itself never leaves the
 module.
 
@@ -126,8 +130,8 @@ module.
 
 | Direction | Ports |
 |---|---|
-| in | `requests`, `client_requests`, `proposals`, `credit_supply`, `placement`, `admin_responses`, `readyz_data`, `why_data`, `metrics_data` |
-| out | `responses`, `proposals_tagged`, `reads`, `rejected`, `admin_req`, `raft_rpc`, `metrics` |
+| in | `requests`, `client_requests`, `proposals`, `credit_supply`, `placement`, `admin_responses`, `applied`, `proposal_assigned`, `leader_state` |
+| out | `responses`, `proposals_tagged`, `reads`, `rejected`, `admin_req`, `raft_rpc`, `client_responses` |
 
 `requests` / `responses` are the `peer_router` side of the client
 path. `proposals` is the injection point for producers that are not
@@ -149,7 +153,7 @@ to all three leave on `responses`.
 | Direction | Ports |
 |---|---|
 | in | `proof`, `input`, `lag` |
-| out | `cache_state`, `fresh_state`, `strict_fallback`, `permits`, `credits`, `metrics` |
+| out | `cache_state`, `fresh_state`, `strict_fallback`, `permits`, `credits` |
 
 `proof` and `input` are the same contract on two attach points, as
 are `cache_state` and `fresh_state`. Deployments differ in which
@@ -160,24 +164,23 @@ either name resolves.
 
 | Direction | Ports |
 |---|---|
-| out | `proof`, `tenant_records`, `capabilities`, `routing`, `epoch_events`, `metrics` |
+| in | `migration_cmd`, `committed_entries`, `leader_state` |
+| out | `proof`, `tenant_records`, `capabilities`, `routing`, `epoch_events`, `migration_record`, `slot_activate` |
 
-Pure sources; the module has no inputs. `tenant_records`,
+The inputs, `migration_record` and `slot_activate` are for shard
+migration; a graph that never migrates leaves them unwired. `tenant_records`,
 `capabilities` and `epoch_events` are optional — a graph without
-tenancy or session fencing leaves them unwired. `metrics` carries
-only the module's per-component step-accounting samples and may
-likewise stay unwired.
+tenancy or session fencing leaves them unwired.
 
 ### `operations`
 
 | Direction | Ports |
 |---|---|
-| in | `admin_req`, `admin_requests`, `identity`, `admin_applied`, `ingest`, `proposal_assigned`†, `applied`†, `proposal_rejected`†, `request_in`† |
-| out | `responses`, `denied`, `audit_events`, `authorized`, `raft_commands`, `raft_proposal`, `readyz`, `why`, `export`, `proposal`†, `response_out`†, `migration_cmd`, `admin_answers` |
+| in | `admin_req`, `admin_requests`, `identity`, `admin_applied`, `partition_state`, `proposal_assigned`†, `applied`†, `proposal_rejected`†, `request_in`† |
+| out | `responses`, `denied`, `audit_events`, `authorized`, `raft_commands`, `raft_proposal`, `readyz`, `why`, `proposal`†, `response_out`†, `migration_cmd`, `admin_answers` |
 
 † `diag` variant only. The `headless` variant omits the HTTP ports
-entirely; readiness and metrics still publish on `readyz`, `why`
-and `export`.
+entirely; readiness still publishes on `readyz` and `why`.
 
 `admin_req` carries wire-side admin commands, evaluated against
 identity bindings supplied on `identity`. `admin_requests` accepts
@@ -189,8 +192,10 @@ module, so no configuration can route around the role check. The
 refusals, and `authorized` tees the commands that passed (the same
 `MSG_ADMIN_COMMAND` bytes the admin workflow received). The tee is
 best-effort and never gates or delays that delivery.
-`ingest` is the metric fan-in every other palette module's
-`metrics` output feeds.
+`partition_state` takes `consensus.partition_state`, and
+`session_directory.timing_state` in a graph that has one. `/readyz`,
+`/why` and `/status` answer from it, so a graph that leaves it unwired
+never reads ready.
 
 `request_in` / `response_out` are the HTTP seam: the provider side of
 the fluxor SDK exchange contract (`ExchangeRequest` /

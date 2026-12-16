@@ -233,14 +233,13 @@ pub(super) unsafe fn process_entries(s: &mut Wal, sys: &SyscallTable) {
             }
             return;
         }
-        // A configured filesystem exists but the segment could not be opened:
-        // fail closed rather than acknowledging data that was not persisted.
-        // STASH it — this record is already out of the channel, and dropping
+        // No segment is open yet: between two of them for the usual step or
+        // so, or for as long as opening fails, which the open counts and
+        // logs. Nothing is acknowledged meanwhile. STASH it — this record is already out of the channel, and dropping
         // it would leave a hole that surfaces later as a continuity fault on
         // the NEXT record (which is then unrepairable once commit passes it).
-        s.stashed_len = plen as u16;
-        s.write_errors = s.write_errors.saturating_add(1);
-        dev_log(sys, 3, b"[wal] entry FAIL no-file".as_ptr(), 24);
+        s.stashed_len = plen;
+        s.stashed_holds = s.stashed_holds.saturating_add(1);
         return;
     }
     // Stage a complete record contiguously so group mode coalesces
@@ -978,8 +977,8 @@ pub(super) unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> Op
                 } else if prc == answer::UNKNOWN_OP {
                     // The backend has no such opcode. Fixed segments are a
                     // protection this provider cannot offer, so the
-                    // descriptor remains a normal EOF-sized append file — a
-                    // compatibility mode, reported as SEGMENT_MODE_FALLBACK
+                    // descriptor remains a normal EOF-sized append file, a
+                    // fallback mode reported as SEGMENT_MODE_FALLBACK
                     // so it is never mistaken for protected operation.
                     // UNKNOWN_OP alone selects this: the open above already
                     // bound a provider, so any other error is that provider
@@ -1135,8 +1134,8 @@ pub(super) unsafe fn open_segment_attempt(s: &mut Wal, sys: &SyscallTable) -> Op
 }
 
 /// Which segment mode this WAL actually achieved, as reported by
-/// `WAL_SEGMENT_MODE`. Protected fixed-capacity operation and the
-/// compatibility fallback are distinct values, so an operator can tell
+/// `wal_segment_mode`. Protected fixed-capacity operation and the
+/// append-file fallback are distinct values, so an operator can tell
 /// a node that has the protection from one that merely asked for it.
 pub(super) fn segment_mode(s: &Wal) -> i64 {
     if s.fixed_segment == 0 {
@@ -1204,13 +1203,17 @@ pub(super) unsafe fn write_staged(s: &mut Wal, sys: &SyscallTable, op: WriteOp) 
                 // A genuine write error: count and surface it. What moved
                 // stays moved; a later flush resumes after it.
                 s.write_errors = s.write_errors.saturating_add(1);
-                dev_log(sys, 1, b"[wal] FATAL group write failed".as_ptr(), 30);
+                if !s.write_failing {
+                    s.write_failing = true;
+                    dev_log(sys, 1, b"[wal] FATAL group write failed".as_ptr(), 30);
+                }
                 return Step::Fail;
             }
             Io::Done => {}
         }
     }
     note_space_back(s, sys);
+    s.write_failing = false;
     s.write_pos = 0;
     s.flush_moved = 0;
     s.staged_terminator = false;
@@ -1218,7 +1221,7 @@ pub(super) unsafe fn write_staged(s: &mut Wal, sys: &SyscallTable, op: WriteOp) 
 }
 
 /// Fsync the live segment and fold the time from first ask to decision
-/// into the `clustor.wal.fsync_latency_ms` histogram. Every fsync of the
+/// into the `fsync_latency_us` histogram. Every fsync of the
 /// live descriptor routes through here, so the histogram covers strict
 /// per-entry, group-deferred, truncation and rotation fsyncs alike.
 ///

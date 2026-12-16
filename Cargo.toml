@@ -166,6 +166,9 @@ criterion = { version = "0.5", default-features = false, features = ["plotters",
 # killed fluxor parents leave orphaned fluxor-linux processes that
 # hold listen ports and break subsequent test runs.
 libc = "0.2"
+# `fluxor id-table`'s output, which names what the cluster harness reads off
+# a node's telemetry ring (`tests/support/ring.rs`).
+serde_json = "1"
 
 [profile.release]
 lto = "thin"
@@ -202,13 +205,13 @@ name = "facade"
 path = "tests/facade.rs"
 
 # One entry limit from the facade to the WAL, and entry-carrying ports'
-# declared record sizes (WP-B1a).
+# declared record sizes.
 [[test]]
 name = "consumer_limits"
 path = "tests/consumer_limits.rs"
 
 # The surface digest: the labelled stream of clustor's contract items,
-# checked in as modules/common/surface.lock and pinned (WP-F2).
+# checked in as modules/common/surface.lock and pinned.
 [[test]]
 name = "surface_digest"
 path = "tests/surface_digest.rs"
@@ -241,13 +244,15 @@ path = "tests/delivery.rs"
 name = "example_consumer_e2e"
 path = "tests/example_consumer_e2e.rs"
 
-# Ring-vs-binary telemetry parity (the kernel-ring and channel histogram
-# wires agree). Its own
-# binary: the export hook is env-driven and must not leak into cluster.rs's
-# threaded tests.
+# What a node reports on the telemetry ring against what `/status` says.
 [[test]]
 name = "ring_parity"
 path = "tests/ring_parity.rs"
+
+# A live node on a small volume filled to the last block.
+[[test]]
+name = "disk_full_e2e"
+path = "tests/disk_full_e2e.rs"
 
 # Every module's `[observability]` list against the readings its source
 # reports: the ring names an instrument by its position there.
@@ -255,10 +260,10 @@ path = "tests/ring_parity.rs"
 name = "ring_manifest"
 path = "tests/ring_manifest.rs"
 
-# The names clustor-scrape prints against the ids in `wire.rs`.
+# The published `clustor-common` ships every file it mounts.
 [[test]]
-name = "metric_names"
-path = "tests/metric_names.rs"
+name = "common_package"
+path = "tests/common_package.rs"
 
 [[test]]
 name = "limit_register"
@@ -581,14 +586,6 @@ path = "tests/gateway_namespaces.rs"
 [[test]]
 name = "operations_exchange"
 path = "tests/operations_exchange.rs"
-
-# operations' `kernel_steps`: clear, its telemetry never asks the kernel
-# for step-time histograms and its manifest claims no grant, so a workload
-# may run it; the directory stacks set it so. Mounts
-# operations/telemetry.rs via `#[path]` against a mock SyscallTable.
-[[test]]
-name = "kernel_steps"
-path = "tests/kernel_steps.rs"
 
 # Host-side unit coverage for raft's write-then-adopt metadata
 # persistence discipline. Pulls `modules/app/consensus/raft.rs` in via

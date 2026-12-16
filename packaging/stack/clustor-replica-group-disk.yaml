@@ -58,10 +58,9 @@
 # Operating. `admin_in` takes PRE-AUTHORIZED `MSG_ADMIN_COMMAND`s and
 # `admin_out` answers them: whatever is wired there may change the
 # membership, so it carries its own admission in front. `diag_in` /
-# `diag_out` is the HTTP surface (`/readyz`, `/why`, `/status`, `/metrics`,
+# `diag_out` is the HTTP surface (`/readyz`, `/why`, `/status`,
 # `/propose`, `/admin/<op>`) for a wave `http` module of the includer's;
-# its admin is refused unless `default_role` is 1. `metrics` takes the
-# state machine's own samples.
+# its admin is refused unless `default_role` is 1.
 stack: clustor-replica-group-disk
 version: 0.1.0
 description: >-
@@ -153,14 +152,6 @@ params:
     description: >-
       The role an HTTP admin command runs as: 0 observer (refused), 1
       operator (anyone who can reach `diag_in` administers the group)
-  kernel_steps:
-    type: integer
-    default: 0
-    min: 0
-    max: 1
-    description: >-
-      1 exports the kernel's step times too. It takes the node's `monitor`
-      grant, which a workload may not hold.
 
 exports:
   committed: consensus.committed_entries
@@ -188,7 +179,6 @@ exports:
   admin_out: operations.admin_answers
   diag_in: operations.request_in
   diag_out: operations.response_out
-  metrics: operations.ingest
 
 modules:
   - name: peer_router
@@ -230,7 +220,6 @@ modules:
   - name: operations
     params:
       default_role: ${param:default_role}
-      kernel_steps: ${param:kernel_steps}
 
 wiring:
   # peer_router → the group. A learner slot whose principal binds is added
@@ -286,6 +275,7 @@ wiring:
   # Persistence.
   - from: consensus.log_append
     to: durability.entries
+    rate: transaction
   - from: durability.replay_complete
     to: consensus.wal_replay_complete
     rate: transaction
@@ -350,14 +340,6 @@ wiring:
   - from: operations.raft_proposal
     to: consensus.proposals
 
-  # Telemetry.
-  - from: consensus.metrics
-    to: operations.ingest
-  - from: durability.metrics
-    to: operations.ingest
-  - from: admission.metrics
-    to: operations.ingest
-  - from: peer_router.metrics
-    to: operations.ingest
-  - from: gateway.metrics
-    to: operations.ingest
+  # What `/readyz`, `/why` and `/status` answer from.
+  - from: consensus.partition_state
+    to: operations.partition_state

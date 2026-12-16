@@ -145,11 +145,6 @@ max_record = 2051
 rate_class_max = "transaction"
 
 [[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
-[[ports]]
 name = "client_responses"
 direction = "output"
 # Responses to `client_requests` producers, framed as on `responses`.

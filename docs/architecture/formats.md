@@ -168,7 +168,7 @@ Which snapshot to boot from.
 
 The CRC covers bytes 0 to 27. Slots are classified as
 [raft's](#raft-metadata-slots) are. A slot another build wrote, two damaged
-slots stop the boot (`SNAP_PTR_REFUSED`, `[snap] boot ptr refused reason=…`): the log
+slots stop the boot (`snap_ptr_refused`, `[snap] boot ptr refused reason=…`): the log
 alone would lack what the snapshot holds. Otherwise boot tries the valid
 slots, highest generation first, and takes the first whose snapshot opens
 and checks out.
@@ -221,7 +221,7 @@ ending short once reached further.
 | Both `Damaged` | Refused: one is written at a time, so this is media damage |
 | Any `Valid` | The highest generation |
 | One `Damaged`, one `Absent` | Fresh: a torn first write, which no vote depended on |
-| Both `Absent` | Fresh, unless the single record of builds before slots is there (`meta`, `RAFT<PPPP>.MET`): refused |
+| Both `Absent` | Fresh |
 
 What a refused node does, and how to recover one, is in
 [concepts](concepts.md#3-raft-metadata).

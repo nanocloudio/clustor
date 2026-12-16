@@ -28,7 +28,6 @@ categories             = ["no-std", "data-structures"]
 include = [
     "Cargo.toml",
     "src/lib.rs",
-    "src/metric_names.rs",
     "common/attachment_registry.rs",
     "common/collections.rs",
     "common/committed_core.rs",
@@ -56,6 +55,11 @@ include = [
     "common/wal_frame.rs",
     "common/wal_walk.rs",
     "common/wire.rs",
+    "common/wire_config.rs",
+    "common/wire_cursor.rs",
+    "common/wire_hist.rs",
+    "common/wire_shards.rs",
+    "common/wire_state.rs",
 ]
 
 [lib]

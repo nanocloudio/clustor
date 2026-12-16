@@ -162,11 +162,15 @@ content_type = "OctetStream"
 # verdict; the module states it too (`REPLIES_MAX_RECORD`).
 max_record = 283
 
+# `MSG_TIMING_STATE` once a second, to `operations.partition_state`: why
+# logical time is paused, which `/why` answers.
 [[ports]]
-name = "metrics"
+name = "timing_state"
 index = 2
 direction = "output"
 content_type = "OctetStream"
+# Envelope (3) + partition id (2) + reason (1).
+max_record = 6
 
 # To durability's `app_snapshot_body`: the image answering a capture
 # request, done=1 terminated — MSG_APP_SNAPSHOT_CHUNK for a local capture,

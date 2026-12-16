@@ -56,11 +56,6 @@ name = "credits"
 direction = "output"
 content_type = "OctetStream"
 
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 [observability]
 # On the kernel telemetry ring (`modules/common/ring_metrics.rs`): an id is a
 # position in this list, which is each component's `samples()` in turn.

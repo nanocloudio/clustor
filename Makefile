@@ -95,6 +95,7 @@ e2e:
 	CLUSTOR_REQUIRE_E2E=1 cargo test --test partition -- --test-threads=$(E2E_THREADS)
 	CLUSTOR_REQUIRE_E2E=1 cargo test --test chaos -- --test-threads=$(E2E_THREADS)
 	CLUSTOR_REQUIRE_E2E=1 cargo test --test cluster -- --test-threads=$(E2E_THREADS)
+	CLUSTOR_REQUIRE_E2E=1 cargo test --test disk_full_e2e -- --test-threads=1
 	CLUSTOR_REQUIRE_E2E=1 cargo test --test flow_control_e2e --test cli_online_e2e \
 	  --test partition_e2e --test recovery_e2e --test linearizable_chaos_e2e -- --test-threads=1
 	# volatile_cluster binds real ports per test and its deep-catch-up

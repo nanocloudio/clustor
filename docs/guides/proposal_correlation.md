@@ -83,12 +83,12 @@ Helpers: `wire::encode_proposal_assigned`, `wire::decode_proposal_assigned`.
   channels).
 - A role transition discards the pending, not-yet-appended batch. Each
   local tagged proposal in it is answered `MSG_PROPOSAL_REFUSED`
-  `NOT_LEADER` (counter `RAFT_BATCH_REFUSALS`). Nothing of it was
+  `NOT_LEADER` (counter `raft_batch_refusals`). Nothing of it was
   appended, so a retry is safe.
 - A tagged proposal read off its channel that the batch cannot take is
   refused at once: `TOO_LARGE` past the batch's capacity, otherwise
   `THROTTLED`. If even that refusal finds the port full it is counted
-  (`RAFT_PROPOSALS_UNANSWERED`), and this is the one case left
+  (`raft_proposals_unanswered`), and this is the one case left
   unanswered. A full batch is flushed first, so with
   `proposal_batch_max` > 1 a body that does not fit starts the next
   entry rather than being dropped.
@@ -122,7 +122,7 @@ What consensus promises, by port:
   consensus takes off the port. The answer is `MSG_PROPOSAL_ASSIGNED`,
   after which the entry either commits or another term's entry takes its
   index, or it is `MSG_PROPOSAL_REFUSED`. The exceptions are a node that
-  crashes and the counted `RAFT_PROPOSALS_UNANSWERED` case above. An
+  crashes and the counted `raft_proposals_unanswered` case above. An
   answer is not an outcome, though. An assigned entry can still be
   truncated, and `OUTCOME_UNKNOWN` may yet commit. A proposer that needs
   its command applied once still keeps a timeout and resends; the halves

@@ -214,11 +214,6 @@ direction = "output"
 content_type = "OctetStream"
 
 [[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
-[[ports]]
 name = "quorum_durable"
 direction = "output"
 content_type = "OctetStream"
@@ -344,7 +339,7 @@ instrument = [
 # migration's PROVISIONING work. Activating a consensus slot WITHOUT its
 # durability slot gives the new group nowhere to persist: it can never
 # commit, campaigns forever, and its election traffic starves the groups
-# that were working. Appended LAST so no existing port index shifts.
+# that were working.
 [[ports]]
 name = "slot_activate"
 direction = "input"
@@ -354,7 +349,7 @@ content_type = "OctetStream"
 # in-memory ring but whose record is still in the WAL. Same wire shape
 # as `entry_request`; a SEPARATE channel because that one is the
 # crash-recovery refetch path and its request_id space is fully
-# allocated. Declared LAST so no existing port index shifts.
+# allocated.
 [[ports]]
 name = "cold_read"
 direction = "input"
@@ -368,7 +363,6 @@ content_type = "OctetStream"
 # in[11]: the app's install acknowledgements (`MSG_APP_SNAPSHOT_INSTALLED`,
 # lattice's `install_ack_out`). With it wired a peer install is told to
 # raft only once the app holds the state; unwired, once it was handed over.
-# Declared LAST so no existing port index shifts.
 [[ports]]
 name = "app_install_ack"
 direction = "input"

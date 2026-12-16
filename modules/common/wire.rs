@@ -13,14 +13,15 @@
 mod config;
 #[path = "wire_cursor.rs"]
 mod cursor;
-#[path = "wire_metrics.rs"]
-mod metrics;
+#[path = "wire_hist.rs"]
+pub mod hist;
 #[path = "wire_shards.rs"]
 mod shards;
+#[path = "wire_state.rs"]
+pub mod state;
 
 pub use config::*;
 pub use cursor::*;
-pub use metrics::*;
 pub use shards::*;
 
 // ── Message type constants ──────────────────────────────────────────────────
@@ -695,8 +696,6 @@ pub const MSG_PROPOSAL_ASSIGNED: u8 = 0x14;
 pub const MSG_WAL_ENTRY: u8 = 0x20;
 pub const MSG_FSYNC_ACK: u8 = 0x21;
 pub const MSG_DURABILITY_PROOF: u8 = 0x22;
-// 0x23 is retired: it was `MSG_COMMITTED_BATCH`, a commit-horizon update
-// consensus no longer emits (it fuses the horizon internally). Not reused.
 /// WAL entry random-access request from `replicator` (or any other
 /// consumer that needs to read back a specific log index). Payload
 /// (12 bytes): `[request_id:u32 LE][wal_index:u64 LE]`. The WAL
@@ -790,19 +789,11 @@ pub fn encode_wal_truncate_after(
     Writer::new(buf).u64(keep_through_index).u32(request_id);
 }
 
-/// Decode the `MSG_WAL_TRUNCATE_AFTER` payload. A shorter payload
-/// carries no request id and decodes as id 0.
+/// Decode the `MSG_WAL_TRUNCATE_AFTER` payload.
 #[inline]
 pub fn decode_wal_truncate_after(buf: &[u8]) -> Option<(u64, u32)> {
-    if buf.len() < 8 {
-        return None;
-    }
-    let index = Reader::new(buf, 8)?.u64();
-    // `request_id` is optional on the wire: an 8-byte frame carries
-    // none and decodes with id 0, so a peer emitting the narrower
-    // shape stays readable.
-    let request_id = Reader::new(buf, WAL_TRUNCATE_AFTER_LEN).map_or(0, |mut r| r.skip(8).u32());
-    Some((index, request_id))
+    let mut r = Reader::new(buf, WAL_TRUNCATE_AFTER_LEN)?;
+    Some((r.u64(), r.u32()))
 }
 
 /// Encode the `MSG_WAL_TRUNCATE_ACK` payload.
@@ -963,63 +954,37 @@ pub const MSG_SNAPSHOT_INSTALLED: u8 = 0x55;
 /// `replicator` → `durability` on-demand catch-up trigger. The replicator
 /// emits this when a follower's `next_index` falls below the leader's WAL
 /// retention floor (a NOT_FOUND `MSG_WAL_ENTRY_REPLY` is the canonical
-/// signal). Payload: `[target_replica_id:u8][commit_index:u64]` — the
-/// replica to install, and the leader's commit index. `durability`
+/// signal). Payload (17 bytes):
+/// `[target_replica_id:u8][commit_index:u64][leader_term:u64]` — the
+/// replica to install, the leader's commit index, and its current term,
+/// which is the install frame's `term`. `durability`
 /// answers with `MSG_INSTALL_SNAPSHOT` at that commit index: a follower
 /// adopts the installed index as committed, and a manifest's own index is
 /// only where a rotation reached. A snapshot carrying state is at an
 /// applied index and ships there.
 pub const MSG_SNAPSHOT_INSTALL_REQUEST: u8 = 0x56;
-pub const SNAPSHOT_INSTALL_REQUEST_LEN: usize = 9;
+/// Length of the `MSG_SNAPSHOT_INSTALL_REQUEST` payload.
+pub const SNAPSHOT_INSTALL_REQUEST_LEN: usize = 17;
 
+/// Encode the `MSG_SNAPSHOT_INSTALL_REQUEST` payload.
 #[inline]
 pub fn encode_snapshot_install_request(
     buf: &mut [u8; SNAPSHOT_INSTALL_REQUEST_LEN],
     target: u8,
     commit_index: u64,
-) {
-    buf[0] = target;
-    buf[1..9].copy_from_slice(&commit_index.to_le_bytes());
-}
-
-/// `(target, commit_index)`, or `None` on a short frame.
-#[inline]
-pub fn decode_snapshot_install_request(buf: &[u8]) -> Option<(u8, u64)> {
-    if buf.len() < SNAPSHOT_INSTALL_REQUEST_LEN {
-        return None;
-    }
-    let commit = u64::from_le_bytes([
-        buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8],
-    ]);
-    Some((buf[0], commit))
-}
-
-/// The request with the asking leader's current term appended
-/// (`[target][commit][leader_term:u64]`), which is the install frame's
-/// `term`. The snapshot's own can be any earlier one.
-pub const SNAPSHOT_INSTALL_REQUEST_TERM_LEN: usize = SNAPSHOT_INSTALL_REQUEST_LEN + 8;
-
-#[inline]
-pub fn encode_snapshot_install_request_term(
-    buf: &mut [u8; SNAPSHOT_INSTALL_REQUEST_TERM_LEN],
-    target: u8,
-    commit_index: u64,
     leader_term: u64,
 ) {
-    buf[0] = target;
-    buf[1..9].copy_from_slice(&commit_index.to_le_bytes());
-    buf[9..17].copy_from_slice(&leader_term.to_le_bytes());
+    Writer::new(buf)
+        .u8(target)
+        .u64(commit_index)
+        .u64(leader_term);
 }
 
-/// The asking leader's term, or 0 for a request that carries none.
+/// `(target, commit_index, leader_term)`, or `None` on a short frame.
 #[inline]
-pub fn decode_snapshot_install_request_term(buf: &[u8]) -> u64 {
-    if buf.len() < SNAPSHOT_INSTALL_REQUEST_TERM_LEN {
-        return 0;
-    }
-    u64::from_le_bytes([
-        buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15], buf[16],
-    ])
+pub fn decode_snapshot_install_request(buf: &[u8]) -> Option<(u8, u64, u64)> {
+    let mut r = Reader::new(buf, SNAPSHOT_INSTALL_REQUEST_LEN)?;
+    Some((r.u8(), r.u64(), r.u64()))
 }
 
 /// durability → replicator: one install frame for ONE peer — `[target:u8]`
@@ -1434,30 +1399,22 @@ pub fn decode_snapshot_installed(buf: &[u8]) -> Option<(u64, u64, u64, Membershi
 pub const MSG_DEK_EPOCH: u8 = 0x60;
 pub const MSG_CERT_REFRESH: u8 = 0x61;
 
-// Telemetry
-pub const MSG_METRICS: u8 = 0x70;
+// Operations
+/// `[ready:u8]`, on `operations.readyz`.
 pub const MSG_READYZ: u8 = 0x71;
+/// The `/why` body ([`WHY_LEN`] bytes), on `operations.why`.
 pub const MSG_WHY: u8 = 0x72;
-/// Typed metric sample envelope. Replaces ad-hoc per-module `MSG_METRICS`
-/// payloads with a uniform shape so `operations` can aggregate without
-/// per-module parse code.
-///
-/// Payload (14 bytes):
-/// `[module_id:u8]
-///  [partition_id:u16 LE]
-///  [metric_id:u16 LE]
-///  [kind:u8 (0=counter, 1=gauge, 2=histogram_bucket_high_water)]
-///  [value:i64 LE]`
-///
-/// `value` is signed so counter resets, signed credits, and gauges
-/// taking on negative values all use the same slot.
-pub const MSG_METRIC_SAMPLE: u8 = 0x73;
-// 0x74, 0x75 and 0x79 are retired and reserved. HTTP framing is not
-// clustor's: the `operations` request_in/response_out ports carry the
-// fluxor SDK exchange contract's records, and readiness reaches the
-// http component as an interior seam — seams carry no opcode and no
-// stability promise (standards fluxor-modules.md §8). Do not reuse
-// these ids until the sibling repos confirm no reader remains.
+/// One hosted partition's [`state::PartitionState`], on
+/// `consensus.partition_state`.
+pub const MSG_PARTITION_STATE: u8 = 0x78;
+/// Why a partition's logical time is not advancing on this node, from
+/// `session_directory.timing_state` once a second:
+/// `[partition_id:u16 LE][reason:u8 (TIMING_PAUSE_*)]`
+/// ([`state::encode_timing_state`]).
+pub const MSG_TIMING_STATE: u8 = 0x7A;
+/// One admission decision, on `operations.audit_events`:
+/// `[authorized:u8][role:u8][conn_id:u16 LE]`.
+pub const MSG_ADMIN_AUDIT: u8 = 0x7B;
 
 /// App-facing client connection id on the cleartext lane: the
 /// peer_router connection-table slot index, carried as `u16 LE` on the
@@ -1540,45 +1497,10 @@ pub const MSG_CLIENT_RESUMED: u8 = 0xF0;
 /// nothing, and never reaches the CONNECT redirect.
 pub const MSG_CONN_CLOSE_REQUEST: u8 = 0xEC;
 
-/// Metric kinds for `MSG_METRIC_SAMPLE`.
-pub const METRIC_KIND_COUNTER: u8 = 0;
-pub const METRIC_KIND_GAUGE: u8 = 1;
-pub const METRIC_KIND_HISTOGRAM: u8 = 2;
-
-/// Module id space. Stable across releases — never re-number an existing
-/// entry. Add new modules at the end.
-pub const SOURCE_ID_RAFT: u8 = 0x01;
-pub const SOURCE_ID_WAL: u8 = 0x02;
-pub const SOURCE_ID_REPLICATOR: u8 = 0x03;
-pub const SOURCE_ID_COMMIT: u8 = 0x04;
-pub const SOURCE_ID_LEDGER: u8 = 0x05;
-pub const SOURCE_ID_APPLY: u8 = 0x06;
-pub const SOURCE_ID_SNAPSHOT: u8 = 0x07;
-pub const SOURCE_ID_PROOF_CACHE: u8 = 0x08;
-pub const SOURCE_ID_READ_GATE: u8 = 0x09;
-pub const SOURCE_ID_THROTTLE: u8 = 0x0A;
-pub const SOURCE_ID_FLOW: u8 = 0x0B;
-pub const SOURCE_ID_CODEC: u8 = 0x0C;
-pub const SOURCE_ID_SURFACE: u8 = 0x0D;
-pub const SOURCE_ID_PEER_ROUTER: u8 = 0x0E;
-pub const SOURCE_ID_PARTITION_ROUTER: u8 = 0x0F;
-pub const SOURCE_ID_PLACEMENT: u8 = 0x10;
-pub const SOURCE_ID_ADMIN: u8 = 0x11;
-pub const SOURCE_ID_RBAC: u8 = 0x12;
-pub const SOURCE_ID_KEYS: u8 = 0x13;
-pub const SOURCE_ID_CP: u8 = 0x14;
-pub const SOURCE_ID_TELEMETRY: u8 = 0x15;
-pub const SOURCE_ID_NVME_BENCH: u8 = 0x16;
-pub const SOURCE_ID_CONSENSUS_BENCH: u8 = 0x17;
-pub const SOURCE_ID_HTTP: u8 = 0x18;
-pub const SOURCE_ID_TIMING: u8 = 0x19;
-// 0x1A is retired and reserved — do not reassign.
-
-/// `RAFT_HOLD_REASON` gauge values.
+/// Why raft holds a partition not ready ([`state::PartitionState::hold`]).
 pub const RAFT_HOLD_NONE: u8 = 0;
 /// Raft refused to boot on its metadata: a slot written by another
-/// build, both slots damaged, or a legacy flat record. Recovery is
-/// replace-node.
+/// build, or both slots damaged. Recovery is replace-node.
 pub const RAFT_HOLD_META: u8 = 1;
 /// Raft is repairing: replay lost entries this replica may have
 /// acknowledged, so it neither votes nor campaigns until the current
@@ -1591,7 +1513,7 @@ pub const WHY_VERSION: u8 = 2;
 /// `/why` body length.
 pub const WHY_LEN: usize = 3;
 
-/// `TIMING_PAUSE_REASON` gauge values.
+/// Why logical time is paused ([`MSG_TIMING_STATE`]).
 pub const TIMING_PAUSE_NONE: u8 = 0;
 pub const TIMING_PAUSE_NOT_LEADER: u8 = 1;
 pub const TIMING_PAUSE_CLOCK_ALARM: u8 = 2;
@@ -1863,7 +1785,7 @@ pub const MSG_PLACEMENT_EPOCH_EVENT: u8 = 0xD5;
 /// this port would mean the same thing with a different consumer on the
 /// other end of it.
 ///
-/// The protocol a publisher owes (WP-A8):
+/// The protocol a publisher owes:
 /// - re-send each kpg's current floor at least every `floor_republish_ms`
 ///   (a durability param, default 5000), moved or not;
 /// - send `floor_revision = u64::MAX` (`wal::FLOOR_RELEASE`) when the kpg
@@ -2054,9 +1976,6 @@ pub fn split_rpc_epoch(payload: &[u8]) -> Option<(usize, u32)> {
 //
 // Total fixed header: 49 bytes. An empty-entry "log matching probe" uses
 // the same envelope with entry_term = entry_index = 0 (no entry body).
-//
-// Old code paths that decoded the legacy 17-byte `[term][index][replica]`
-// shape are migrated to call `decode_append_entries` below.
 pub const AE_HDR_LEN: usize = 49;
 
 /// The fixed AppendEntries header fields, in wire order.
@@ -2187,8 +2106,8 @@ pub fn decode_fsync_ack(buf: &[u8]) -> Option<(u64, u64, u8)> {
     decode_term_index_replica(buf)
 }
 
-/// AppendEntriesResponse payload size (25 bytes):
-///   `[term:u64][last_log_index:u64][replica_byte:u8][durable_index:u64]`
+/// AppendEntriesResponse payload size (26 bytes):
+///   `[term:u64][last_log_index:u64][replica_byte:u8][durable_index:u64][busy:u8]`
 /// where `replica_byte = self_id | (success << 7)`.
 ///
 /// `durable_index` is the follower's `local_wal_durable_index` at the
@@ -2197,14 +2116,10 @@ pub fn decode_fsync_ack(buf: &[u8]) -> Option<(u64, u64, u8)> {
 /// `MSG_FSYNC_ACK` to `durability.ack` so the leader can
 /// compute quorum durability across replicas.
 ///
-/// The first 17 bytes are the legacy `[term][last_log_index][replica_byte]`
-/// shape so older readers (e.g. `consensus.drain_match_indices`,
-/// which only needs `(term, last_log_index, replica)`) keep working
-/// without code change.
-/// Byte 25 is a `busy` flag: a failure (`success == 0`) that means the
+/// `busy` marks a failure (`success == 0`) that means the
 /// follower's WAL channel was full (local durability backpressure), NOT a log
 /// mismatch. The leader retries the same entry instead of rolling `next_index`
-/// back — see `replicator`. Absent (legacy/short frame) it defaults to 0.
+/// back — see `replicator`.
 pub const AE_RESP_LEN: usize = 26;
 
 #[inline]
@@ -2225,22 +2140,15 @@ pub fn encode_append_entries_resp(
         .bool(busy);
 }
 
-/// Decode an AppendEntriesResponse payload. Accepts the 26-byte modern shape,
-/// the 25-byte shape (busy defaults to 0), or the legacy 17-byte shape
-/// (durable_index defaults to 0, which leaves the leader's `durability`
-/// progress slot for that replica unchanged).
+/// Decode an AppendEntriesResponse payload, or `None` on a short frame.
 /// Returns `(term, last_log_index, replica, success, durable_index, busy)`.
 #[inline]
 pub fn decode_append_entries_resp(buf: &[u8]) -> Option<(u64, u64, u8, bool, u64, bool)> {
-    let (term, last_index, replica_byte) = decode_term_index_replica(buf)?;
+    let mut r = Reader::new(buf, AE_RESP_LEN)?;
+    let (term, last_index, replica_byte) = (r.u64(), r.u64(), r.u8());
+    let (durable_index, busy) = (r.u64(), r.bool());
     let success = (replica_byte & 0x80) != 0;
     let replica = replica_byte & 0x7F;
-    // Both tail fields are optional on the wire: a 17-byte response
-    // carries neither, a 25-byte one carries `durable_index` only.
-    // Each decodes to its default when absent, so a peer emitting a
-    // narrower response stays readable.
-    let durable_index = Reader::new(buf, 25).map_or(0, |mut r| r.skip(17).u64());
-    let busy = Reader::new(buf, 26).is_some_and(|mut r| r.skip(25).bool());
     Some((term, last_index, replica, success, durable_index, busy))
 }
 
@@ -2374,7 +2282,7 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
 //
 // Two MSG_CLIENT_PROPOSAL payload shapes coexist on the leader's intake:
 //
-// 1. Legacy (untagged) — sent on consensus.proposals (in[1]):
+// 1. Untagged — sent on consensus.proposals (in[1]):
 //        payload = body
 //    No correlation back to the proposer; ack-on-durability has to be
 //    inferred (e.g. by FIFO heuristics in ack_tracker).

@@ -115,7 +115,7 @@ pub(super) unsafe fn drain_proposals(s: &mut Raft, sys: &SyscallTable, now: u64)
         return;
     }
 
-    // Legacy / untagged proposals (in[1]). The whole payload is the body;
+    // Untagged proposals (in[1]). The whole payload is the body;
     // the correlation slot stays zero so flush_proposal_batch emits no
     // MSG_PROPOSAL_ASSIGNED for these.
     //
@@ -218,7 +218,7 @@ pub(super) unsafe fn drain_proposals(s: &mut Raft, sys: &SyscallTable, now: u64)
             // correlation_id == 0 is reserved as "untagged"; if a producer
             // sends zero we still batch the body so the proposal isn't
             // lost, but no MSG_PROPOSAL_ASSIGNED will be emitted — same as
-            // the legacy path.
+            // on the untagged port.
             let body_len = plen - body_off;
             if !append_to_batch(
                 s,
@@ -535,7 +535,7 @@ pub(super) unsafe fn flush_proposal_batch(s: &mut Raft, sys: &SyscallTable) {
     record_tail_term(s, new_index, s.current_term);
 
     // Stamp the append time for this index so commit-advance can fold its
-    // age into clustor.raft.commit_latency_ms.
+    // age into `commit_latency_us`.
     let ts_slot = (s.last_log_index as usize) % COMMIT_TS_RING;
     s.commit_ts_index[ts_slot] = s.last_log_index;
     s.commit_ts_us[ts_slot] = dev_micros(sys);

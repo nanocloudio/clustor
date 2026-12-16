@@ -416,7 +416,7 @@ entries without images.
 static configuration. `MembershipView::leader` is mutated by the
 consumer when it observes a leader-changed signal (e.g. a new term
 on `consensus.leader_state`, or a term change in
-`consensus.metrics`). `members()` returns the configured voter
+`consensus.leader_state`). `members()` returns the configured voter
 set.
 
 In a group whose members change, read the configuration from
@@ -437,7 +437,7 @@ the same guarantee as its TOPOLOGY-INVARIANT.
 ## Leader change
 
 When a consumer observes a term jump on its leader (via
-`consensus.leader_state` or `consensus.metrics`), the safe protocol
+`consensus.leader_state`), the safe protocol
 is:
 
 1. Call `InflightTable::cancel_all()` to drop the entire pending

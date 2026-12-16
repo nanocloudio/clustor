@@ -137,8 +137,7 @@ the follower's locally durable WAL index, which the leader's
 replicator forwards as a synthesised `MSG_FSYNC_ACK` so quorum
 durability covers every voter. `busy = 1` marks a failure caused by
 follower WAL backpressure, not log divergence — the leader retries
-without rolling `next_index` back. Decoders accept the legacy 17- and
-25-byte shapes with the missing fields defaulting to zero.
+without rolling `next_index` back.
 
 Vote request (25 bytes): `[term:u64][candidate_id:u8]
 [last_log_index:u64][last_log_term:u64]`. Vote response (10 bytes):
@@ -150,7 +149,7 @@ under its own ids; there is no `high_rtt` field.
 | Id | Message | Notes |
 |---|---|---|
 | 0x10 | `MSG_CLIENT_PROPOSAL` | body is opaque; tagged form prefixes `[correlation_id:u64 LE]` (must be non-zero) on the `proposals_tagged` port |
-| 0x11 | `MSG_CLIENT_RESPONSE` | commit ack; internal v2 `[partition_id:u16][term:u64][index:u64]` |
+| 0x11 | `MSG_CLIENT_RESPONSE` | commit ack. From consensus: `[partition_id:u16][term:u64][index:u64]`; to a wire client the gateway sends the connection number in the place of the partition |
 | 0x12 / 0x13 | `MSG_ADMIN_COMMAND` / `_RESPONSE` | response's first byte is an `ADMIN_STATUS_*` code |
 | 0x14 | `MSG_PROPOSAL_ASSIGNED` | `[correlation_id:u64][partition_id:u16][wal_index:u64][term:u64]` (26 B) — binds a tagged proposal to its log index. The term is what makes the index name one entry: an index alone can be overwritten by conflict repair, so a proposer tracking acks matches on both |
 | 0x27 | `MSG_PROPOSAL_REFUSED` | `[correlation_id:u64][status:u8][leader_id:u8]` (10 B) on `proposal_assigned` — consensus refused a tagged proposal (`CLIENT_REJECT_*` status, see [errors.md](errors.md)); `leader_id` `0xFF` for none |
@@ -169,7 +168,6 @@ under its own ids; there is no `high_rtt` field.
 | 0x20 | `MSG_WAL_ENTRY` | entry to append |
 | 0x21 | `MSG_FSYNC_ACK` | `[term:u64][index:u64][replica:u8]` (17 B) — emitted by the WAL on `wal.flushed`, and synthesised by the replicator from follower AE responses |
 | 0x22 | `MSG_DURABILITY_PROOF` | `[partition_id:u16][term:u64][index:u64][replica:u8]` (19 B) — cross-partition fan-in to the ack tracker |
-| 0x23 | — | retired (`MSG_COMMITTED_BATCH`, a commit-horizon update consensus no longer emits); not reused |
 | 0x24 | `MSG_COMMITTED_ENTRY` | `[partition_id:u16][term:u64][index:u64][body...]` — per-entry committed stream in strict commit order per partition; body is opaque |
 | 0x25 | `MSG_WAL_TRUNCATE_ACK` | `[keep_through_index:u64][request_id:u32][durable:u8]` (13 B) — the WAL's answer to a truncation request; `durable = 0` means the suffix is still on disk and the tip must not be rewound |
 | 0x29 / 0x2A | `MSG_WAL_ENTRY_REQUEST` / `_REPLY` | random-access read-back; request `[request_id:u32][wal_index:u64]`, reply header `[request_id:u32][term:u64][index:u64][prev_term:u64]` (28 B) + body. Term 0 means the entry is not held: compacted away, or never in the ring a cold reader is served from. Term 0 and index 0, on a replication request only, mean the log has not taken the entry in yet: ask again |
@@ -232,19 +230,24 @@ orders any two configurations of one group. Carrying it on both snapshot records
 rebuilt from a snapshot know who the voters are, since the
 configuration entries that named them were compacted away.
 
-### Key management, telemetry, and membership (0x60–0x77)
+### Key management, node state, and membership (0x60–0x7B)
 
 `MSG_DEK_EPOCH` (0x60) and `MSG_CERT_REFRESH` (0x61) cover key
-management. The telemetry family:
+management. What a node knows of its partitions, and decides:
 
-- `MSG_METRICS` (0x70), `MSG_READYZ` (0x71), `MSG_WHY` (0x72).
-- `MSG_METRIC_SAMPLE` (0x73), 14 bytes:
-  `[module_id:u8][partition_id:u16][metric_id:u16][kind:u8][value:i64]`
-  with `kind` 0 = counter, 1 = gauge, 2 = histogram bucket.
-- 0x74, 0x75 and 0x79 are retired and reserved. HTTP framing is
-  not clustor's: the `operations` `request_in` / `response_out` ports
-  carry the fluxor SDK exchange contract's records, described in
-  [../guides/net_http.md](../guides/net_http.md).
+- `MSG_PARTITION_STATE` (0x78), `consensus` → `operations` every 250 ms for
+  each hosted partition, 105 bytes:
+  `[partition_id:u16][flags:u8][hold:u8][role:u8][leader:u8 (0xFF = unknown)][voters:u8][learners:u8][joint:u8][term:u64][last:u64][commit:u64][applied:u64][durable:u64]`
+  then `[lag:u64]` for each of the 7 replica ids. `flags` bit 0 is raft
+  ready, bit 1 apply caught up; `u64::MAX` is an absent `durable` or `lag`.
+  It is state: each record replaces the last one for its partition, and one
+  the channel had no room for is said again the next time round.
+- `MSG_TIMING_STATE` (0x7A), `session_directory` → `operations` once a
+  second: `[partition_id:u16][reason:u8]` (`TIMING_PAUSE_*`).
+- `MSG_READYZ` (0x71), `[ready:u8]`, and `MSG_WHY` (0x72), the three-byte
+  `/why` body: the node's verdicts, on `operations.readyz` and `why`.
+- `MSG_ADMIN_AUDIT` (0x7B), on `operations.audit_events` for each admission
+  decision: `[authorized:u8][role:u8][conn_id:u16]`.
 - `MSG_QUORUM_CONFIG` (0x76), raft → durability on the WAL-entry
   channel, 18 bytes:
   `[current:u8][joint:u8][joint_active:u8][learners:u8][initial:u8][site_map:u32][min_sites:u8][leader_term:u64]`.
@@ -271,12 +274,6 @@ management. The telemetry family:
   now, and only the leader fills it in. `durability_mode` is what the
   group commits under. Read it with `decode_membership_state`, and skip the
   other message types on the port.
-
-The `GET /metrics` export payload is a self-describing blob:
-`[magic:u8 = 0xC7][version:u8 = 1][record_count:u16 LE]` followed by
-`record_count` fixed 14-byte records identical to the
-`MSG_METRIC_SAMPLE` body, so a scraper iterates records with no
-per-module parser.
 
 ### Routing and session registry
 

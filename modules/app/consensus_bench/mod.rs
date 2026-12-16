@@ -6,7 +6,7 @@
 //! consensus + durability path (propose → append → fsync →
 //! commit). The numbers we care about — propose→commit
 //! latency and commit throughput — come from the already-instrumented
-//! producers (`clustor.raft.commit_latency_ms`, the commit component's
+//! producers (`commit_latency_us`, the commit component's
 //! `commit_advances`, the WAL fsync histogram). This module only drives
 //! offered load and reports how much it injected.
 //!
@@ -38,7 +38,6 @@ pub mod wire;
 pub mod wire_channels;
 use log_fmt::log_field;
 
-const METRICS_INTERVAL_MS: u64 = 1000;
 const BODY_MAX: usize = 1024;
 
 const PH_WARMUP: u8 = 0;
@@ -84,7 +83,6 @@ struct ModuleState {
     syscalls: *const SyscallTable,
     in_trigger: i32,    // in[0]: unused start trigger
     out_proposals: i32, // out[0]: MSG_CLIENT_PROPOSAL → consensus.proposals
-    out_metrics: i32,   // out[1]: MSG_METRIC_SAMPLE → operations
 
     total: u32,
     body_size: u16,
@@ -98,7 +96,6 @@ struct ModuleState {
     start_ms: u64,
     sent: u32,
     blocked: u32,
-    last_metrics_ms: u64,
     ring: ring_metrics::RingClock,
 
     body_buf: [u8; BODY_MAX],
@@ -137,13 +134,11 @@ pub unsafe extern "C" fn module_new(
         s.syscalls = sys;
         s.in_trigger = in_chan;
         s.out_proposals = out_chan;
-        s.out_metrics = dev_channel_port(sys, 1, 1);
 
         s.phase = PH_WARMUP;
         s.step_ctr = 0;
         s.sent = 0;
         s.blocked = 0;
-        s.last_metrics_ms = 0;
         s.start_ms = dev_millis(sys);
 
         s.ring = ring_metrics::RingClock::new();
@@ -263,7 +258,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             _ => {}
         }
 
-        emit_metrics(s, sys, now);
         if let Some(report) = s.ring.due(sys, now, 1) {
             report.run(sys, 0, ring_metrics::NODE, &samples(s));
         }
@@ -274,44 +268,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 /// Readings in [`samples`].
 const METRICS: usize = 3;
 
-/// What this module reports, in the order the manifest lists it. The
-/// metrics channel and the telemetry ring both publish this.
+/// What this module reports, in the order the manifest lists it.
 #[must_use]
-fn samples(s: &ModuleState) -> [(u16, u8, i64); METRICS] {
+fn samples(s: &ModuleState) -> [ring_metrics::Sample; METRICS] {
     [
-        (
-            wire::metric_ids::CBENCH_PHASE,
-            wire::METRIC_KIND_GAUGE,
-            i64::from(s.phase),
-        ),
-        (
-            wire::metric_ids::CBENCH_PROPOSALS_SENT,
-            wire::METRIC_KIND_COUNTER,
-            i64::from(s.sent),
-        ),
-        (
-            wire::metric_ids::CBENCH_BLOCKED,
-            wire::METRIC_KIND_COUNTER,
-            i64::from(s.blocked),
-        ),
+        ring_metrics::gauge("phase", i64::from(s.phase)),
+        ring_metrics::counter("proposals_sent", i64::from(s.sent)),
+        ring_metrics::counter("blocked", i64::from(s.blocked)),
     ]
-}
-
-/// Emit injector phase + counters as typed samples. The interesting
-/// consensus metrics live in the consensus module's raft and commit
-/// components.
-///
-/// # Safety
-/// `sys` must be a live syscall table.
-unsafe fn emit_metrics(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
-    if s.out_metrics < 0 {
-        return;
-    }
-    if now.wrapping_sub(s.last_metrics_ms) < METRICS_INTERVAL_MS {
-        return;
-    }
-    s.last_metrics_ms = now;
-
-    let mid = wire::SOURCE_ID_CONSENSUS_BENCH;
-    wire_channels::emit_metrics(sys, s.out_metrics, mid, 0, &samples(s));
 }

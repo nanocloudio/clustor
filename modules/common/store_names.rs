@@ -1,4 +1,4 @@
-//! Every on-disk name clustor's stores use, in one place (WP-F3a).
+//! Every on-disk name clustor's stores use, in one place.
 //!
 //! `durability` keeps a partition's WAL segments, segment floor, disk-full
 //! reserve, seal-allocator slots, snapshot files and snapshot pointer under
@@ -15,8 +15,7 @@
 //! | `Seal { slot }` | `<dir>/p<pppp>_seal<k>` | `<pp>SEAL<k>.WAL` |
 //! | `Snapshot { index }` | `<dir>/p<pppp>_<iiiiiiii>.snap` | `<pp><iiiiii>.SNA` |
 //! | `SnapPtrSlot { slot }` | `<dir>/p<pppp>_snapptr<k>.bin` | `<pp>SPTR<k>.SNA` |
-//! | `Meta` | `<dir>/meta`, or `<dir>/p<pppp>/meta` past partition 0 | `RAFT<PPPP>.MET` |
-//! | `MetaSlot { slot }` | `<dir>/meta<k>`, or `<dir>/p<pppp>/meta<k>` | `RAFT<PPPP>.M<k>` |
+//! | `MetaSlot { slot }` | `<dir>/meta<k>`, or `<dir>/p<pppp>/meta<k>` past partition 0 | `RAFT<PPPP>.M<k>` |
 //! | `WalStoreMarker` | `<dir>/wal.store` | `WAL.STO` |
 //! | `MetaStoreMarker` | `<dir>/meta.store` | `META.STO` |
 //!
@@ -52,8 +51,6 @@ pub enum Record {
     Snapshot { index: u64 },
     /// Snapshot pointer slot 0 or 1.
     SnapPtrSlot { slot: u8 },
-    /// The flat raft meta record.
-    Meta,
     /// Raft meta slot 0 or 1.
     MetaSlot { slot: u8 },
     /// `durability`'s store marker for its whole directory.
@@ -148,16 +145,11 @@ pub fn encode(
         match record {
             Record::WalStoreMarker => o.bytes(b"WAL.STO"),
             Record::MetaStoreMarker => o.bytes(b"META.STO"),
-            Record::Meta | Record::MetaSlot { .. } => {
+            Record::MetaSlot { slot } => {
                 o.bytes(b"RAFT");
                 o.hex(pid, 4, true);
-                match record {
-                    Record::MetaSlot { slot } => {
-                        o.bytes(b".M");
-                        o.byte(b'0' + (slot & 1));
-                    }
-                    _ => o.bytes(b".MET"),
-                }
+                o.bytes(b".M");
+                o.byte(b'0' + (slot & 1));
             }
             _ => {
                 o.hex(pid, 2, false);
@@ -182,10 +174,7 @@ pub fn encode(
                         o.byte(b'0' + (slot & 1));
                         o.bytes(b".SNA");
                     }
-                    Record::Meta
-                    | Record::MetaSlot { .. }
-                    | Record::WalStoreMarker
-                    | Record::MetaStoreMarker => {}
+                    Record::MetaSlot { .. } | Record::WalStoreMarker | Record::MetaStoreMarker => {}
                 }
             }
         }
@@ -198,16 +187,14 @@ pub fn encode(
     match record {
         Record::WalStoreMarker => o.bytes(b"wal.store"),
         Record::MetaStoreMarker => o.bytes(b"meta.store"),
-        Record::Meta | Record::MetaSlot { .. } => {
+        Record::MetaSlot { slot } => {
             if partition_id != 0 {
                 o.byte(b'p');
                 o.hex(pid, 4, false);
                 o.byte(b'/');
             }
             o.bytes(b"meta");
-            if let Record::MetaSlot { slot } = record {
-                o.byte(b'0' + (slot & 1));
-            }
+            o.byte(b'0' + (slot & 1));
         }
         _ => {
             o.byte(b'p');
@@ -234,10 +221,7 @@ pub fn encode(
                     o.byte(b'0' + (slot & 1));
                     o.bytes(b".bin");
                 }
-                Record::Meta
-                | Record::MetaSlot { .. }
-                | Record::WalStoreMarker
-                | Record::MetaStoreMarker => {}
+                Record::MetaSlot { .. } | Record::WalStoreMarker | Record::MetaStoreMarker => {}
             }
         }
     }

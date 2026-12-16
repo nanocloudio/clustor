@@ -1,4 +1,4 @@
-//! The committed-stream apply core (WP-B2): what every consumer of
+//! The committed-stream apply core: what every consumer of
 //! `consensus.committed_entries` and durability's `app_snapshot_ctl` does
 //! between the channel and its state machine.
 //!

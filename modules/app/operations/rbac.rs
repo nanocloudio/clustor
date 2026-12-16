@@ -6,9 +6,7 @@
 //! on the module's `denied` port. The decision is externally
 //! observable on both sides: `denied` carries the refusals, and the
 //! optional `authorized` port tees the commands that passed. Every
-//! evaluation emits a 3-byte
-//! audit envelope on `audit_events` and is counted by the
-//! [`telemetry`](super::telemetry) component.
+//! evaluation emits a `MSG_ADMIN_AUDIT` on `audit_events`.
 //!
 //! ## Identity binding
 //!
@@ -244,8 +242,8 @@ pub unsafe fn next_wire_command(r: &mut Rbac, sys: &SyscallTable, out: &mut [u8;
 
 /// Evaluate one admin command envelope `[conn_id:u16 LE][op_code:u8][body]`.
 /// Returns whether the command is authorized; the dispatch table
-/// delivers authorized envelopes to `admin::on_command` and pings
-/// `telemetry::on_legacy_envelope` — this component only judges.
+/// delivers authorized envelopes to `admin::on_command` — this component
+/// only judges.
 /// Denials answer on the `denied` port here.
 ///
 /// When the optional `authorized` port is wired, the authorized
@@ -298,13 +296,10 @@ pub unsafe fn evaluate(r: &mut Rbac, sys: &SyscallTable, origin: Origin, payload
         r.denied_count += 1;
     }
 
-    // Audit envelope: `[authorized:u8][role:u8][conn_id:u16 LE]`.
-    // External consumers see it on `audit_events`; the telemetry
-    // component counts it like any other `MSG_METRICS` envelope.
     if r.out_audit >= 0 && wire_channels::writable(sys, r.out_audit) {
         let cid = conn_id.to_le_bytes();
         let audit = [authorized as u8, role, cid[0], cid[1]];
-        wire_channels::channel_write_msg(sys, r.out_audit, wire::MSG_METRICS, &audit);
+        wire_channels::channel_write_msg(sys, r.out_audit, wire::MSG_ADMIN_AUDIT, &audit);
     }
 
     authorized

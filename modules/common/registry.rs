@@ -1,4 +1,4 @@
-//! Message-id bands and log-entry tags (WP-B4): who may use which id on a
+//! Message-id bands and log-entry tags: who may use which id on a
 //! channel shared with clustor, and which prefixes mark which entry bodies.
 //!
 //! **Message ids are channel-local.** A message type byte means something

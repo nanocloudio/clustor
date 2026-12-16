@@ -1,4 +1,4 @@
-//! The store marker (WP-F3a): a fixed-name record that says which format a
+//! The store marker: a fixed-name record that says which format a
 //! store directory was written in, so a build refuses a store it would
 //! misread instead of taking it for an empty one.
 //!

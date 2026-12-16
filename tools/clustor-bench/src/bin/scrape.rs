@@ -1,13 +1,14 @@
-//! `clustor-scrape` — bracketed `/metrics` scrape → JSON baseline record.
+//! `clustor-scrape` — two scrapes of `fluxor-collect` → a JSON baseline record.
 //!
 //! A checked-in, dependency-free runner, so baselines are reproducible and
-//! cross-project comparable. It scrapes the binary `/metrics` export at
+//! cross-project comparable. The node exports its telemetry ring to
+//! `fluxor-collect`, which serves it as Prometheus text; this reads that at
 //! window start and end, computes counter deltas + final gauges, and writes
 //! a JSON record carrying the provenance a baseline has to be read against:
 //! git SHA, config hash, target, run id, and workload parameters.
 //!
 //! Usage:
-//!   clustor-scrape --host 192.168.1.9:19090 --window 12 \
+//!   clustor-scrape --host 127.0.0.1:9464 --window 12 \
 //!       --config configs/consensus-bench-pi5.yaml --target pi5 \
 //!       --label l2-consensus --workload "offered=2000,batch=2" \
 //!       --out tests/hardware/baselines/l2-consensus-$(date +%Y%m%d).json
@@ -16,11 +17,7 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use clustor_common::metric_names::{reading, source_name};
-
-use clustor_bench::{
-    fnv1a64, http_get, json_str, parse_export, JsonObj, Snapshot, KIND_COUNTER, KIND_HISTOGRAM,
-};
+use clustor_bench::{fnv1a64, http_get, json_str, JsonObj, Snapshot};
 
 struct Args {
     host: String,
@@ -99,8 +96,8 @@ fn scrape(host: &str, path: &str, which: &str) -> Snapshot {
         eprintln!("[scrape] {which} scrape http error: {e}");
         std::process::exit(1);
     });
-    match parse_export(&body) {
-        Ok(samples) => Snapshot::from_samples(&samples),
+    match Snapshot::parse(&String::from_utf8_lossy(&body)) {
+        Ok(snapshot) => snapshot,
         Err(e) => {
             eprintln!("[scrape] {which} scrape parse error: {e}");
             std::process::exit(1);
@@ -129,51 +126,33 @@ fn main() {
     let elapsed_secs = window_start.elapsed().as_secs_f64();
     eprintln!(
         "[scrape] end window: {} start-records, {} end-records",
-        start.by_key.len(),
-        end.by_key.len()
+        start.by_series.len(),
+        end.by_series.len()
     );
 
-    // Per-metric records: counters as deltas, gauges/histograms as final value.
-    let mut metric_objs: Vec<String> = Vec::new();
-    let mut keys: Vec<_> = end.by_key.keys().copied().collect();
-    keys.sort_unstable();
-    for k in keys {
-        let s = end.by_key[&k];
-        let (mid, pid, met) = k;
-        // Histogram buckets are cumulative monotone counts just like
-        // counters; deltas isolate the benchmark window's distribution
-        // from the lifetime high-water.
-        let delta = if s.kind == KIND_COUNTER || s.kind == KIND_HISTOGRAM {
-            end.counter_delta(&start, k)
-        } else {
-            s.value
-        };
-        // A record from a build this table does not know keeps its numbers
-        // and has no name.
-        let source = source_name(mid).unwrap_or_default();
-        let reading = reading(mid, met);
-        let mut obj = JsonObj::new().str("source", source).str(
-            "name",
-            &reading.map_or_else(String::new, |r| r.name.to_lowercase()),
-        );
-        if let Some(index) = reading.and_then(|r| r.index) {
-            obj = obj.num("index", index);
-        }
-        metric_objs.push(
-            obj.num("module_id", mid)
-                .num("partition_id", pid)
-                .num("metric_id", met)
-                .num("kind", s.kind)
-                .num("start", start.get(k).unwrap_or(0))
-                .num("end", s.value)
-                .num("delta_or_value", delta)
-                .render(),
-        );
-    }
+    // Totals as how far they moved in the window, levels as they ended.
+    let metric_objs: Vec<String> = end
+        .by_series
+        .iter()
+        .map(|(series, &(kind, value))| {
+            let moved = if kind.is_total() {
+                end.delta(&start, series)
+            } else {
+                value
+            };
+            JsonObj::new()
+                .str("series", series)
+                .str("kind", kind.name())
+                .num("start", start.get(series).unwrap_or(0))
+                .num("end", value)
+                .num("delta_or_value", moved)
+                .render()
+        })
+        .collect();
     let metrics_arr = format!("[{}]", metric_objs.join(","));
 
     let record = JsonObj::new()
-        .str("schema", "clustor-bench/1")
+        .str("schema", "clustor-bench/2")
         .str("label", &a.label)
         .str("target", &a.target)
         .str("host", &a.host)
@@ -184,8 +163,8 @@ fn main() {
         .num("window_secs", a.window_secs)
         .num("elapsed_secs", format!("{elapsed_secs:.3}"))
         .str("workload", &a.workload)
-        .num("start_record_count", start.by_key.len())
-        .num("end_record_count", end.by_key.len())
+        .num("start_record_count", start.by_series.len())
+        .num("end_record_count", end.by_series.len())
         .raw("metrics", metrics_arr)
         .render();
 

@@ -66,17 +66,17 @@ index the WAL will accept next. A successful channel write only means
 the frame entered the WAL's input channel; this message is raft's only
 signal that a counted entry was never persisted. Raft resyncs its tip
 down to `expected_index − 1` and replays from there
-(the `RAFT_WAL_RESYNCS` counter counts the repairs).
+(the `raft_wal_resyncs` counter counts the repairs).
 
 ## HTTP status behaviour
 
 The operations module serves `GET /readyz`, `GET /why`,
-`GET /metrics`, `POST /propose`, and `POST /admin/<op>` through its
+`GET /status`, `POST /propose`, and `POST /admin/<op>` through its
 http component, behind wave's `http` module on the diagnostic
 listener.
 
-- `/readyz` answers with a one-byte body from the cached readiness
-  byte: 200 when non-zero, 503 otherwise.
+- `/readyz` answers with a one-byte body: 1 and 200 when the node is
+  ready, 0 and 503 otherwise.
 - Malformed HTTP is answered by wave at the wire; an unknown
   `/admin/<op>` name is answered 400 `unknown admin op`; any other
   unknown path is 404 `not found`.
@@ -91,7 +91,6 @@ listener.
   within 10 s is answered 408 `request body timeout`. Requests too
   large for wave's own wire buffers never reach this module; wave
   answers those itself.
-- `GET /metrics` answers the whole cached export in one record.
 - A requester ABORT ends the exchange: nothing is written for it,
   including a deferred `/propose` answer.
 - `POST /propose` (the synchronous write bridge) answers 200

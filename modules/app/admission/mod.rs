@@ -76,8 +76,7 @@ fluxor_rt::define_params! {
     3, sample_period_ms, u16, 100
         => |s, d, len| { s.flow.sample_period_ms = p_u16(d, len, 0, 100).max(1); };
 
-    // Optional wall-clock admission rate. Zero preserves the legacy absolute
-    // pool publication contract; non-zero derives each published grant from
+    // Optional wall-clock admission rate. Zero publishes the absolute pool; non-zero derives each published grant from
     // actual elapsed milliseconds, so adaptive scheduler cadence cannot alter
     // the configured requests/second.
     4, entry_rate_per_sec, u16, 0
@@ -109,7 +108,6 @@ struct ModuleState {
     /// Per-component step-time histograms (§8 rule 8), owned by the
     /// dispatch table: [proof_cache, read_gate, flow].
     comp_step: [step_accounting::CompStepHist; 3],
-    comp_step_last_ms: u64,
     ring: ring_metrics::RingClock,
 }
 
@@ -161,10 +159,8 @@ pub unsafe extern "C" fn module_new(
         s.proof_cache.out_fallback = dev_channel_port(sys, 1, 2);
         s.read_gate.out_permits = dev_channel_port(sys, 1, 3);
         s.flow.out_credits = dev_channel_port(sys, 1, 4);
-        s.flow.out_metrics = dev_channel_port(sys, 1, 5);
 
         s.comp_step = [step_accounting::CompStepHist::new(); 3];
-        s.comp_step_last_ms = 0;
         s.ring = ring_metrics::RingClock::new();
 
         set_defaults(s);
@@ -217,20 +213,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         flow::step(&mut s.flow, sys, now);
         s.comp_step[2].record(dev_micros(sys).wrapping_sub(t0));
 
-        // Per-component step accounting (§8 rule 8): publish each
-        // component's step-time histogram every second under its own
-        // source id.
-        if now.wrapping_sub(s.comp_step_last_ms) >= 1000 {
-            s.comp_step_last_ms = now;
-            const COMP_IDS: [u8; 3] = [
-                wire::SOURCE_ID_PROOF_CACHE,
-                wire::SOURCE_ID_READ_GATE,
-                wire::SOURCE_ID_FLOW,
-            ];
-            for (h, &id) in s.comp_step.iter().zip(COMP_IDS.iter()) {
-                h.emit(sys, s.flow.out_metrics, id, 0);
-            }
-        }
         if let Some(report) = s.ring.due(sys, now, 1) {
             report.run(sys, 0, ring_metrics::NODE, &flow::samples(&mut s.flow, now));
             for (i, hist) in s.comp_step.iter().enumerate() {

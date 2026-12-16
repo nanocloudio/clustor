@@ -23,11 +23,6 @@ name = "snapshot_ctl"
 direction = "input"
 content_type = "OctetStream"
 
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 # State-machine snapshot export to durability.app_snapshot_body.
 # Carries one or more `MSG_APP_SNAPSHOT_CHUNK` envelopes terminated by
 # `done = 1`. Emitted in response to a `MSG_APP_SNAPSHOT_REQUEST`.

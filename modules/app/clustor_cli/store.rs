@@ -1,4 +1,4 @@
-//! The offline store verbs (WP-D1–D3): `wal-ls | wal-verify | wal-dump |
+//! The offline store verbs: `wal-ls | wal-verify | wal-dump |
 //! wal-tail | wal-truncate`, `meta-dump` and `snapshot-inspect |
 //! snapshot-verify`, over the files a node left on disk.
 //!
@@ -137,7 +137,7 @@ pub fn name_operand(path: &[u8]) -> Option<Named> {
     match base {
         b"wal.store" => return dir(Operand::WalStore, false, None),
         b"meta.store" => return dir(Operand::MetaStore, false, None),
-        b"meta" | b"meta0" | b"meta1" => {
+        b"meta0" | b"meta1" => {
             // `<dir>/meta*` is partition 0; `<dir>/p<pppp>/meta*` names
             // partition pppp, one level down.
             let parent = &path[..dir_len];
@@ -190,7 +190,7 @@ pub fn name_operand(path: &[u8]) -> Option<Named> {
     }
     if base.len() == 12 && base.starts_with(b"RAFT") && base[8] == b'.' {
         let ext = &base[9..];
-        if ext == b"MET" || ext == b"M0" || ext == b"M1" {
+        if ext == b"M0" || ext == b"M1" {
             let p = hex_val(&base[4..8], true)?;
             return dir(Operand::MetaStore, true, Some(p as u16));
         }
@@ -1486,7 +1486,7 @@ fn step_meta(s: &mut State, fs: &impl Fs) -> Step {
     let slot = s.job.slot;
     if s.job.phase == P_META_OPEN {
         if usize::from(slot) >= META_SLOTS {
-            return meta_done(s, fs);
+            return meta_done(s);
         }
         if !path_of(s, Record::MetaSlot { slot }) {
             return io_fail(s, fs, b"naming", -1);
@@ -1582,7 +1582,7 @@ fn membership_fields(s: &mut State, m: &wire::Membership) {
     }
 }
 
-fn meta_done(s: &mut State, fs: &impl Fs) -> Step {
+fn meta_done(s: &mut State) -> Step {
     let decision = meta_slot::decide_meta(&s.job.meta);
     if s.command == super::CMD_FORCE_GROUP {
         if let MetaDecision::Adopt(slot, r) = decision {
@@ -1601,20 +1601,6 @@ fn meta_done(s: &mut State, fs: &impl Fs) -> Step {
             Some(Run::Exit(EXIT_CLEAN))
         }
         MetaDecision::Fresh => {
-            // Fresh unless a legacy flat record is present, which this
-            // build has no decode path for (`META_REFUSED_FLAT`).
-            if !path_of(s, Record::Meta) {
-                return io_fail(s, fs, b"naming", -1);
-            }
-            let f = fs.open(&s.job.path[..s.job.path_len]);
-            if later(f) {
-                return None;
-            }
-            if f >= 0 {
-                fs.close(f);
-                say(s, b"boot: refuses (a legacy flat record, no slot: a store this build cannot read; recovery is replace-node)\n");
-                return Some(Run::Exit(EXIT_TAINTED));
-            }
             say(s, b"boot: fresh (nothing to adopt, nothing refused)\n");
             Some(Run::Exit(EXIT_CLEAN))
         }

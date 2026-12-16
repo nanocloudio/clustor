@@ -146,6 +146,7 @@ wiring:
   # ── Persistence ───────────────────────────────────────────
   - from: consensus.log_append
     to: durability.entries
+    rate: transaction
   - from: durability.replay_complete
     to: consensus.wal_replay_complete
     rate: transaction
@@ -206,17 +207,10 @@ wiring:
   - from: operations.raft_proposal
     to: consensus.proposals
 
-  # ── Telemetry ─────────────────────────────────────────────
-  - from: consensus.metrics
-    to: operations.ingest
-  - from: durability.metrics
-    to: operations.ingest
-  - from: admission.metrics
-    to: operations.ingest
-  - from: peer_router.metrics
-    to: operations.ingest
-  - from: gateway.metrics
-    to: operations.ingest
+  # ── Health ────────────────────────────────────────────────
+  # What `/readyz`, `/why` and `/status` answer from.
+  - from: consensus.partition_state
+    to: operations.partition_state
 
   # ── HTTP diagnostic surface ──────────────────────────────────
   - from: linux_net.net_out
@@ -240,9 +234,8 @@ curl -i http://127.0.0.1:19090/readyz
 curl -X POST --data 'hello' http://127.0.0.1:19090/propose
 # "committed" — the entry was replicated, fsynced, and applied
 
-curl -s http://127.0.0.1:19090/metrics | wc -c
-# non-zero: the binary metrics export (decode with clustor-scrape,
-# see tools/clustor-bench)
+curl -s http://127.0.0.1:19090/status
+# one line per partition: role, term, indexes, members, ready=1
 ```
 
 Ctrl+C stops the node. Each run starts clean: node state (the WAL
@@ -363,6 +356,7 @@ wiring:
   # ── Persistence ────────────────────────────────────────────
   - from: consensus.log_append
     to: durability.entries
+    rate: transaction
   - from: durability.replay_complete
     to: consensus.wal_replay_complete
     rate: transaction
@@ -427,17 +421,10 @@ wiring:
   - from: operations.raft_proposal
     to: consensus.proposals
 
-  # ── Telemetry ──────────────────────────────────────────────
-  - from: consensus.metrics
-    to: operations.ingest
-  - from: durability.metrics
-    to: operations.ingest
-  - from: admission.metrics
-    to: operations.ingest
-  - from: peer_router.metrics
-    to: operations.ingest
-  - from: gateway.metrics
-    to: operations.ingest
+  # ── Health ─────────────────────────────────────────────────
+  # What `/readyz`, `/why` and `/status` answer from.
+  - from: consensus.partition_state
+    to: operations.partition_state
 
   # ── HTTP diagnostic surface ──────────────────────────────────
   - from: linux_net.net_out
@@ -544,7 +531,7 @@ set and every channel edge between them. The module list is short --
 admission), `consensus` (elections, replication, apply),
 `durability` (WAL, quorum tracking, snapshots), `control_plane`
 (proof and placement feed), `admission` (read gate and flow
-control), `operations` (admin, telemetry, diagnostic HTTP) — and
+control), `operations` (admin, readiness, diagnostic HTTP) — and
 the wiring below it is the substrate's actual topology.
 [architecture/modules.md](../architecture/modules.md) explains each
 edge group.
@@ -572,7 +559,6 @@ Each node's `operations` module serves, on `__HTTP_PORT__`:
 | `GET /readyz`      | 200 when ready, 503 otherwise; one-byte body |
 | `GET /status`      | text: role, term, indexes, members and follower lag, one line per partition |
 | `GET /why`         | three bytes: version (2), timing-pause reason, raft hold reason |
-| `GET /metrics`     | binary metrics export (see [architecture/observability.md](../architecture/observability.md)) |
 | `POST /propose`    | submits the body (≤ 1 KiB) as a replicated entry; answers `committed` when applied, 503 on timeout or reject |
 | `POST /admin/<op>` | admin commands (`freeze`, `thaw`, …); see [architecture/modules.md](../architecture/modules.md) |
 

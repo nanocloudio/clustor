@@ -32,10 +32,7 @@ absent so that "absent here is a bug" stays a checkable claim:
   Current cases: `PENDING_BODY_CAP`, `PROPOSAL_BATCH_CAP`,
   `MEMORY_ENTRY_BODY_CAP`, `PROPOSAL_BUF` and `MSG_BUF` are each
   `wal_frame::MAX_ENTRY_BODY`, and `DEMUX_BUF` is that plus a frame
-  header; `CMD_MAX` derives from `ENV_BUF`, `EXPORT_BUDGET` and
-  `METRICS_CACHE` from `SAFE_EXPORT_MAX` (via the named
-  `METRICS_CACHE_SLACK` delta, kept so the cap has one source rather
-  than a second literal), `RESP_BODY_MAX` from the exchange contract
+  header; `CMD_MAX` derives from `ENV_BUF`, `RESP_BODY_MAX` from the exchange contract
   record's own bounds, `SEND_STAGE_MAX` from
   `ROUTE_FRAME_MAX`, `SR_MAX_CMD` from `SR_MAX_WRAPPED_KEY`, `TR_MAX_CMD`,
   `VB_MAX_CMD`, `FO_MAX_CMD`, `RG_MAX_CMD`, `OP_MAX_CMD`, `AT_MAX_CMD` and `RS_MAX_CMD` from the transport, VIP, failover, region, operation, attachment and reservation command layouts (`TR_WIRE_REPLY_LEN` from the transport reply and its token trailer), the session directory's `CMD_MAX`,
@@ -111,14 +108,12 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | Concurrent partition migrations | `MAX_ACTIVE` | modules/app/control_plane/migration.rs | 1 | Semantic: one slot is the enforceable form of MIG-SERIAL. Concurrent migrations across disjoint groups need a per-group lock first — a control-plane design step, not a larger array here. |
 | Conflict-repair truncation hold | `TRUNCATE_HOLD_TIMEOUTS` | modules/app/consensus/raft.rs | — | Semantic; typed value 3 (election timeouts). While held, the node NACKs every AppendEntries, refuses candidacy and suspends the no-op. A WAL that never answers — latched failure, unopenable segment, only one direction of the pair wired — would otherwise take the node out of replication permanently, so the request is abandoned at this bound. Wide enough that ordinary fsync latency and a re-sent request never reach it. |
 | Non-voter auto-promotion lag | `VOTING_LAG_THRESHOLD` | modules/app/consensus/replicator.rs | — | Semantic; typed value 64 entries. How far behind a non-voting peer may be before it promotes to voting, which is when its `match_index` starts counting toward quorum. Smaller completes a joint transition sooner; larger biases toward "the new voter is genuinely caught up". |
-| Cached small HTTP envelopes | `ENVELOPE_CACHE` | modules/app/operations/http.rs | 1024 | Shape: bounds the cached `/readyz` and `/why` envelopes, which carry a single status byte. |
 | `/status` text | `STATUS_MAX` | modules/app/operations/http.rs | 4096 | Shape: one line per partition, rendered on request. A node whose partitions do not fit (about twenty ordinary lines) ends the text with `truncated=1`; `/readyz` still answers for them all. |
 | Snapshot verify read granularity | `SNAP_VERIFY_CHUNK` | modules/app/durability/snapshot.rs | 1024 | Shape: read granularity for the finalise-time CRC pass and the boot-time integrity check. A stack buffer, not module state — snapshot bodies are streamed, never held whole. |
 | Session-directory snapshot chunk | `SNAP_CHUNK` | modules/app/session_directory/mod.rs | 1024 | Shape: export chunk body. The image streams one record per live slot per namespace (~300 bytes a session, ~230 a flow, ~1.2 KiB a VIP binding) plus the timing section, so an idle rig exports in one chunk and a profile-sized export spans steps; the staging buffer is one chunk plus one unit, independent of the profile. |
 | Peer authority | `PEER_AUTHORITY_MAX` | modules/app/peer_router/mod.rs | 64 | Shape: the longest `host[:port]` a `peerN` parameter carries. A 63-byte DNS label with a port fits, which is the longest single label the wire allows; a longer value leaves that peer unconfigured rather than truncated, because a prefix of a name is a different host. One buffer per peer in module state, so the cost is `MAX_NODES × 64` B. |
 | Peer key fingerprint | `PEER_FP_MAX` | modules/app/peer_router/mod.rs | 32 | Shape: longest key fingerprint `MSG_PEER_IDENTITY` carries (SHA-256). |
 | Peer/client connection staging | `BUF_SIZE` | modules/app/peer_router/mod.rs | 8192 | Shape: per-connection staging, pinned to fluxor's `CHANNEL_BUFFER_SIZE` — nothing larger can transit a channel. Undersizing this drops frames silently at every hop (`channel_read_msg` discards oversized payloads, encoders return 0): followers wedge on the replication path and clients time out on the response path. |
-| `/metrics` export staging | `EXPORT_BUF_LEN` | modules/app/operations/telemetry.rs | 8192 | Capacity: one full channel ring. `SAFE_EXPORT_MAX` is the byte budget actually applied when building the payload, so an export always fits one atomic frame. |
 | WAL replay-complete handshake attempts | `REPLAY_REEMIT_MAX_ATTEMPTS` | modules/app/durability/wal.rs | — | Semantic; typed value 256. `MSG_WAL_REPLAY_COMPLETE` is re-emitted on a cadence rather than once, because a lone message written before raft's first pump can be missed across the SPSC bridge. raft ignores duplicates, so re-emission is idempotent — but after the last attempt the handshake stops, and a raft that still has not consumed it stays `awaiting_replay` with proposal intake wedged. |
 | Disk reserve floor | `RESERVE_FLOOR_BYTES` | modules/app/durability/wal_reserve.rs | — | Semantic; typed value `1 << 20` (1 MiB). The smallest reserve made; the size is `max(disk_reserve_bytes, floor, 2 × last snapshot body)`. A snapshot larger than the reserve in place is logged (`[wal] reserve below snapshot`): the next disk-full recovery may not have room for it. |
 | Released-reserve wait | `REMAKE_AFTER_MS` | modules/app/durability/wal_reserve.rs | — | Semantic; typed value 10 000 (`u64`, ms). After a disk-full release the reserve is made again once a snapshot lands, or after this long without one (nothing new to snapshot: compaction already freed what it can). Appends stay held until it is back. |
@@ -228,9 +223,7 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | RBAC connection identities | `IDENTITY_SLOTS` | modules/app/operations/rbac.rs | 32 | Fail-closed capacity: a full table evicts its oldest binding, and with identity wired a connection with no binding is denied (never judged as `default_role`); the eviction is counted. Bindings die with their slot's revoke, so the table holds only connections that reported a verified identity and are still open. |
 | RBAC role keys | `ROLE_KEYS_MAX` | modules/app/operations/rbac.rs | 4 | Key fingerprints pinned per role (`operator_keyN`, `observer_keyN`); a fifth pins nothing. |
 | RBAC SVID prefix | `SVID_PREFIX_MAX` | modules/app/operations/rbac.rs | 64 | Identity matching sees at most this prefix; longer identities are truncated for role matching and require collision-safe provisioning. |
-| Telemetry metric slots | `METRIC_SLOTS` | modules/app/operations/telemetry.rs | 360 | LRU-evicts the oldest metric and increments an eviction counter, so `/metrics` from a node hosting several partitions is incomplete; the telemetry ring carries them all. `/readyz`, `/why` and `/status` do not read this table. |
 | Partitions a node answers readiness for | `PARTITION_ROWS` | modules/app/operations/partitions.rs | 64 | Fail-closed capacity: tracks the engine's `K_MAX`. A partition past it has no row, and the node then answers `/readyz` 503 and names it in `/status` as `untracked=`. |
-| Metrics export payload | `SAFE_EXPORT_MAX` | modules/app/operations/telemetry.rs | 7400 | The export must fit one atomic channel frame; records past the budget are dropped and counted in the eviction metric. |
 
 ## Notes
 
@@ -385,7 +378,6 @@ CMD_RING | modules/app/operations/admin.rs | 16
 MAX_ACTIVE | modules/app/control_plane/migration.rs | 1
 TRUNCATE_HOLD_TIMEOUTS | modules/app/consensus/raft.rs | 3
 VOTING_LAG_THRESHOLD | modules/app/consensus/replicator.rs | 64
-ENVELOPE_CACHE | modules/app/operations/http.rs | 1024
 STATUS_MAX | modules/app/operations/http.rs | 4096
 REQ_SLOTS | modules/app/operations/http.rs | 4
 SNAP_VERIFY_CHUNK | modules/app/durability/snapshot.rs | 1024
@@ -393,7 +385,6 @@ SNAP_CHUNK | modules/app/session_directory/mod.rs | 1024
 PEER_AUTHORITY_MAX | modules/app/peer_router/mod.rs | 64
 PEER_FP_MAX | modules/app/peer_router/mod.rs | 32
 BUF_SIZE | modules/app/peer_router/mod.rs | 8192
-EXPORT_BUF_LEN | modules/app/operations/telemetry.rs | 8192
 REPLAY_REEMIT_MAX_ATTEMPTS | modules/app/durability/wal.rs | 256
 NO_SPACE_RESEND_MS | modules/app/durability/wal.rs | 1000
 RESERVE_FLOOR_BYTES | modules/app/durability/wal_reserve.rs | 1 << 20
@@ -494,9 +485,7 @@ TM_MAX_OWNERS | modules/common/timing.rs | 4
 IDENTITY_SLOTS | modules/app/operations/rbac.rs | 32
 ROLE_KEYS_MAX | modules/app/operations/rbac.rs | 4
 SVID_PREFIX_MAX | modules/app/operations/rbac.rs | 64
-METRIC_SLOTS | modules/app/operations/telemetry.rs | 360
 PARTITION_ROWS | modules/app/operations/partitions.rs | 64
-SAFE_EXPORT_MAX | modules/app/operations/telemetry.rs | 7400
 MAX_ENTRY_PUMP_RECORDS | modules/app/durability/wal.rs | 8
 MAX_SYNC_FSYNC_RECORDS | modules/app/durability/wal.rs | 4
 REPLAY_FRAMES_PER_STEP | modules/app/durability/wal.rs | 4
@@ -518,13 +507,6 @@ so the count reaching zero means the register is complete rather than that
 someone stopped reading the report.
 
 ```limit-register-exempt
-# Telemetry metric ids whose names end in a capacity word: a number naming a
-# series, not a bound anything reaches.
-APPLY_QUEUE_DEPTH | modules/common/wire_metrics.rs | -
-REPL_INFLIGHT_DEPTH | modules/common/wire_metrics.rs | -
-TIMING_DUE_DEPTH | modules/common/wire_metrics.rs | -
-WAL_PENDING_DEPTH | modules/common/wire_metrics.rs | -
-RAFT_REPLAY_LOST_ENTRIES | modules/common/wire_metrics.rs | -
 # How many readings a component reports: the length of its own list.
 METRICS | modules/app/consensus/apply.rs | -
 METRICS | modules/app/consensus/raft.rs | -
@@ -532,7 +514,6 @@ METRICS | modules/app/consensus/replicator.rs | -
 METRICS | modules/app/durability/snapshot.rs | -
 METRICS | modules/app/durability/wal.rs | -
 METRICS | modules/app/operations/http.rs | -
-METRICS | modules/app/operations/telemetry.rs | -
 METRICS | modules/app/peer_router/mod.rs | -
 METRICS | modules/app/session_directory/mod.rs | -
 # A message type byte (the Raft AppendEntries RPC), not an entry count.
@@ -567,7 +548,6 @@ SEAL_BUF | modules/app/durability/snapshot.rs | -
 MAX_ENTRY_LEN | modules/common/wal_frame.rs | -
 CMD_MAX | modules/app/operations/admin.rs | -
 RESP_BODY_MAX | modules/app/operations/http.rs | -
-EXPORT_BUDGET | modules/app/operations/telemetry.rs | -
 CLIENT_FRAME_MAX | modules/app/peer_router/mod.rs | -
 INB_STASH_MAX | modules/app/peer_router/mod.rs | -
 SEND_STAGE_MAX | modules/app/peer_router/mod.rs | -
@@ -601,9 +581,4 @@ RS_ST_CAPACITY | modules/common/reservation_registry.rs | -
 # named for the records it streams reads as a count — this is a cursor
 # position, and nothing is bounded by it.
 SR_EXPORT_TIMING_ENTRIES | modules/common/session_registry.rs | -
-
-# Phase tags. The convention keys on the NAME, and a phase named for what
-# it loads reads as a slot count — this is a state value, and nothing is
-# bounded by it.
-ML_SLOTS | modules/app/consensus/raft_meta.rs | -
 ```

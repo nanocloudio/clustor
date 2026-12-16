@@ -39,7 +39,7 @@ accepts_record = 8192
 # TLS-verified peer identity from foundation/tls (when wired). Carries
 # `MSG_PEER_IDENTITY` envelopes binding `conn_id → replica_id` after
 # the handshake completes. A non-empty SVID is preferred over the
-# legacy plaintext identity handshake; mismatches between the two
+# plaintext identity handshake; mismatches between the two
 # void the connection's Raft binding.
 [[ports]]
 name = "tls_identity"
@@ -66,17 +66,10 @@ name = "raft_rpc"
 direction = "output"
 content_type = "OctetStream"
 
-# MSG_METRIC_SAMPLE fan-in to operations.ingest. Appended
-# last so net_out/cleartext/peer_rx/raft_rpc keep output indices 0-3.
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 # The connections this router dials, when they go through a transport of
 # their own: a TLS client in front of the dials beside a TLS server in
 # front of the listener, each in the one role it holds. Unwired, dials
-# share `net_in`/`net_out`. Appended last so every earlier index holds.
+# share `net_in`/`net_out`.
 [[ports]]
 name = "dial_in"
 direction = "input"
@@ -92,19 +85,19 @@ content_type = "OctetStream"
 # `identity` input) that judges a client's commands by its key. A slot
 # that closes is revoked. A connection's frames wait for its identity
 # when this is wired, and one whose identity cannot be delivered is
-# closed. Appended last so every earlier index holds.
+# closed.
 [[ports]]
 name = "client_identity"
 direction = "output"
 content_type = "OctetStream"
 
-# out[7]: ADD_LEARNER for a learner slot (`voters`) whose principal bound,
+# out[6]: ADD_LEARNER for a learner slot (`voters`) whose principal bound,
 # as MSG_ADMIN_COMMAND for operations.admin_requests (the local, already-
 # authorized path). Left unwired, a bound learner slot is not admitted.
 [[ports]]
 name = "learner_admin"
 direction = "output"
-index = 7
+index = 6
 content_type = "OctetStream"
 
 [observability]

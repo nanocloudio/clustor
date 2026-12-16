@@ -3,9 +3,9 @@ name = "clustor-bench"
 version.workspace = true
 edition = "2021"
 publish = false
-description = "Off-DUT benchmark harness for clustor: /metrics scrape + parser (clustor-scrape) and open-loop load generator (clustor-loadgen). Std-only, no external deps (RFC §5)."
+description = "Off-DUT benchmark harness for clustor: fluxor-collect scrape + parser (clustor-scrape) and open-loop load generator (clustor-loadgen). Std-only, no external deps."
 
-# std-only by design: this is the driver-host tool (RFC §1, 192.168.1.10), it
+# std-only by design: this is the driver-host tool (192.168.1.10), it
 # never runs on fluxor, and taking no third-party deps means it builds on an
 # offline Pi. Networking is raw std::net; JSON + the latency histogram are
 # hand-rolled in lib.rs. The only dependency is the in-workspace

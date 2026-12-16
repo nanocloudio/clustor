@@ -5,52 +5,25 @@ use super::*;
 /// The directory's counters and applied position, in the order the
 /// manifest lists them; [`timing_samples`] follows them there.
 #[must_use]
-pub(super) fn samples(s: &ModuleState) -> [(u16, u8, i64); METRICS] {
-    let kc = wire::METRIC_KIND_COUNTER;
-    let kg = wire::METRIC_KIND_GAUGE;
+pub(super) fn samples(s: &ModuleState) -> [ring_metrics::Sample; METRICS] {
     [
-        (
-            wire::metric_ids::SDIR_APPLIED_OK,
-            kc,
-            i64::from(s.applied_ok),
-        ),
-        (
-            wire::metric_ids::SDIR_APPLIED_REJECTED,
-            kc,
-            i64::from(s.applied_rejected),
-        ),
-        (
-            wire::metric_ids::SDIR_REQUESTS_IN,
-            kc,
-            i64::from(s.requests_in),
-        ),
-        (
-            wire::metric_ids::SDIR_REPLIES_OUT,
-            kc,
-            i64::from(s.replies_out),
-        ),
-        (
-            wire::metric_ids::SDIR_STREAM_GAPS,
-            kc,
-            i64::from(s.stream_gaps),
-        ),
-        (
-            wire::metric_ids::SDIR_RECOVERY_EPOCH,
-            kg,
-            i64::from(s.registry.recovery_epoch),
-        ),
-        (
-            wire::metric_ids::SDIR_APPLIED_INDEX,
-            kg,
+        ring_metrics::counter("sdir_applied_ok", i64::from(s.applied_ok)),
+        ring_metrics::counter("sdir_applied_rejected", i64::from(s.applied_rejected)),
+        ring_metrics::counter("sdir_requests_in", i64::from(s.requests_in)),
+        ring_metrics::counter("sdir_replies_out", i64::from(s.replies_out)),
+        ring_metrics::counter("sdir_stream_gaps", i64::from(s.stream_gaps)),
+        ring_metrics::gauge("sdir_recovery_epoch", i64::from(s.registry.recovery_epoch)),
+        // The last index the directory applied.
+        ring_metrics::gauge(
+            "sdir_applied_index",
             s.subscriber.cursor(s.partition_id) as i64,
         ),
     ]
 }
 
-/// The deterministic-timing series. The metrics channel and the telemetry
-/// ring both publish this.
+/// The deterministic-timing series.
 #[must_use]
-pub(super) fn timing_samples(s: &ModuleState) -> [(u16, u8, i64); 9] {
+pub(super) fn timing_samples(s: &ModuleState) -> [ring_metrics::Sample; 9] {
     let logical = s.registry.timing.logical_now_ms();
     let lag = if is_leader(s) && s.last_unix_ms > 0 {
         s.last_unix_ms.saturating_sub(logical)
@@ -58,51 +31,27 @@ pub(super) fn timing_samples(s: &ModuleState) -> [(u16, u8, i64); 9] {
         0
     };
     [
-        (
-            wire::metric_ids::TIMING_LOGICAL_TIME_MS,
-            wire::METRIC_KIND_GAUGE,
-            logical as i64,
-        ),
-        (
-            wire::metric_ids::TIMING_LOGICAL_LAG_MS,
-            wire::METRIC_KIND_GAUGE,
-            lag as i64,
-        ),
-        (
-            wire::metric_ids::TIMING_ADVANCE_TOTAL,
-            wire::METRIC_KIND_COUNTER,
-            s.time_advance_applied as i64,
-        ),
-        (
-            wire::metric_ids::TIMING_DRAIN_TOTAL,
-            wire::METRIC_KIND_COUNTER,
-            s.time_drain_applied as i64,
-        ),
-        (
-            wire::metric_ids::TIMING_DEADLINES_ACTIVE,
-            wire::METRIC_KIND_GAUGE,
-            s.registry.timing.live as i64,
-        ),
-        (
-            wire::metric_ids::TIMING_DUE_DEPTH,
-            wire::METRIC_KIND_GAUGE,
-            s.registry.timing.due_depth() as i64,
-        ),
-        (
-            wire::metric_ids::TIMING_FIRED_TOTAL,
-            wire::METRIC_KIND_COUNTER,
-            s.registry.deadlines_fired as i64,
-        ),
-        (
-            wire::metric_ids::TIMING_NOOP_TOTAL,
-            wire::METRIC_KIND_COUNTER,
-            s.registry.deadline_noop as i64,
-        ),
-        (
-            wire::metric_ids::TIMING_PAUSE_REASON,
-            wire::METRIC_KIND_GAUGE,
-            s.pause_reason as i64,
-        ),
+        // Committed PRG logical time (ms since epoch).
+        ring_metrics::gauge("timing_logical_time_ms", logical as i64),
+        // Disciplined wall time minus logical time on the leader (staleness /
+        // lateness signal). 0 on followers.
+        ring_metrics::gauge("timing_logical_lag_ms", lag as i64),
+        // Committed TimeAdvance entries applied.
+        ring_metrics::counter("timing_advance_total", s.time_advance_applied as i64),
+        // Committed TimeDrain entries applied.
+        ring_metrics::counter("timing_drain_total", s.time_drain_applied as i64),
+        // Live deadlines in the index.
+        ring_metrics::gauge("timing_deadlines_active", s.registry.timing.live as i64),
+        // Due-but-undelivered backlog (drain depth).
+        ring_metrics::gauge("timing_due_depth", s.registry.timing.due_depth() as i64),
+        // Due handlers that performed their domain transition.
+        ring_metrics::counter("timing_fired_total", s.registry.deadlines_fired as i64),
+        // Due handlers that were deterministic no-ops (generation mismatch /
+        // object gone).
+        ring_metrics::counter("timing_noop_total", s.registry.deadline_noop as i64),
+        // Why time production is paused on this node (`TIMING_PAUSE_*`), 0 =
+        // producing / not applicable.
+        ring_metrics::gauge("timing_pause_reason", s.pause_reason as i64),
     ]
 }
 
@@ -242,33 +191,17 @@ pub(super) unsafe fn mon_reply(s: &mut ModuleState, reply: &SessionReply) {
     let _ = dev_mon_session(sys, &session, &ev, mon_ptr, 192);
 }
 
-/// Heartbeat metrics.
+/// Say why logical time is paused, for `/why`, and report on the ring.
 ///
 /// # Safety
 /// The module ABI: `sys` is the live syscall table.
 pub(super) unsafe fn report(s: &mut ModuleState, sys: &SyscallTable) {
     let now = dev_millis(sys);
-    if now.wrapping_sub(s.last_metrics_ms) >= 1000 && s.out_metrics >= 0 {
-        s.last_metrics_ms = now;
-        let mut buf = [0u8; 32];
-        buf[0..8].copy_from_slice(&s.subscriber.cursor(s.partition_id).to_le_bytes());
-        buf[8..12].copy_from_slice(&s.applied_ok.to_le_bytes());
-        buf[12..16].copy_from_slice(&s.applied_rejected.to_le_bytes());
-        buf[16..20].copy_from_slice(&s.requests_in.to_le_bytes());
-        buf[20..24].copy_from_slice(&s.replies_out.to_le_bytes());
-        buf[24..28].copy_from_slice(&s.stream_gaps.to_le_bytes());
-        buf[28..32].copy_from_slice(&s.registry.recovery_epoch.to_le_bytes());
-        if wire_channels::writable(sys, s.out_metrics) {
-            wire_channels::channel_write_msg(sys, s.out_metrics, wire::MSG_METRICS, &buf);
-        }
-
-        wire_channels::emit_metrics(
-            sys,
-            s.out_metrics,
-            wire::SOURCE_ID_TIMING,
-            0,
-            &timing_samples(s),
-        );
+    if s.out_timing_state >= 0 && now.wrapping_sub(s.last_timing_state_ms) >= 1000 {
+        s.last_timing_state_ms = now;
+        let mut buf = [0u8; wire::state::TIMING_STATE_LEN];
+        wire::state::encode_timing_state(&mut buf, s.partition_id, s.pause_reason);
+        wire_channels::channel_write_msg(sys, s.out_timing_state, wire::MSG_TIMING_STATE, &buf);
     }
     if let Some(report) = s.ring.due(sys, now, 1) {
         let node = ring_metrics::NODE;

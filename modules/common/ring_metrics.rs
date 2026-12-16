@@ -1,8 +1,7 @@
 //! Metrics on the kernel telemetry ring (`standards/observability.md` §7).
 //!
-//! A component lists its readings once, in a `samples()` function. The
-//! metrics channel and this ring both publish that list, so the two can
-//! not disagree about a value.
+//! A component lists its readings in a `samples()` function, each by kind
+//! and name ([`instruments!`]).
 //!
 //! An instrument's ring id is its position in the manifest's
 //! `[observability] metrics` list. A module's list is its components'
@@ -17,10 +16,21 @@
 
 use super::abi::contracts::telemetry::{DIM_NONE, DIM_OTHER, METRIC_COUNTER, METRIC_UPDOWN};
 use super::abi::SyscallTable;
-use super::wire;
 
-/// One reading: `(wire::metric_ids id, wire::METRIC_KIND_*, value)`.
-pub type Sample = (u16, u8, i64);
+/// One reading: the ring's kind for it, and its value.
+pub type Sample = (u8, i64);
+
+/// A running total. It only rises, so a reader takes differences.
+#[must_use]
+pub const fn counter(_name: &str, value: i64) -> Sample {
+    (METRIC_COUNTER, value)
+}
+
+/// A level.
+#[must_use]
+pub const fn gauge(_name: &str, value: i64) -> Sample {
+    (METRIC_UPDOWN, value)
+}
 
 /// How often a module reports on the ring when its graph does not say.
 pub const INTERVAL_MS_DEFAULT: u16 = 5000;
@@ -105,18 +115,14 @@ impl Report {
     /// # Safety
     /// `sys` must be the valid table the kernel gave this module.
     pub unsafe fn run(&self, sys: &SyscallTable, first: usize, dim: u16, samples: &[Sample]) {
-        for (i, &(_, kind, value)) in samples.iter().enumerate() {
+        for (i, &(kind, value)) in samples.iter().enumerate() {
             super::dev_telemetry_metric_dim(
                 sys,
                 -1,
                 self.me,
                 self.t_micros,
                 super::DimSample {
-                    kind: if kind == wire::METRIC_KIND_COUNTER {
-                        METRIC_COUNTER
-                    } else {
-                        METRIC_UPDOWN
-                    },
+                    kind,
                     id: (first + i) as u16,
                     dim,
                     value: value as u64,

@@ -1,4 +1,4 @@
-//! The snapshot store's records, free of I/O (WP-D3): the pointer slot
+//! The snapshot store's records, free of I/O: the pointer slot
 //! (`SPTR`) encoding and its four-way classification, and the durable
 //! snapshot file's header and trailer. `durability` (`snapshot.rs`) writes
 //! and boots through these and `clustor_cli snapshot inspect | verify`

@@ -148,7 +148,7 @@ changes when the messages or file formats you depend on do.
 ## 8. Run it
 
 Wire `diag_in` / `diag_out` to an `http` module for `/readyz`, `/status`
-and `/metrics` ([net_http.md](net_http.md)). [operating.md](operating.md)
+([net_http.md](net_http.md)). [operating.md](operating.md)
 covers rolling restarts, replacing a member and what to do when something
 is wrong.
 

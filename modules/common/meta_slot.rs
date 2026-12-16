@@ -1,4 +1,4 @@
-//! Raft's metadata slot record, free of I/O (WP-D2): the slot
+//! Raft's metadata slot record, free of I/O: the slot
 //! encoding, the four-way classification of a slot's bytes (A5) and the
 //! boot decision over both slots. `consensus` (`raft.rs`) persists and
 //! loads through these functions and `clustor_cli meta dump` reports
@@ -73,8 +73,7 @@ pub enum SlotState {
 pub enum MetaDecision {
     /// Adopt this slot's record: the highest valid generation.
     Adopt(u8, MetaRecord),
-    /// Nothing to adopt and nothing refused: fresh, unless a legacy flat
-    /// record is present (the caller checks).
+    /// Nothing to adopt and nothing refused: a new replica.
     Fresh,
     /// Refuse to boot (`META_REFUSED_*`).
     Refuse(u8),
@@ -90,9 +89,6 @@ pub const META_REFUSED_UNKNOWN_SLOT1: u8 = 2;
 /// Both slots are damaged. The two-slot scheme writes one at a time, so
 /// this is media damage, not a crash.
 pub const META_REFUSED_DAMAGED: u8 = 3;
-/// No slot, but a legacy flat record (`RAFT<pppp>.MET` / `<dir>/meta`):
-/// a store this build has no decode path for.
-pub const META_REFUSED_FLAT: u8 = 4;
 
 /// Metadata record contents, independent of the on-disk encoding.
 #[derive(Clone, Copy)]

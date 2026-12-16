@@ -167,13 +167,9 @@ struct ModuleState {
     /// Frames consumed (step effect).
     work: u32,
 
-    /// Optional metrics port; carries only the §8 per-component step
-    /// accounting (see the manifest's observability note).
-    out_metrics: i32,
     /// Per-component step-time histograms (§8 rule 8), owned by the
     /// dispatch table: [cp, placement].
     comp_step: [step_accounting::CompStepHist; 2],
-    comp_step_last_ms: u64,
     ring: ring_metrics::RingClock,
 }
 
@@ -767,15 +763,11 @@ pub unsafe extern "C" fn module_new(
         s.cp.out_capabilities = dev_channel_port(sys, 1, 2);
         s.placement.out_routing = dev_channel_port(sys, 1, 3);
         s.placement.out_epoch_events = dev_channel_port(sys, 1, 4);
-        s.out_metrics = dev_channel_port(sys, 1, 5);
-        // Index 6: `migration_record`, declared last in the manifest so
-        // no existing output index shifted. Left at -1 when unwired,
+        // Index 5: `migration_record`. Left at -1 when unwired,
         // which stops migrations rather than running them undurably.
-        s.migration.out_record = dev_channel_port(sys, 1, 6);
-        // Output 7, `slot_activate`, is declared last in the manifest and
-        // unused while a PRG is not a raft group (see PROVISIONING below).
+        s.migration.out_record = dev_channel_port(sys, 1, 5);
+        // Output 6, `slot_activate`, is unused while a PRG is not a raft group (see PROVISIONING below).
         s.comp_step = [step_accounting::CompStepHist::new(); 2];
-        s.comp_step_last_ms = 0;
 
         dev_log(sys, 3, b"[cp] init".as_ptr(), 9);
         dev_log(sys, 3, b"[plac] init".as_ptr(), 11);
@@ -988,14 +980,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         migration::step(&mut s.migration, sys, dev_millis(sys));
         s.comp_step[1].record(dev_micros(sys).wrapping_sub(t0));
 
-        // Per-component step accounting (§8 rule 8): publish each
-        // component's step-time histogram every second under its own
-        // source id (no-op when the metrics port is unwired).
-        if now.wrapping_sub(s.comp_step_last_ms) >= 1000 {
-            s.comp_step_last_ms = now;
-            s.comp_step[0].emit(sys, s.out_metrics, wire::SOURCE_ID_CP, 0);
-            s.comp_step[1].emit(sys, s.out_metrics, wire::SOURCE_ID_PLACEMENT, 0);
-        }
         if let Some(report) = s.ring.due(sys, now, 1) {
             for (i, hist) in s.comp_step.iter().enumerate() {
                 report.hist8(sys, i, hist.counts());

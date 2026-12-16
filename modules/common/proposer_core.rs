@@ -1,4 +1,4 @@
-//! Exactly-once proposing (WP-B7): the proposer's half of the delivery
+//! Exactly-once proposing: the proposer's half of the delivery
 //! contract, beside `dedup_core.rs`.
 //!
 //! Consensus answers every tagged proposal it takes exactly once:

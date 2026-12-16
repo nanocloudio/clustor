@@ -1,13 +1,12 @@
 //! http — diagnostic and write-bridge request handling.
 //!
-//! Serves the well-known diagnostic paths from caches refreshed by
-//! the [`telemetry`](super::telemetry) component each emit tick:
+//! Answers the well-known diagnostic paths from what the
+//! [`health`](super::health) component knows when asked:
 //!
-//!   - `GET /readyz`  → 200 if ready, 503 otherwise; body carries the
-//!     latest readyz byte.
-//!   - `GET /why`     → 200 with the latest why body.
-//!   - `GET /metrics` → 200 with the latest export payload, served
-//!     verbatim.
+//!   - `GET /readyz` → 200 if ready, 503 otherwise; the body is that verdict
+//!     as one byte.
+//!   - `GET /why`    → 200 with the `wire::WHY_LEN`-byte why body.
+//!   - `GET /status` → 200 with a text line per partition.
 //!
 //! `POST /admin/<op>` is admitted through the [`rbac`](super::rbac)
 //! component like every other admin command — HTTP-origin commands
@@ -42,10 +41,10 @@
 //! is still owed.
 //!
 //! Every answer is ONE record: a response HEAD with its body inline
-//! and no MORE. The largest is a `/metrics` export, capped by
-//! `telemetry::SAFE_EXPORT_MAX` inside what one record carries (a
-//! compile-time assertion below holds the two together), so nothing
-//! here streams and nothing spends response credit — a HEAD's inline
+//! and no MORE. The largest is `/status`, capped by `STATUS_MAX` inside
+//! what one record carries (a compile-time assertion below holds the two
+//! together), so nothing here streams and nothing spends response credit —
+//! a HEAD's inline
 //! body is not credit-counted. The server derives `Content-Length`
 //! from the record. Every answer's content type is `text/plain`.
 //!
@@ -81,20 +80,7 @@ use super::abi::contracts::exchange_http as eh;
 use super::abi::SyscallTable;
 use super::ExchangeOutbox;
 use super::{dev_log, dev_millis, dev_report_step_effect, step_effect};
-use super::{http_admin, telemetry, wire, wire_channels};
-
-/// Bound on the small cached envelopes — `/readyz` carries one status
-/// byte and `/why` `wire::WHY_LEN` bytes, so 1 KiB is ample.
-const ENVELOPE_CACHE: usize = 1024;
-
-/// Slack the `/metrics` cache keeps above the telemetry export cap.
-/// Expressed as a named delta off the one source
-/// (`telemetry::SAFE_EXPORT_MAX`) rather than a second literal.
-const METRICS_CACHE_SLACK: usize = 200;
-
-/// Bound on the cached `/metrics` body: the telemetry export cap plus
-/// slack.
-pub const METRICS_CACHE: usize = telemetry::SAFE_EXPORT_MAX + METRICS_CACHE_SLACK;
+use super::{health, http_admin, ring_metrics, wire, wire_channels};
 
 /// Bound on the `/status` text: some ten partitions' lines.
 const STATUS_MAX: usize = 4096;
@@ -148,9 +134,6 @@ const fn content_type_meta() -> [u8; CT_META_LEN] {
 /// response HEAD in front of the body.
 const RESP_BODY_MAX: usize = RECORD_MAX - response_body_at(CT_META_LEN);
 
-// The whole `/metrics` cache answers in one record.
-const _: () = assert!(METRICS_CACHE <= RESP_BODY_MAX);
-
 /// Exchanges collected at once.
 pub const REQ_SLOTS: usize = 4;
 /// Largest request target (path and query) this surface takes. Every
@@ -176,7 +159,6 @@ pub const REQ_BODY_TIMEOUT_MS: u64 = 10_000;
 const CORR_ID_LEN: usize = 8;
 
 const HTTP_PROPOSAL_TIMEOUT_MS: u64 = 10_000;
-const METRICS_INTERVAL_MS: u64 = 250;
 
 /// Terminal route for one HTTP request, resolved by [`on_request`].
 /// Every answer egresses on `response_out` inside the producing call;
@@ -303,16 +285,8 @@ pub struct Http {
     correlations: [CorrSlot; HTTP_INFLIGHT],
     indices: [IndexSlot; HTTP_INFLIGHT],
 
-    /// Most recent diagnostic payloads, refreshed from the telemetry
-    /// component each emit tick. `*_len = 0` means "no value seen
-    /// yet"; respond with a service-degraded default in that case.
-    readyz_buf: [u8; ENVELOPE_CACHE],
-    readyz_len: u16,
-    why_buf: [u8; ENVELOPE_CACHE],
-    why_len: u16,
-    metrics_buf: [u8; METRICS_CACHE],
+    /// The `/status` text being answered.
     status_buf: [u8; STATUS_MAX],
-    metrics_len: u16,
 
     /// Requests being collected, and the ones among them whose body is
     /// still arriving.
@@ -347,13 +321,11 @@ pub struct Http {
     /// owing a record. Every pull is gated on [`ready_to_answer`] and
     /// every body is bounded inside one record, so this stays at zero;
     /// a rising count is a bug in this component.
-    responses_dropped: u32,
-    last_metrics_ms: u64,
+    pub responses_dropped: u32,
     /// Count of `POST /admin/<op>` requests refused before admission —
     /// rbac denial or a body exceeding the 1 KiB envelope buffer. The
-    /// HTTP client sees 403/503 for each one. Surfaced through the
-    /// telemetry component so sustained refusal is operationally
-    /// visible.
+    /// HTTP client sees 403/503 for each one. Reported as
+    /// `http_admin_dropped`, so sustained refusal is visible.
     admin_dropped: u32,
     /// Requests refused by the collector (busy, too large) or timed
     /// out awaiting their body.
@@ -381,9 +353,6 @@ pub unsafe fn init(h: &mut Http) {
     h.next_correlation_id = 1;
     h.correlations = [CorrSlot::empty(); HTTP_INFLIGHT];
     h.indices = [IndexSlot::empty(); HTTP_INFLIGHT];
-    h.readyz_len = 0;
-    h.why_len = 0;
-    h.metrics_len = 0;
     h.requests = Requests::new();
     h.awaiting = [AwaitBody::empty(); REQ_SLOTS];
     h.outbox = ExchangeOutbox::new();
@@ -403,7 +372,6 @@ pub unsafe fn init(h: &mut Http) {
     h.queue_unavailable = 0;
     h.committed = 0;
     h.responses_dropped = 0;
-    h.last_metrics_ms = 0;
     h.admin_dropped = 0;
     h.worked = 0;
     h.admin_env = [0u8; 1024];
@@ -444,7 +412,7 @@ unsafe fn place(h: &mut Http, sys: &SyscallTable, len: usize) {
 /// body, no MORE. The body is copied into place behind the head the
 /// contract's writer seals, so the layout has one author. It rides as
 /// a raw pointer because its source is usually another field of `h`
-/// (`metrics_buf`, `readyz_buf`) and the record is composed in
+/// (`status_buf`) and the record is composed in
 /// `h.resp_frame`.
 ///
 /// An exchange whose requester aborted ([`ExchangeId::NONE`]) is owed
@@ -667,33 +635,11 @@ fn forget_exchange(h: &mut Http, id: ExchangeId) {
     }
 }
 
-/// Refresh the diagnostic caches from the telemetry component's
-/// snapshot values. Called by the dispatch table on exactly the steps
-/// telemetry emitted, so cache freshness matches the export cadence —
-/// the http component never sees the telemetry struct itself. A
-/// scrape answers from whatever the last tick cached, whole, in one
-/// record.
-pub fn cache_export(h: &mut Http, ready: bool, why: &[u8; wire::WHY_LEN], export: &[u8]) {
-    h.readyz_buf[0] = ready as u8;
-    h.readyz_len = 1;
-    // `/why` payload: the MSG_WHY wire form (`telemetry::why_body`).
-    h.why_buf[..wire::WHY_LEN].copy_from_slice(why);
-    h.why_len = wire::WHY_LEN as u16;
-    let len = export.len().min(METRICS_CACHE);
-    if len > 0 {
-        h.metrics_buf[..len].copy_from_slice(&export[..len]);
-    }
-    // An empty export invalidates the cache: `/metrics` then serves
-    // an empty body rather than silently replaying stale data.
-    h.metrics_len = len as u16;
-}
-
 /// Own-state drains: ≤16 proposal assignments. The answer-producing feedback loops (≤8
 /// rejections, ≤16 applies, one expiry) are driven by the dispatch
 /// table through [`next_rejection`] / [`next_applied`] /
 /// [`expire_step`], each pull gated there on [`ready_to_answer`] —
-/// feedback is never consumed without somewhere to answer. The
-/// 250 ms self-metrics tick rides [`take_metrics`].
+/// feedback is never consumed without somewhere to answer.
 ///
 /// # Safety
 ///
@@ -994,6 +940,7 @@ pub unsafe fn on_request(
     method: u8,
     path: &[u8],
     body: &[u8],
+    health: health::Verdict,
 ) -> ReqOut {
     // POST /propose — synchronous write bridge. The response is
     // deferred until apply acknowledges the assigned WAL index.
@@ -1060,22 +1007,10 @@ pub unsafe fn on_request(
         return ReqOut::Status;
     }
     if path == b"/readyz" {
-        // 200 if the cached readyz byte is non-zero; 503 otherwise.
-        let ready_byte = if h.readyz_len > 0 { h.readyz_buf[0] } else { 0 };
-        let status = if ready_byte != 0 { 200 } else { 503 };
-        finish(h, sys, id, status, &[ready_byte]);
+        let status = if health.ready { 200 } else { 503 };
+        finish(h, sys, id, status, &[u8::from(health.ready)]);
     } else if path == b"/why" {
-        let mut body = [0u8; wire::WHY_LEN];
-        let n = (h.why_len as usize).min(wire::WHY_LEN);
-        body[..n].copy_from_slice(&h.why_buf[..n]);
-        finish(h, sys, id, 200, &body[..n]);
-    } else if path == b"/metrics" {
-        // The whole export, in one record: `METRICS_CACHE` is sized
-        // off the telemetry export cap and asserted inside
-        // `RESP_BODY_MAX`, so there is no case here that does not fit.
-        let n = h.metrics_len as usize;
-        let body = h.metrics_buf.as_ptr();
-        emit_response(h, sys, id, 200, body, n);
+        finish(h, sys, id, 200, &health.why);
     } else {
         h.requests_404 = h.requests_404.saturating_add(1);
         finish(h, sys, id, 404, b"not found");
@@ -1198,102 +1133,37 @@ pub fn admin_http_status(status: u8) -> (u16, &'static [u8]) {
     }
 }
 
-/// Self-telemetry samples for the telemetry component — absolute
-/// counters and current bounded-table occupancy, every 250 ms. The
-/// dispatch table feeds the returned samples to
-/// `telemetry::on_typed_sample`; `None` off-tick.
-pub fn take_metrics(h: &mut Http, now: u64) -> Option<[(u16, u8, i64); METRICS]> {
-    if now.wrapping_sub(h.last_metrics_ms) < METRICS_INTERVAL_MS {
-        return None;
-    }
-    h.last_metrics_ms = now;
-
-    Some(samples(h))
-}
-
 /// Readings in [`samples`].
 pub const METRICS: usize = 15;
 
-/// What this component reports, in the order the manifest lists it. The
-/// metrics channel and the telemetry ring both publish this.
+/// What this component reports, in the order the manifest lists it.
 #[must_use]
-pub fn samples(h: &Http) -> [(u16, u8, i64); METRICS] {
+pub fn samples(h: &Http) -> [ring_metrics::Sample; METRICS] {
     let correlations = h
         .correlations
         .iter()
         .filter(|v| v.correlation_id != 0)
         .count() as i64;
     let indices = h.indices.iter().filter(|v| v.index != 0).count() as i64;
-    let kg = wire::METRIC_KIND_GAUGE;
-    let kc = wire::METRIC_KIND_COUNTER;
     [
-        (
-            wire::metric_ids::HTTP_CORRELATIONS_INFLIGHT,
-            kg,
-            correlations,
-        ),
-        (wire::metric_ids::HTTP_INDICES_INFLIGHT, kg, indices),
-        (
-            wire::metric_ids::HTTP_INFLIGHT_HIGH_WATER,
-            kg,
-            i64::from(h.inflight_high_water),
-        ),
-        (
-            wire::metric_ids::HTTP_PROPOSAL_TIMEOUTS,
-            kc,
-            i64::from(h.proposal_timeouts),
-        ),
-        (
-            wire::metric_ids::HTTP_COMMIT_TIMEOUTS,
-            kc,
-            i64::from(h.commit_timeouts),
-        ),
-        (
-            wire::metric_ids::HTTP_ASSIGNMENTS_UNMATCHED,
-            kc,
+        ring_metrics::gauge("http_correlations_inflight", correlations),
+        ring_metrics::gauge("http_indices_inflight", indices),
+        ring_metrics::gauge("http_inflight_high_water", i64::from(h.inflight_high_water)),
+        ring_metrics::counter("http_proposal_timeouts", i64::from(h.proposal_timeouts)),
+        ring_metrics::counter("http_commit_timeouts", i64::from(h.commit_timeouts)),
+        ring_metrics::counter(
+            "http_assignments_unmatched",
             i64::from(h.assignments_unmatched),
         ),
-        (
-            wire::metric_ids::HTTP_ASSIGNMENTS_NO_SLOT,
-            kc,
-            i64::from(h.assignments_no_slot),
-        ),
-        (
-            wire::metric_ids::HTTP_APPLIES_UNMATCHED,
-            kc,
-            i64::from(h.applies_unmatched),
-        ),
-        (
-            wire::metric_ids::HTTP_REJECTIONS,
-            kc,
-            i64::from(h.proposal_rejections),
-        ),
-        (
-            wire::metric_ids::HTTP_QUEUE_UNAVAILABLE,
-            kc,
-            i64::from(h.queue_unavailable),
-        ),
-        (wire::metric_ids::HTTP_COMMITTED, kc, i64::from(h.committed)),
-        (
-            wire::metric_ids::HTTP_REQUESTS,
-            kc,
-            i64::from(h.requests_handled),
-        ),
-        (
-            wire::metric_ids::HTTP_REQUESTS_404,
-            kc,
-            i64::from(h.requests_404),
-        ),
-        (
-            wire::metric_ids::HTTP_RESPONSES_DROPPED,
-            kc,
-            i64::from(h.responses_dropped),
-        ),
-        (
-            wire::metric_ids::HTTP_ADMIN_DROPPED,
-            kc,
-            i64::from(h.admin_dropped),
-        ),
+        ring_metrics::counter("http_assignments_no_slot", i64::from(h.assignments_no_slot)),
+        ring_metrics::counter("http_applies_unmatched", i64::from(h.applies_unmatched)),
+        ring_metrics::counter("http_rejections", i64::from(h.proposal_rejections)),
+        ring_metrics::counter("http_queue_unavailable", i64::from(h.queue_unavailable)),
+        ring_metrics::counter("http_committed", i64::from(h.committed)),
+        ring_metrics::counter("http_requests", i64::from(h.requests_handled)),
+        ring_metrics::counter("http_requests_404", i64::from(h.requests_404)),
+        ring_metrics::counter("http_responses_dropped", i64::from(h.responses_dropped)),
+        ring_metrics::counter("http_admin_dropped", i64::from(h.admin_dropped)),
     ]
 }
 

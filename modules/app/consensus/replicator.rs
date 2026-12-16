@@ -21,7 +21,7 @@ use super::abi::SyscallTable;
 use super::inbox;
 use super::seam::SeamRing;
 use super::types::*;
-use super::{dev_log, dev_millis, lag_shape, wire, wire_channels};
+use super::{dev_log, dev_millis, lag_shape, ring_metrics, wire, wire_channels};
 
 /// Drain the E2 match seam: copy the coalesced per-replica match
 /// indices into `out` and clear the dirty flag. Returns `false` (and
@@ -49,8 +49,6 @@ pub fn take_learner_matches(s: &mut Repl, out: &mut [Index; MAX_NODES]) -> bool 
     *out = s.learner_match_out;
     true
 }
-
-const METRICS_INTERVAL_MS: u64 = 1000;
 
 /// Outstanding WAL read-back request slot. Bounded so a slow WAL
 /// cannot accumulate unbounded in-flight requests.
@@ -227,7 +225,6 @@ pub struct Repl {
     pub in_snapshot_rx: i32,      // in: export chunks from the snapshot side
     pub out_net: i32,             // out: RPC frames to peer_router
     pub out_snapshot_import: i32, // out: import chunks to the snapshot side
-    pub out_metrics: i32,         // out: metrics (shared module port)
     pub out_wal_request: i32,     // out: MSG_WAL_ENTRY_REQUEST to wal
     /// out: `MSG_SNAPSHOT_INSTALL_REQUEST`, and the composite's
     /// `MSG_SNAPSHOT_TRIGGER` for an applied `/admin/snapshot`, to the
@@ -353,8 +350,7 @@ pub struct Repl {
     /// separately from divergence NACKs so the in-flight gauge stays exact
     /// and a backpressure storm doesn't masquerade as log divergence.
     backpressure_responses: u32,
-    catchup_sent: u32,
-    last_metrics_ms: u64,
+    pub catchup_sent: u32,
 
     /// A routed install frame (`MSG_INSTALL_SNAPSHOT_TO`) the peer link had
     /// no room for: sent before anything else is forwarded, so a transfer
@@ -387,7 +383,6 @@ pub fn init(s: &mut Repl) {
     s.in_snapshot_rx = -1;
     s.out_net = -1;
     s.out_snapshot_import = -1;
-    s.out_metrics = -1;
     s.out_wal_request = -1;
     s.out_snapshot_request = -1;
     s.out_cross_durability_ack = -1;
@@ -431,7 +426,6 @@ pub fn init(s: &mut Repl) {
     s.peer_silent_ms = 450;
     s.backpressure_responses = 0;
     s.catchup_sent = 0;
-    s.last_metrics_ms = 0;
     for b in s.msg_buf.iter_mut() {
         *b = 0;
     }
@@ -624,9 +618,6 @@ pub unsafe fn step(s: &mut Repl, ae: &mut SeamRing<8192>, sys: &SyscallTable) {
 
     // 4. Forward snapshot chunks
     forward_snapshots(s, sys);
-
-    // 5. Emit metrics
-    emit_metrics(s, sys);
 }
 
 /// Sampled replication timeline line (indexes divisible by 32), so an
@@ -1341,8 +1332,8 @@ unsafe fn request_snapshot_install(s: &mut Repl, sys: &SyscallTable, target: u8)
     // The commit index rides along: the follower adopts whatever index
     // it installs as committed, so durability ships a manifest no higher
     // than this.
-    let mut buf = [0u8; wire::SNAPSHOT_INSTALL_REQUEST_TERM_LEN];
-    wire::encode_snapshot_install_request_term(&mut buf, target, s.commit_hint, s.current_term);
+    let mut buf = [0u8; wire::SNAPSHOT_INSTALL_REQUEST_LEN];
+    wire::encode_snapshot_install_request(&mut buf, target, s.commit_hint, s.current_term);
     wire_channels::channel_write_partitioned(
         sys,
         s.out_snapshot_request,
@@ -1598,13 +1589,10 @@ unsafe fn forward_snapshots(s: &mut Repl, sys: &SyscallTable) {
 /// Readings in [`samples`].
 pub const METRICS: usize = 9;
 
-/// What this component reports, in the order the manifest lists it. The
-/// metrics channel and the telemetry ring both publish this.
+/// What this component reports, in the order the manifest lists it.
 /// [`follower_lag`] follows it there.
 #[must_use]
-pub fn samples(s: &Repl) -> [(u16, u8, i64); METRICS] {
-    let kc = wire::METRIC_KIND_COUNTER;
-    let kg = wire::METRIC_KIND_GAUGE;
+pub fn samples(s: &Repl) -> [ring_metrics::Sample; METRICS] {
     // saturation gauge: AppendEntries dispatched but not yet
     // acked/nacked — the in-flight replication depth. A response from an
     // active peer at our term increments exactly one of
@@ -1617,106 +1605,38 @@ pub fn samples(s: &Repl) -> [(u16, u8, i64); METRICS] {
         .saturating_sub(s.nacks_received)
         .saturating_sub(s.backpressure_responses);
     [
-        (wire::metric_ids::REPL_RPCS_SENT, kc, i64::from(s.rpcs_sent)),
-        (
-            wire::metric_ids::REPL_ACKS_RECEIVED,
-            kc,
-            i64::from(s.acks_received),
-        ),
-        (
-            wire::metric_ids::REPL_NACKS_RECEIVED,
-            kc,
-            i64::from(s.nacks_received),
-        ),
-        (
-            wire::metric_ids::REPL_CATCHUP_SENT,
-            kc,
-            i64::from(s.catchup_sent),
-        ),
-        (
-            wire::metric_ids::REPL_INFLIGHT_DEPTH,
-            kg,
-            i64::from(inflight),
-        ),
-        (
-            wire::metric_ids::REPL_BACKPRESSURE,
-            kc,
-            i64::from(s.backpressure_responses),
-        ),
-        (
-            wire::metric_ids::REPL_TIP_UNRESOLVED,
-            kg,
-            i64::from(s.tip_unresolved),
-        ),
-        (
-            wire::metric_ids::REPL_SNAPSHOT_DROPPED,
-            kc,
+        ring_metrics::counter("repl_rpcs_sent", i64::from(s.rpcs_sent)),
+        ring_metrics::counter("repl_acks_received", i64::from(s.acks_received)),
+        ring_metrics::counter("repl_nacks_received", i64::from(s.nacks_received)),
+        ring_metrics::counter("repl_catchup_sent", i64::from(s.catchup_sent)),
+        // AppendEntries RPCs in flight (sent, not yet acked).
+        ring_metrics::gauge("repl_inflight_depth", i64::from(inflight)),
+        // Failure responses caused by follower WAL backpressure (busy), as
+        // distinct from log-divergence NACKs. Retire an in-flight RPC without
+        // rolling next_index back.
+        ring_metrics::counter("repl_backpressure", i64::from(s.backpressure_responses)),
+        // Consecutive leader steps that replicated nothing because the WAL has
+        // not answered a tip probe (`last_emitted_index == 0`). 0 in steady
+        // state INCLUDING an idle leader with nothing to ship; sustained
+        // non-zero on a leader means it is silently not replicating at all.
+        ring_metrics::gauge("repl_tip_unresolved", i64::from(s.tip_unresolved)),
+        // Snapshot-install escalations dropped because the `snapshot_request`
+        // port is unwired. Non-zero = a follower has fallen past this WAL's
+        // read-back retention and this graph cannot recover it.
+        ring_metrics::counter(
+            "repl_snapshot_dropped",
             i64::from(s.snapshot_escalations_dropped),
         ),
-        (
-            wire::metric_ids::REPL_EPOCH_REFUSED,
-            kc,
-            i64::from(s.epoch_refused),
-        ),
+        // `raft_epoch_refused` for the frames the replicator reads,
+        // AppendEntries answers and snapshot installs.
+        ring_metrics::counter("repl_epoch_refused", i64::from(s.epoch_refused)),
     ]
 }
 
 /// How many entries each replica is behind, as the group's leader sees it;
 /// `None` for a replica this node does not lead.
 #[must_use]
-pub fn follower_lag(s: &Repl, replica: usize) -> Option<i64> {
+pub fn follower_lag(s: &Repl, replica: usize) -> Option<u64> {
     let peer = s.peers.get(replica).filter(|p| s.is_leader && p.active)?;
-    let lag = s.log_tip.saturating_sub(peer.match_index);
-    Some(lag.min(i64::MAX as u64) as i64)
-}
-
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut Repl` (or shared
-/// `&Repl` where the signature uses one) and supply a valid
-/// `&SyscallTable` whose function pointers reach live kernel
-/// routines per the module ABI in `fluxor_abi`.
-unsafe fn emit_metrics(s: &mut Repl, sys: &SyscallTable) {
-    if s.out_metrics < 0 {
-        return;
-    }
-    let now = dev_millis(sys);
-    if now.wrapping_sub(s.last_metrics_ms) < METRICS_INTERVAL_MS {
-        return;
-    }
-    s.last_metrics_ms = now;
-
-    // Typed metric samples so the telemetry export table carries replicator
-    // counters. The MSG_METRICS envelope is still emitted below for
-    // observers that parse it.
-    let mid = wire::SOURCE_ID_REPLICATOR;
-    let pid = s.partition_id;
-    let kg = wire::METRIC_KIND_GAUGE;
-    wire_channels::emit_metrics(sys, s.out_metrics, mid, pid, &samples(s));
-    for replica in 0..MAX_NODES {
-        if let Some(lag) = follower_lag(s, replica) {
-            wire_channels::emit_metrics(
-                sys,
-                s.out_metrics,
-                mid,
-                pid,
-                &[(
-                    wire::metric_ids::REPL_FOLLOWER_LAG + replica as u16,
-                    kg,
-                    lag,
-                )],
-            );
-        }
-    }
-
-    // rpcs_sent(4) + acks_received(4) + nacks(4) + catchup(4) = 16 bytes
-    let mut buf = [0u8; 16];
-    buf[0..4].copy_from_slice(&s.rpcs_sent.to_le_bytes());
-    buf[4..8].copy_from_slice(&s.acks_received.to_le_bytes());
-    buf[8..12].copy_from_slice(&s.nacks_received.to_le_bytes());
-    buf[12..16].copy_from_slice(&s.catchup_sent.to_le_bytes());
-
-    if wire_channels::writable(sys, s.out_metrics) {
-        wire_channels::channel_write_msg(sys, s.out_metrics, wire::MSG_METRICS, &buf[..16]);
-    }
+    Some(s.log_tip.saturating_sub(peer.match_index))
 }

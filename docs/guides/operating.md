@@ -68,6 +68,24 @@ what the group reports. A group that stays one voter short has no spare, so
 do not leave it there. A dead voter also keeps the leader from compacting
 its log, and its disk fills until the voter is back or retired.
 
+## Changing the store format
+
+A build reads the one store layout it writes. When the
+[formats](../architecture/formats.md) a release writes are not those of the
+build you run, the data moves through your application, not through the
+files:
+
+1. While the old build runs, export what you need through your application.
+2. Stop every node. Copy each node's `wal_dir` and `meta_dir` somewhere
+   safe; only the build that wrote the copy can read it.
+3. Empty `wal_dir` and `meta_dir` on **every** node. Do not start the new
+   build on a store it did not write: files under names it does not know
+   are not seen, so the node can start empty beside them.
+4. Start the new build on every node, wait for `/readyz` 200, and import.
+
+To go back, stop every node, put the copies back and start the old build.
+Writes made since are not in them.
+
 ## Backups
 
 A backup is a copy of one stopped replica's `wal_dir` and `meta_dir`.
@@ -170,21 +188,34 @@ p=… reason=…`.
 
 | Reason | Meaning | Do |
 |---|---|---|
-| 1, 2, 5 | Another build wrote the record or the store | Start the build that wrote it, or [convert the store](#moving-a-store-to-a-new-format) |
-| 4 | Only the record of a build from before slots | The same |
-| 3, 6 | Both slots, or the marker, are damaged | [Replace the node](#replacing-a-node) |
+| 1, 2, 4 | Another build wrote the record or the store | Start the build that wrote it, or [move the group to this one](#changing-the-store-format) |
+| 3, 5 | Both slots, or the marker, are damaged | [Replace the node](#replacing-a-node) |
 
 Nothing on the node can recover the vote it cast, which is why deleting the
 files and restarting under the same id is not a way out.
 
 ### Disk full
 
+A new store on a disk with no room never becomes ready, and logs `[store]
+meta marker check held rc=-28`. Free some space; it carries on by itself.
+
 Writes answer 507 (`CLIENT_REJECT_NO_SPACE`) and the log says `[wal] disk
 full`. The node frees space itself, by a snapshot and compaction, and logs
 `[wal] disk space back` ([how](../architecture/lifecycle.md#disk-full)). If
-it does not, compaction is being held back: by a replica that is down
-(`lag`), or by a consumer that still needs old entries. Bring back or retire
-the replica, or add disk. Do not delete segments by hand.
+it does not, one of these is holding it up:
+
+- a replica that is down (`lag`), or a consumer that still needs old
+  entries. Bring back or retire the replica, or add disk;
+- the log is one or two segments long, so there is none to retire: something
+  else filled the disk. Free some space;
+- the graph lacks `consensus.log_maintenance → durability.compact_before`,
+  and no segment is ever retired. Add the edge and restart;
+- the node runs on Linux without `fixed_segment: 1`. Fluxor's Linux file
+  writes report a full disk as a plain failure, so the log says `[wal] FATAL
+  group write failed` and the node does not start its own recovery. Free some
+  space and it carries on.
+
+Do not delete segments by hand.
 
 ### Writes are refused
 

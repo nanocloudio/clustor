@@ -74,19 +74,16 @@ fluxor_rt::define_params! {
 /// Readings in [`samples`].
 const METRICS: usize = 6;
 
-/// What this module reports, in the order the manifest lists it. The
-/// metrics channel and the telemetry ring both publish this.
+/// What this module reports, in the order the manifest lists it.
 #[must_use]
-fn samples(f: &FrontCore) -> [(u16, u8, i64); METRICS] {
-    let kc = wire::METRIC_KIND_COUNTER;
-    let kg = wire::METRIC_KIND_GAUGE;
+fn samples(f: &FrontCore) -> [ring_metrics::Sample; METRICS] {
     [
-        (wire::metric_ids::FRONT_ADMITTED, kc, i64::from(f.admitted)),
-        (wire::metric_ids::FRONT_REFUSED, kc, i64::from(f.refused)),
-        (wire::metric_ids::FRONT_ANSWERED, kc, i64::from(f.answered)),
-        (wire::metric_ids::FRONT_RESENT, kc, i64::from(f.resent)),
-        (wire::metric_ids::FRONT_FOREIGN, kc, i64::from(f.foreign)),
-        (wire::metric_ids::FRONT_IN_FLIGHT, kg, f.in_flight() as i64),
+        ring_metrics::counter("admitted", i64::from(f.admitted)),
+        ring_metrics::counter("refused", i64::from(f.refused)),
+        ring_metrics::counter("answered", i64::from(f.answered)),
+        ring_metrics::counter("resent", i64::from(f.resent)),
+        ring_metrics::counter("foreign", i64::from(f.foreign)),
+        ring_metrics::gauge("in_flight", f.in_flight() as i64),
     ]
 }
 
@@ -97,12 +94,10 @@ struct ModuleState {
     in_directory: i32,
     out_answer: i32,
     out_directory: i32,
-    out_metrics: i32,
     ns: u8,
     op_kind: u8,
     _pad: [u8; 2],
     retry_ms: u32,
-    last_metrics_ms: u64,
     ring: ring_metrics::RingClock,
     front: FrontCore,
     /// A reply taken off `directory_in` that `answer_out` had no room
@@ -148,12 +143,10 @@ pub unsafe extern "C" fn module_new(
         s.in_directory = dev_channel_port(sys, 0, 1);
         s.out_answer = out_chan;
         s.out_directory = dev_channel_port(sys, 1, 1);
-        s.out_metrics = dev_channel_port(sys, 1, 2);
         s.ns = NS_RS;
         s.op_kind = 0;
         s._pad = [0; 2];
         s.retry_ms = 2000;
-        s.last_metrics_ms = 0;
         s.ring = ring_metrics::RingClock::new();
         s.held_len = 0;
         s.held_msg = 0;
@@ -291,17 +284,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             worked = true;
         }
 
-        // 4) Heartbeat.
-        if s.out_metrics >= 0 && now.wrapping_sub(s.last_metrics_ms) >= 1000 {
-            s.last_metrics_ms = now;
-            let mut b = [0u8; 24];
-            for (i, &(_, _, v)) in samples(&s.front).iter().enumerate() {
-                b[i * 4..i * 4 + 4].copy_from_slice(&(v as u32).to_le_bytes());
-            }
-            if wire_channels::writable(sys, s.out_metrics) {
-                let _ = wire_channels::channel_write_msg(sys, s.out_metrics, wire::MSG_METRICS, &b);
-            }
-        }
         if let Some(report) = s.ring.due(sys, now, 1) {
             report.run(sys, 0, ring_metrics::NODE, &samples(&s.front));
         }

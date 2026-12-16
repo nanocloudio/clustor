@@ -16,11 +16,6 @@ name = "proposals"
 direction = "output"
 content_type = "OctetStream"
 
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 # L2 load injector: the latency and throughput it drives are in consensus.
 [observability]
 # On the kernel telemetry ring (`modules/common/ring_metrics.rs`): an id is a

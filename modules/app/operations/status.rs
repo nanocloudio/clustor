@@ -14,18 +14,17 @@
 //! is 200 when every line reads 1. `-` is a value this node does not know or
 //! has none of: `leader` during an election, `durable` in `relaxed`, `lag`
 //! anywhere but on the leader, `joint` outside a configuration change.
-//! `age_ms` is how old the reading is: the modules report once a second.
+//! `age_ms` is how old the reading is: a partition reports four times a
+//! second.
 
 use super::partitions::{self, Partitions};
 use super::surface::CLUSTOR_SURFACE_DIGEST;
 use super::wire;
 
 /// Room one line is given. The widest is under this: its names, six
-/// 19-digit numbers, three id lists and a lag for each of `MAX_NODES`
+/// 19-digit numbers, three id lists and a lag for each replica
 /// (`status_says_when_it_is_cut` renders one).
 const LINE_MAX: usize = 480;
-
-const MAX_NODES: u16 = super::types::MAX_NODES as u16;
 
 struct Text<'a> {
     out: &'a mut [u8],
@@ -39,14 +38,9 @@ impl Text<'_> {
         self.len += n;
     }
 
-    fn num(&mut self, v: i64) {
-        if v < 0 {
-            self.put(b"-");
-            return;
-        }
+    fn num(&mut self, mut v: u64) {
         let mut d = [0u8; 20];
         let mut at = d.len();
-        let mut v = v as u64;
         loop {
             at -= 1;
             d[at] = b'0' + (v % 10) as u8;
@@ -58,22 +52,31 @@ impl Text<'_> {
         self.put(&d[at..]);
     }
 
-    fn opt(&mut self, name: &[u8], v: Option<i64>) {
+    fn field(&mut self, name: &[u8], v: u64) {
         self.put(name);
-        self.num(v.unwrap_or(-1));
+        self.num(v);
+    }
+
+    fn opt(&mut self, name: &[u8], v: Option<u64>) {
+        match v {
+            Some(v) => self.field(name, v),
+            None => {
+                self.put(name);
+                self.put(b"-");
+            }
+        }
     }
 
     /// The ids of a replica bitmask.
-    fn set(&mut self, name: &[u8], mask: Option<i64>) {
+    fn set(&mut self, name: &[u8], mask: u8) {
         self.put(name);
-        let mask = mask.unwrap_or(0);
         let mut any = false;
-        for id in 0..i64::from(MAX_NODES) {
+        for id in 0..wire::MEMBERSHIP_IDS {
             if mask >> id & 1 == 1 {
                 if any {
                     self.put(b",");
                 }
-                self.num(id);
+                self.num(u64::from(id));
                 any = true;
             }
         }
@@ -95,7 +98,6 @@ fn hex(nibble: u8) -> u8 {
 /// more than it keeps readings for (so never ready) names one of those in an
 /// `untracked=` line.
 pub fn render(p: &Partitions, now: u64, out: &mut [u8]) -> usize {
-    use wire::metric_ids as m;
     let mut w = Text { out, len: 0 };
     w.put(b"surface=");
     for b in CLUSTOR_SURFACE_DIGEST {
@@ -103,43 +105,35 @@ pub fn render(p: &Partitions, now: u64, out: &mut [u8]) -> usize {
     }
     w.put(b"\n");
     if let Some(pid) = partitions::left_out(p) {
-        w.opt(b"untracked=", Some(i64::from(pid)));
+        w.field(b"untracked=", u64::from(pid));
         w.put(b"\n");
     }
     let head = w.len;
     let mut from = 0u32;
-    while let Some(row) = partitions::next(p, from) {
+    while let Some((row, s)) = partitions::next(p, from) {
         if w.out.len() - w.len < LINE_MAX + 16 {
             w.put(b"truncated=1\n");
             break;
         }
-        let pid = row.partition_id();
-        from = u32::from(pid) + 1;
-        let raft = |id| row.get(wire::SOURCE_ID_RAFT, id);
-        let role = raft(m::RAFT_ROLE);
-        w.put(b"partition=");
-        w.num(i64::from(pid));
-        w.opt(b" ready=", Some(i64::from(row.ready(now))));
-        w.put(b" role=");
-        w.put(match role {
-            Some(0) => b"follower",
-            Some(1) => b"candidate",
-            Some(2) => b"leader",
-            _ => b"-",
+        from = u32::from(s.partition_id) + 1;
+        w.field(b"partition=", u64::from(s.partition_id));
+        w.field(b" ready=", u64::from(row.ready(now)));
+        w.put(match s.role {
+            0 => b" role=follower",
+            1 => b" role=candidate",
+            2 => b" role=leader",
+            _ => b" role=-",
         });
-        w.opt(b" term=", raft(m::RAFT_CURRENT_TERM));
-        w.opt(b" leader=", raft(m::RAFT_LEADER_ID));
-        w.opt(b" last=", raft(m::RAFT_LAST_LOG_INDEX));
-        w.opt(b" commit=", raft(m::RAFT_COMMIT_INDEX));
-        w.opt(b" applied=", row.get(wire::SOURCE_ID_APPLY, m::APPLY_INDEX));
-        w.opt(
-            b" durable=",
-            row.get(wire::SOURCE_ID_COMMIT, m::COMMIT_DURABLE_INDEX),
-        );
-        w.set(b" voters=", raft(m::RAFT_VOTER_SET));
-        w.set(b" learners=", raft(m::RAFT_LEARNER_SET));
-        w.set(b" joint=", raft(m::RAFT_JOINT_SET));
-        w.put(match raft(m::RAFT_HOLD_REASON).unwrap_or(0) as u8 {
+        w.field(b" term=", s.term);
+        w.opt(b" leader=", s.leader.map(u64::from));
+        w.field(b" last=", s.last_index);
+        w.field(b" commit=", s.commit_index);
+        w.field(b" applied=", s.applied_index);
+        w.opt(b" durable=", s.durable_index);
+        w.set(b" voters=", s.voters);
+        w.set(b" learners=", s.learners);
+        w.set(b" joint=", s.joint);
+        w.put(match s.hold {
             wire::RAFT_HOLD_NONE => b" hold=none",
             wire::RAFT_HOLD_META => b" hold=meta",
             wire::RAFT_HOLD_REPAIRING => b" hold=repairing",
@@ -147,26 +141,20 @@ pub fn render(p: &Partitions, now: u64, out: &mut [u8]) -> usize {
         });
         w.put(b" lag=");
         let mut any = false;
-        // The gauges outlive a leadership, so a follower's are stale.
-        if role == Some(2) {
-            for id in 0..MAX_NODES {
-                let gauge = m::REPL_FOLLOWER_LAG + id;
-                let Some(v) = row.get(wire::SOURCE_ID_REPLICATOR, gauge) else {
-                    continue;
-                };
+        for (id, lag) in s.lag.iter().enumerate() {
+            if let Some(lag) = lag {
                 if any {
                     w.put(b",");
                 }
-                w.num(i64::from(id));
-                w.put(b":");
-                w.num(v);
+                w.field(b"", id as u64);
+                w.field(b":", *lag);
                 any = true;
             }
         }
         if !any {
             w.put(b"-");
         }
-        w.opt(b" age_ms=", row.age_ms(now));
+        w.field(b" age_ms=", row.age_ms(now));
         w.put(b"\n");
     }
     if w.len == head {

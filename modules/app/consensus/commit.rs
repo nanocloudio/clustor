@@ -15,9 +15,9 @@
 use super::abi::SyscallTable;
 use super::seam::HorizonLatch;
 use super::types::*;
-use super::{dev_millis, dev_report_step_effect, step_effect, wire, wire_channels};
+use super::{dev_millis, dev_report_step_effect, ring_metrics, step_effect, wire, wire_channels};
 
-const METRICS_INTERVAL_MS: u64 = 1000;
+const HEARTBEAT_INTERVAL_MS: u64 = 1000;
 
 #[repr(C)]
 pub struct Commit {
@@ -27,7 +27,6 @@ pub struct Commit {
     /// one `in_durable` handle, so a slot cannot drain it itself — see
     /// `apply_durability_proof`.
     pub durable_dirty: bool,
-    pub out_metrics: i32,         // out: MSG_METRIC_SAMPLE (shared module port)
     pub out_retention_floor: i32, // out: MSG_COMPACTION_FLOOR to durability's retention_floor
 
     // ── Seams ───────────────────────────────────────────────
@@ -50,7 +49,7 @@ pub struct Commit {
 
     // Metrics
     commit_advances: u32,
-    last_metrics_ms: u64,
+    last_heartbeat_ms: u64,
 
     /// Current and joint voter NodeSet bitmasks, from raft's voter-set
     /// updates: raft publishes its configuration at `arm`, so the first
@@ -107,7 +106,6 @@ pub struct Commit {
 pub fn init(s: &mut Commit) {
     s.in_durable = -1;
     s.durable_dirty = false;
-    s.out_metrics = -1;
     s.out_retention_floor = -1;
     s.horizon_out = HorizonLatch::new();
     s.raft_commit_out = HorizonLatch::new();
@@ -117,7 +115,7 @@ pub fn init(s: &mut Commit) {
     s.partition_id = 0;
     s.sites = SiteMap::flat();
     s.commit_advances = 0;
-    s.last_metrics_ms = 0;
+    s.last_heartbeat_ms = 0;
     s.current_voters = NodeSet::empty();
     s.joint_voters = NodeSet::empty();
     s.joint_active = false;
@@ -252,8 +250,8 @@ pub unsafe fn step(s: &mut Commit, sys: &SyscallTable) {
         emit_committed(s);
     }
 
-    // 5. Periodic metrics
-    emit_metrics(s, sys);
+    // 5. Periodic log line
+    heartbeat(s, sys);
 
     // 6. Retention floor for snapshot/compaction gating.
     emit_retention_floor(s, sys);
@@ -329,52 +327,36 @@ unsafe fn emit_retention_floor(s: &mut Commit, sys: &SyscallTable) {
 /// Readings in [`samples`].
 pub const METRICS: usize = 2;
 
-/// What this component reports, in the order the manifest lists it. The
-/// metrics channel and the telemetry ring both publish this.
+/// What this component reports, in the order the manifest lists it.
 /// [`durable_sample`] follows it there.
 #[must_use]
-pub fn samples(s: &Commit) -> [(u16, u8, i64); METRICS] {
-    let kc = wire::METRIC_KIND_COUNTER;
-    let kg = wire::METRIC_KIND_GAUGE;
+pub fn samples(s: &Commit) -> [ring_metrics::Sample; METRICS] {
     [
-        (wire::metric_ids::COMMIT_INDEX, kg, s.committed_index as i64),
-        (
-            wire::metric_ids::COMMIT_ADVANCES,
-            kc,
-            i64::from(s.commit_advances),
-        ),
+        ring_metrics::gauge("commit_index", s.committed_index as i64),
+        ring_metrics::counter("commit_advances", i64::from(s.commit_advances)),
     ]
 }
 
 /// The quorum-durable index, where this build knows one.
 #[must_use]
-pub fn durable_sample(s: &Commit) -> Option<(u16, u8, i64)> {
-    durable_index(s).map(|durable| {
-        (
-            wire::metric_ids::COMMIT_DURABLE_INDEX,
-            wire::METRIC_KIND_GAUGE,
-            durable as i64,
-        )
-    })
+pub fn durable_sample(s: &Commit) -> Option<ring_metrics::Sample> {
+    durable_index(s).map(|durable| ring_metrics::gauge("commit_durable_index", durable as i64))
 }
 
-/// Emit commit-index gauge + commit-advance counter as typed samples.
-/// Dropped under backpressure — telemetry never stalls the consensus path.
+/// The recurring commit line on the log, which rig scenarios key on: it
+/// advances with commits, where an append-side heartbeat would not show a
+/// commit that is stuck.
 ///
 /// # Safety
 ///
 /// Caller must supply a valid `&SyscallTable` per the module ABI.
-unsafe fn emit_metrics(s: &mut Commit, sys: &SyscallTable) {
+unsafe fn heartbeat(s: &mut Commit, sys: &SyscallTable) {
     let now = dev_millis(sys);
-    if now.wrapping_sub(s.last_metrics_ms) < METRICS_INTERVAL_MS {
+    if now.wrapping_sub(s.last_heartbeat_ms) < HEARTBEAT_INTERVAL_MS {
         return;
     }
-    s.last_metrics_ms = now;
+    s.last_heartbeat_ms = now;
 
-    // Recurring commit heartbeat: the only commit-progress signal that
-    // is visible to log-line matchers (the gauges below are binary
-    // /metrics only). Rig scenarios key on this line advancing; an
-    // append-side heartbeat cannot detect a commit wedge.
     let mut line = [0u8; 72];
     let mut pos = 0usize;
     pos = super::log_fmt::log_field(
@@ -391,17 +373,6 @@ unsafe fn emit_metrics(s: &mut Commit, sys: &SyscallTable) {
         s.durable_index.min(u32::MAX as u64) as u32,
     );
     super::dev_log(sys, 3, line.as_ptr(), pos);
-
-    if s.out_metrics < 0 {
-        return;
-    }
-
-    let mid = wire::SOURCE_ID_COMMIT;
-    let pid = s.partition_id;
-    wire_channels::emit_metrics(sys, s.out_metrics, mid, pid, &samples(s));
-    if let Some(durable) = durable_sample(s) {
-        wire_channels::emit_metrics(sys, s.out_metrics, mid, pid, &[durable]);
-    }
 }
 
 /// # Safety

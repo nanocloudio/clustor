@@ -3,13 +3,6 @@
 
 use super::*;
 
-/// Build the per-partition metadata path. Returns `(buf, len)`.
-///   partition_id == 0 → "<meta_dir>/meta"          (legacy single-partition)
-///   partition_id == N → "<meta_dir>/p<NNNN>/meta"  (multi-Raft)
-pub(super) fn build_meta_path(partition_id: u16, dir: &StoreDir) -> ([u8; META_PATH_MAX], usize) {
-    build_meta_path_ex(partition_id, false, dir)
-}
-
 /// Build the path of metadata slot `slot` (0/1). The two slots are
 /// distinct files so that a failure in one cannot reach the other.
 ///   root mode: `RAFT<pppp>.M<slot>` (8.3-legal: 8-char stem, 2-char ext)
@@ -25,24 +18,15 @@ pub(super) fn build_meta_slot_path(
     (buf, len)
 }
 
-/// Build the metadata path. When `root` is set, emit a ROOT-level 8.3
-/// name (`RAFT<pppp>.MET`, e.g. `RAFT0000.MET`) — FAT32 has no mkdir, so
-/// the `raft/` parent of the default path can't be created. The 8-char
-/// stem (`RAFT` + 4 hex partition digits) + 3-char extension is 8.3-legal.
-pub(super) fn build_meta_path_ex(
+/// The directory partition `partition_id`'s slots live in past partition 0,
+/// `<meta_dir>/p<NNNN>`.
+pub(super) fn build_meta_part_dir(
     partition_id: u16,
-    root: bool,
     dir: &StoreDir,
 ) -> ([u8; META_PATH_MAX], usize) {
-    let mut buf = [0u8; META_PATH_MAX];
-    let len = store_names::encode(partition_id, Record::Meta, root, dir, &mut buf);
-    (buf, len)
+    let (buf, len) = build_meta_slot_path(partition_id, false, dir, 0);
+    (buf, len.saturating_sub(b"/meta0".len()))
 }
-
-// Boot-load phases (`ml_phase`).
-pub(super) const ML_SLOTS: u8 = 0;
-
-pub(super) const ML_FLAT: u8 = 1;
 
 // Slot-materialisation phases (`mz_phase`), per slot.
 pub(super) const MZ_START: u8 = 0;
@@ -111,7 +95,7 @@ pub(super) unsafe fn load_metadata(s: &mut Raft, sys: &SyscallTable) -> bool {
     // the HIGHER generation, and resolving on the other one would adopt
     // an older term and vote — a node that re-votes in a term it has
     // already voted in.
-    while s.ml_phase == ML_SLOTS && (s.ml_slot as usize) < META_SLOTS {
+    while (s.ml_slot as usize) < META_SLOTS {
         let slot = s.ml_slot;
         if s.ml_file < 0 {
             let (path, plen) = build_meta_slot_path(s.partition_id, root, &s.meta_dir, slot);
@@ -169,17 +153,7 @@ pub(super) unsafe fn load_metadata(s: &mut Raft, sys: &SyscallTable) -> bool {
             refuse_meta(s, sys, reason);
             return false;
         }
-        MetaDecision::Fresh => {
-            s.ml_phase = ML_FLAT;
-            return match legacy_flat_present(s, sys, root) {
-                None => true,
-                Some(true) => {
-                    refuse_meta(s, sys, META_REFUSED_FLAT);
-                    false
-                }
-                Some(false) => false,
-            };
-        }
+        MetaDecision::Fresh => return false,
     };
 
     {
@@ -220,36 +194,6 @@ pub(super) unsafe fn load_metadata(s: &mut Raft, sys: &SyscallTable) -> bool {
         }
     }
     false // resolved (loaded or empty) — no retry needed
-}
-
-/// Whether a legacy flat record (`RAFT<pppp>.MET` / `<meta_dir>/meta`)
-/// exists beside no slot: `Some(true)` present, `Some(false)` absent,
-/// `None` not answered yet (the caller retries). Only its existence is
-/// asked; this build has no decode path for it.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut Raft` and supply a valid
-/// `&SyscallTable` per the module ABI.
-pub(super) unsafe fn legacy_flat_present(
-    s: &mut Raft,
-    sys: &SyscallTable,
-    root: bool,
-) -> Option<bool> {
-    let (path, plen) = build_meta_path_ex(s.partition_id, root, &s.meta_dir);
-    let file = SysFs(sys).open(&path[..plen]);
-    if later(file) {
-        return None;
-    }
-    if file == answer::NOT_FOUND {
-        return Some(false);
-    }
-    if file < 0 {
-        meta_load_held(s, sys, b"[raft] meta open held rc=", file);
-        return None;
-    }
-    SysFs(sys).close(file);
-    Some(true)
 }
 
 /// Log, once per boot, that the load is holding on an inconclusive
@@ -345,7 +289,6 @@ pub(super) unsafe fn step_meta_refused(s: &mut Raft, sys: &SyscallTable, now: u6
         }
     }
     s.meta_refused_drops = s.meta_refused_drops.wrapping_add(dropped);
-    emit_metrics(s, sys, now);
 }
 
 /// Hard-failure accounting for a metadata persist: counter, one-shot
@@ -451,7 +394,7 @@ pub(super) unsafe fn name_fence_permits_create(s: &mut Raft, sys: &SyscallTable)
 /// A provider without `caps::FSYNC_NAME` cannot prove that: the strict
 /// posture refuses (the persist fails, and the caller withholds the vote
 /// or election that gated on it), while the auto posture proceeds and
-/// leaves the disposition visible in `RAFT_NAME_FENCE`.
+/// leaves the disposition visible in `raft_name_fence`.
 ///
 /// # Safety
 ///
@@ -596,10 +539,9 @@ pub(super) unsafe fn materialize_meta_slots(s: &mut Raft, sys: &SyscallTable) ->
                 };
             }
             MZ_MKDIR_PART => {
-                // "raft/p<NNNN>" — the parent of the per-partition meta file.
-                let (dir, dlen) = build_meta_path(s.partition_id, &s.meta_dir);
-                // Strip the trailing "/meta" (5 bytes) to get the directory.
-                let rc = SysFs(sys).mkdir(&dir[..dlen - 5]);
+                // "raft/p<NNNN>", the parent of the partition's slots.
+                let (dir, dlen) = build_meta_part_dir(s.partition_id, &s.meta_dir);
+                let rc = SysFs(sys).mkdir(&dir[..dlen]);
                 if later(rc) {
                     return PersistOutcome::Transient;
                 }
@@ -692,8 +634,8 @@ pub(super) unsafe fn materialize_meta_slots(s: &mut Raft, sys: &SyscallTable) ->
                     }
                 }
                 if s.meta_dirs_unfenced & META_DIR_PART != 0 {
-                    let (mut dir, dlen) = build_meta_path(s.partition_id, &s.meta_dir);
-                    match publish_meta_name(s, sys, &mut dir, dlen - 5) {
+                    let (mut dir, dlen) = build_meta_part_dir(s.partition_id, &s.meta_dir);
+                    match publish_meta_name(s, sys, &mut dir, dlen) {
                         PersistOutcome::Persisted => s.meta_dirs_unfenced &= !META_DIR_PART,
                         PersistOutcome::Transient => return PersistOutcome::Transient,
                         PersistOutcome::Failed => return mark_meta_failure(s, sys, slot),

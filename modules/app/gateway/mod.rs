@@ -125,7 +125,6 @@ struct ModuleState {
     /// section is charged to its driving component; a routing chain
     /// crossing components mid-section bills the section owner.
     comp_step: [step_accounting::CompStepHist; 3],
-    comp_step_last_ms: u64,
     ring: ring_metrics::RingClock,
 }
 
@@ -138,7 +137,7 @@ fluxor_rt::module_facts! {
     records: [
         in 2 APPLIED_ACCEPTS_RECORD = abi::CHANNEL_BUFFER_SIZE,
         out 1 RESPONSES_MAX_RECORD = surface::RESPONSE_RECORD_MAX,
-        out 7 CLIENT_RESPONSES_MAX_RECORD = surface::RESPONSE_RECORD_MAX,
+        out 6 CLIENT_RESPONSES_MAX_RECORD = surface::RESPONSE_RECORD_MAX,
     ],
 }
 
@@ -195,11 +194,9 @@ pub unsafe extern "C" fn module_new(
         s.throttle.out_admitted = dev_channel_port(sys, 1, 3);
         s.throttle.out_rejected = dev_channel_port(sys, 1, 4);
         s.codec.out_reads = dev_channel_port(sys, 1, 5);
-        s.throttle.out_metrics = dev_channel_port(sys, 1, 6);
-        s.surface.out_client_responses = dev_channel_port(sys, 1, 7);
+        s.surface.out_client_responses = dev_channel_port(sys, 1, 6);
 
         s.comp_step = [step_accounting::CompStepHist::new(); 3];
-        s.comp_step_last_ms = 0;
         s.ring = ring_metrics::RingClock::new();
 
         set_defaults(s);
@@ -280,7 +277,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         s.comp_step[1].record(t1.wrapping_sub(t0));
         t0 = t1;
 
-        // 2. throttle: credits, external proposals, metrics.
+        // 2. throttle: credits, external proposals.
         throttle::drain_credits(&mut s.throttle, sys);
         for _ in 0..16 {
             match throttle::next_external(&mut s.throttle, sys, &mut frame) {
@@ -293,7 +290,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
             }
         }
-        throttle::step_metrics(&mut s.throttle, sys);
         let t1 = dev_micros(sys);
         s.comp_step[2].record(t1.wrapping_sub(t0));
         t0 = t1;
@@ -338,29 +334,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         s.comp_step[1].record(dev_micros(sys).wrapping_sub(t0));
 
-        // Per-component step accounting (§8 rule 8): publish each
-        // component's step-time histogram every second under its own
-        // source id.
         let now = dev_millis(sys);
-        if now.wrapping_sub(s.comp_step_last_ms) >= 1000 {
-            s.comp_step_last_ms = now;
-            const COMP_IDS: [u8; 3] = [
-                wire::SOURCE_ID_SURFACE,
-                wire::SOURCE_ID_CODEC,
-                wire::SOURCE_ID_THROTTLE,
-            ];
-            for (h, &id) in s.comp_step.iter().zip(COMP_IDS.iter()) {
-                h.emit(sys, s.throttle.out_metrics, id, 0);
-            }
-            wire_channels::emit_metrics(
-                sys,
-                s.throttle.out_metrics,
-                wire::SOURCE_ID_SURFACE,
-                0,
-                &surface::samples(&s.surface),
-            );
-        }
-
         if let Some(report) = s.ring.due(sys, now, 1) {
             let node = ring_metrics::NODE;
             report.run(sys, 0, node, &throttle::samples(&s.throttle));

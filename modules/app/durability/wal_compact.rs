@@ -461,7 +461,7 @@ pub(super) unsafe fn fence_wal_dir(s: &mut Wal, sys: &SyscallTable) -> Step {
 ///   - `NAME_FENCE_STRICT` answers `Fail` — the caller refuses the
 ///     publication rather than certifying a name it cannot fence.
 ///   - `NAME_FENCE_AUTO` answers `Done` and counts the publication in
-///     `WAL_NAME_UNFENCED`, so the weaker posture is visible rather
+///     `wal_name_unfenced`, so the weaker posture is visible rather
 ///     than assumed.
 ///
 /// A provider that advertises the capability and then fails the call is
@@ -484,7 +484,7 @@ pub(super) unsafe fn publish_name(
         if s.name_fence == NAME_FENCE_STRICT {
             // A backend that has no such opcode has none on any later
             // attempt either, and every refused publication retries. The
-            // disposition is exported as `WAL_NAME_FENCE`, so the log
+            // disposition is exported as `wal_name_fence`, so the log
             // records the standing condition once, informationally.
             if !s.name_fence_absent_logged {
                 s.name_fence_absent_logged = true;

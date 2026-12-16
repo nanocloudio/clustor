@@ -147,7 +147,7 @@ const ROUTE_FRAMES_PER_STEP: usize = 128;
 // send_to_conn staging: CMD_SEND `[conn_id:u16 LE]` + 5-byte
 // partitioned envelope + route-budget data.
 const SEND_STAGE_MAX: usize = 2 + wire::PARTITIONED_HDR + ROUTE_FRAME_MAX;
-const METRICS_INTERVAL_MS: u64 = 1000;
+const HEARTBEAT_INTERVAL_MS: u64 = 1000;
 const RECONNECT_MS: u64 = 2000;
 
 /// Longest peer authority kept, `host[:port]`. A 63-byte label with a port
@@ -525,22 +525,20 @@ struct ModuleState {
     partitions_refused: u32,
     links_expired: u32,
     net_out: i32,         // out[0]: net_proto commands to tls/ip
-    dial_out: i32,        // out[5]: commands for dialled conns (see `dial_in`)
-    client_identity: i32, // out[6]: identities re-keyed to `wire::ConnId`
-    /// out[7]: local membership commands for `operations.admin_requests`
+    dial_out: i32,        // out[4]: commands for dialled conns (see `dial_in`)
+    client_identity: i32, // out[5]: identities re-keyed to `wire::ConnId`
+    /// out[6]: local membership commands for `operations.admin_requests`
     /// (MSG_ADMIN_COMMAND) — `ADD_LEARNER` for a learner slot a principal
     /// bound. -1 when unwired.
     learner_admin: i32,
-    cleartext: i32,   // out[1]: non-Raft client data → gateway
-    peer_rx: i32,     // out[2]: AppendEntries acks → replicator_pN
-    raft_rpc: i32,    // out[3]: votes/AE/heartbeats → consensus_pN
-    out_metrics: i32, // out[4]: MSG_METRIC_SAMPLE to operations
+    cleartext: i32, // out[1]: non-Raft client data → gateway
+    peer_rx: i32,   // out[2]: AppendEntries acks → replicator_pN
+    raft_rpc: i32,  // out[3]: votes/AE/heartbeats → consensus_pN
 
     // Config
     self_id: ReplicaId,
     peer_count: u8,
     listen_port: u16,
-    last_metrics_ms: u64,
     ring: ring_metrics::RingClock,
     bytes_in: u64,
     bytes_out: u64,
@@ -725,12 +723,11 @@ pub unsafe extern "C" fn module_new(
         s.cleartext = dev_channel_port(sys, 1, 1);
         s.peer_rx = dev_channel_port(sys, 1, 2);
         s.raft_rpc = dev_channel_port(sys, 1, 3);
-        s.out_metrics = dev_channel_port(sys, 1, 4);
         s.dial_in = dev_channel_port(sys, 0, 5);
-        s.dial_out = dev_channel_port(sys, 1, 5);
+        s.dial_out = dev_channel_port(sys, 1, 4);
         s.closes = close_owed::CloseOwed::new();
-        s.client_identity = dev_channel_port(sys, 1, 6);
-        s.learner_admin = dev_channel_port(sys, 1, 7);
+        s.client_identity = dev_channel_port(sys, 1, 5);
+        s.learner_admin = dev_channel_port(sys, 1, 6);
 
         // Defaults + TLV param parsing
         s.pins = [[0; PEER_FP_MAX]; MAX_NODES];
@@ -847,7 +844,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if work(s) != work_before {
             dev_report_step_effect(sys, step_effect::WORK_DONE);
         }
-        emit_metrics(s, sys, now);
         if let Some(report) = s.ring.due(sys, now, 1) {
             report.run(sys, 0, ring_metrics::NODE, &samples(s));
         }
@@ -869,7 +865,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 ///
 /// Caller must supply a valid `&SyscallTable` per the module ABI.
 unsafe fn account(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
-    if now.wrapping_sub(s.last_account_ms) < METRICS_INTERVAL_MS {
+    if now.wrapping_sub(s.last_account_ms) < HEARTBEAT_INTERVAL_MS {
         return;
     }
     s.last_account_ms = now;
@@ -919,10 +915,9 @@ unsafe fn account(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
 /// Readings in [`samples`].
 const METRICS: usize = 7;
 
-/// What this module reports, in the order the manifest lists it. The
-/// metrics channel and the telemetry ring both publish this.
+/// What this module reports, in the order the manifest lists it.
 #[must_use]
-fn samples(s: &ModuleState) -> [(u16, u8, i64); METRICS] {
+fn samples(s: &ModuleState) -> [ring_metrics::Sample; METRICS] {
     let mut open: i64 = 0;
     for c in s.conns[..s.conn_high as usize].iter() {
         if c.active {
@@ -930,61 +925,31 @@ fn samples(s: &ModuleState) -> [(u16, u8, i64); METRICS] {
         }
     }
     [
-        (
-            wire::metric_ids::PEER_CONNECTIONS_OPEN,
-            wire::METRIC_KIND_GAUGE,
-            open,
-        ),
-        (
-            wire::metric_ids::PEER_BYTES_IN,
-            wire::METRIC_KIND_COUNTER,
-            s.bytes_in as i64,
-        ),
-        (
-            wire::metric_ids::PEER_BYTES_OUT,
-            wire::METRIC_KIND_COUNTER,
-            s.bytes_out as i64,
-        ),
-        (
-            wire::metric_ids::PEER_FRAMES_DROPPED,
-            wire::METRIC_KIND_COUNTER,
-            s.frames_dropped as i64,
-        ),
-        (
-            wire::metric_ids::PEER_TX_REFUSED,
-            wire::METRIC_KIND_COUNTER,
-            s.tx_refused as i64,
-        ),
-        (
-            wire::metric_ids::PEER_CLIENT_REFUSED,
-            wire::METRIC_KIND_COUNTER,
-            s.client_refused as i64,
-        ),
-        (
-            wire::metric_ids::PEER_SURFACE_REFUSED,
-            wire::METRIC_KIND_COUNTER,
-            i64::from(s.surface.refused_links),
-        ),
+        // Open peer connections.
+        ring_metrics::gauge("connections_open", open),
+        // Total data bytes received from the network.
+        ring_metrics::counter("bytes_in", s.bytes_in as i64),
+        // Total data bytes sent to the network.
+        ring_metrics::counter("bytes_out", s.bytes_out as i64),
+        // Frames the router dropped (oversize chunk / route frame /
+        // undeliverable response).
+        ring_metrics::counter("frames_dropped", s.frames_dropped as i64),
+        // Outbound peer writes `net_out` refused and retried. A rising count
+        // means the peer net edge is undersized for the traffic; nothing was
+        // lost.
+        ring_metrics::counter("tx_refused", s.tx_refused as i64),
+        // Client chunks the `cleartext` consumer refused and the router
+        // retained (see `peer_router::client_stash`). A refusal used as a drop
+        // corrupts that connection's protocol stream for good — the codec
+        // parses a continuous byte stream — so the chunk is held and inbound
+        // draining pauses until it lands. Steady state 0; a climbing value
+        // means the codec's input edge is too small for the connection count.
+        ring_metrics::counter("client_refused", s.client_refused as i64),
+        // Peer links refused because the peer's surface digest differs from
+        // ours (or its record was malformed). Such a link carries no raft
+        // record for its life.
+        ring_metrics::counter("surface_refused", i64::from(s.surface.refused_links)),
     ]
-}
-
-/// Publish [`samples`] on the metrics channel. Node-level module, so
-/// partition_id is 0. Dropped under backpressure.
-///
-/// # Safety
-///
-/// Caller must supply a valid `&SyscallTable` per the module ABI.
-unsafe fn emit_metrics(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
-    if s.out_metrics < 0 {
-        return;
-    }
-    if now.wrapping_sub(s.last_metrics_ms) < METRICS_INTERVAL_MS {
-        return;
-    }
-    s.last_metrics_ms = now;
-
-    let mid = wire::SOURCE_ID_PEER_ROUTER;
-    wire_channels::emit_metrics(sys, s.out_metrics, mid, 0, &samples(s));
 }
 
 // ── Inbound event processing ────────────────────────────────

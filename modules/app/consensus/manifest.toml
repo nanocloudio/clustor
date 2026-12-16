@@ -207,10 +207,15 @@ buffer_size = 8192
 max_record = 2067
 rate_class_max = "transaction"
 
+# `MSG_PARTITION_STATE` per hosted partition every 250 ms, to
+# `operations.partition_state`: what `/readyz`, `/why` and `/status` answer
+# from.
 [[ports]]
-name = "metrics"
+name = "partition_state"
 direction = "output"
 content_type = "OctetStream"
+# Envelope (3) + the record (105).
+max_record = 108
 
 # Per-proposal correlation feedback: emits MSG_PROPOSAL_ASSIGNED
 # `[correlation_id:u64 LE][partition_id:u16][wal_index:u64 LE]` once a

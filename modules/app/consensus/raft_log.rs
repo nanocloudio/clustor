@@ -244,7 +244,7 @@ pub(super) unsafe fn emit_wal_truncate_after(s: &mut Raft, sys: &SyscallTable) {
 /// The log keeps that suffix, so the only thing this node can honestly
 /// do with the leader's replacement entries is refuse them — which the
 /// ordinary log-match NACK does once the hold is gone. Counted as a
-/// refusal (`RAFT_TRUNCATE_NACKS`): the new tail was never persisted.
+/// refusal (`raft_truncate_nacks`): the new tail was never persisted.
 ///
 /// # Safety
 ///
@@ -482,8 +482,6 @@ pub(super) unsafe fn drain_commit_in(s: &mut Raft, sys: &SyscallTable) {
                 let lat = now.wrapping_sub(s.commit_ts_us[ts_slot]);
                 let b = wire::hist::bucket(&wire::hist::COMMIT_LATENCY_US, lat);
                 s.commit_latency_buckets[b] = s.commit_latency_buckets[b].saturating_add(1);
-                let rb = wire::hist::bucket(&wire::hist::COMMIT_LATENCY_RING_US, lat);
-                s.ring_commit_buckets[rb] = s.ring_commit_buckets[rb].wrapping_add(1);
                 s.commit_ts_index[ts_slot] = 0;
                 // One in 32, so the append-to-commit age is readable off
                 // the log under load without decoding the histogram.

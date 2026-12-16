@@ -192,14 +192,14 @@ A refused node is `meta_refused`. It grants no vote, starts no election,
 adopts no term and writes nothing. `/readyz` reports not ready and
 `/why` reports `RAFT_HOLD_META`. It logs `[raft] meta refused p=…
 reason=…` once (1/2 = slot 0/1 holds another build's record, 3 = both
-slots damaged, 4 = a flat record only, 5/6 = the store marker says
+slots damaged, 4/5 = the store marker says
 another build wrote `meta_dir`, or is damaged; see
 [compatibility](compatibility.md#the-store-markers)). It keeps draining its inputs:
 tagged writes are refused `NOT_LEADER`, admin ops `ADMIN_STATUS_NOT_LEADER`.
 There is no reset knob. No local action can recover the term a damaged
 record held, so the recovery is to replace the node. A record or store
-another build wrote is whole: start that build, or convert the store
-([compatibility](compatibility.md#format-2)).
+another build wrote is whole: start that build, or move the group to this
+one ([operating](../guides/operating.md#changing-the-store-format)).
 
 ### 4) Tagged proposal envelope
 

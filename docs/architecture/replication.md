@@ -453,8 +453,8 @@ partitioned, and durability routes it to the slot that hosts the group. An appli
 `retention_floor` port — a Kafka retention window is the lowest raft
 index a consumer inside the window can still ask for — one per kpg
 (a consumer-side partition group, whose id the substrate treats as
-opaque), partitioned per raft group. `WAL_COMPACT_FLOORED` counts
-trims a floor pulled below the snapshot, and `WAL_REFETCH_HEADROOM` says
+opaque), partitioned per raft group. `wal_compact_floored` counts
+trims a floor pulled below the snapshot, and `wal_refetch_headroom` says
 how close a lagging peer's refetches have come to the oldest entry held; a floor table that overflows
 fails closed and retires nothing.
 

@@ -263,8 +263,8 @@ fluxor_rt::define_params! {
     // name is refused, so no artefact is ever created under a name whose
     // durability is unproven. 0 = auto: fence every name through
     // `fs::FSYNC_NAME` where the provider advertises `caps::FSYNC_NAME`,
-    // and meter the publications it cannot fence (`WAL_NAME_UNFENCED` /
-    // `SNAP_NAME_UNFENCED`) — an observation posture, not a durability
+    // and meter the publications it cannot fence (`wal_name_unfenced` /
+    // `snap_name_unfenced`) — an observation posture, not a durability
     // one.
     15, name_fence, u8, 1
         => |s, d, len| { s.name_fence = p_u8(d, len, 0, 1); };
@@ -342,7 +342,7 @@ unsafe fn report_ring(s: &ModuleState, sys: &SyscallTable, report: &ring_metrics
         sys,
         ring_at::SNAPSHOT_TRANSFER,
         dim,
-        &slot.snapshot.ring_transfer_buckets,
+        &slot.snapshot.transfer_buckets.map(u64::from),
     );
     if report.group == 0 {
         for (i, hist) in s.comp_step.iter().enumerate() {
@@ -423,7 +423,6 @@ struct ModuleState {
     /// dispatch table: [keys, wal, ledger, snapshot]. The volatile
     /// variant leaves the ledger entry idle.
     comp_step: [step_accounting::CompStepHist; 4],
-    comp_step_last_ms: u64,
 }
 
 /// Per-module heap arena, shared by every hosted group.
@@ -517,35 +516,31 @@ pub unsafe extern "C" fn module_new(
         s.slots[0].snapshot.in_install_request = dev_channel_port(sys, 0, 6);
         s.slots[0].wal.in_retention_floor = dev_channel_port(sys, 0, 7);
         s.slots[0].snapshot.in_app_body = dev_channel_port(sys, 0, 8);
-        // Input 9: runtime group activation, declared last in the manifest.
+        // Input 9: runtime group activation.
         s.in_slot_activate = dev_channel_port(sys, 0, 9);
         s.slot_activations = 0;
         s.slot_activations_refused = 0;
         s.slots[0].wal.out_flushed = out_chan; // out[0] flushed
         s.slots[0].wal.out_replay_complete = dev_channel_port(sys, 1, 1);
         s.slots[0].wal.out_entry_reply = dev_channel_port(sys, 1, 2);
-        // Declared LAST in the manifest, so these take the highest
-        // indices and nothing above shifted.
+        // Input 10: cold reads, answered on output 10.
         s.slots[0].wal.in_cold_read = dev_channel_port(sys, 0, 10);
-        // Input 11: the app's install acknowledgements (declared last).
+        // Input 11: the app's install acknowledgements.
         s.slots[0].snapshot.in_app_ack = dev_channel_port(sys, 0, 11);
-        s.slots[0].wal.out_cold_reply = dev_channel_port(sys, 1, 11);
+        s.slots[0].wal.out_cold_reply = dev_channel_port(sys, 1, 10);
         s.slots[0].wal.out_compaction = dev_channel_port(sys, 1, 3);
-        s.slots[0].wal.out_metrics = dev_channel_port(sys, 1, 4);
         #[cfg(not(feature = "volatile"))]
         {
-            s.slots[0].ledger.out_quorum = dev_channel_port(sys, 1, 5);
+            s.slots[0].ledger.out_quorum = dev_channel_port(sys, 1, 4);
         }
-        s.slots[0].snapshot.out_export = dev_channel_port(sys, 1, 6);
-        s.slots[0].snapshot.out_manifest = dev_channel_port(sys, 1, 7);
-        s.slots[0].snapshot.out_installed = dev_channel_port(sys, 1, 8);
-        s.slots[0].snapshot.out_app_ctl = dev_channel_port(sys, 1, 9);
-        s.slots[0].keys.out_cert = dev_channel_port(sys, 1, 10);
+        s.slots[0].snapshot.out_export = dev_channel_port(sys, 1, 5);
+        s.slots[0].snapshot.out_manifest = dev_channel_port(sys, 1, 6);
+        s.slots[0].snapshot.out_installed = dev_channel_port(sys, 1, 7);
+        s.slots[0].snapshot.out_app_ctl = dev_channel_port(sys, 1, 8);
+        s.slots[0].keys.out_cert = dev_channel_port(sys, 1, 9);
         // The snapshot component shares the module's metrics port.
-        s.slots[0].snapshot.out_metrics = s.slots[0].wal.out_metrics;
 
         s.comp_step = [step_accounting::CompStepHist::new(); 4];
-        s.comp_step_last_ms = 0;
         set_defaults(s);
         if !params.is_null() && params_len >= 4 {
             parse_tlv(s, params, params_len);
@@ -819,7 +814,6 @@ fn clone_slot_from_zero(
     dst.wal.in_cold_read = src.wal.in_cold_read;
     dst.wal.out_cold_reply = src.wal.out_cold_reply;
     dst.wal.out_compaction = src.wal.out_compaction;
-    dst.wal.out_metrics = src.wal.out_metrics;
     dst.snapshot.in_import = src.snapshot.in_import;
     dst.snapshot.in_trigger = src.snapshot.in_trigger;
     dst.snapshot.in_install_request = src.snapshot.in_install_request;
@@ -832,7 +826,6 @@ fn clone_slot_from_zero(
     dst.snapshot.out_manifest = src.snapshot.out_manifest;
     dst.snapshot.out_installed = src.snapshot.out_installed;
     dst.snapshot.out_app_ctl = src.snapshot.out_app_ctl;
-    dst.snapshot.out_metrics = src.wal.out_metrics;
     dst.keys.out_cert = src.keys.out_cert;
     #[cfg(not(feature = "volatile"))]
     {
@@ -982,8 +975,10 @@ unsafe fn store_gate_step(s: &mut ModuleState, sys: &SyscallTable) -> store_mark
             dev_log(sys, 1, m.as_ptr(), m.len());
         }
         Verdict::Pending => {
-            let m = b"[store] marker check held: the fs answer proves nothing yet";
-            dev_log(sys, 2, m.as_ptr(), m.len());
+            let mut m = [0u8; 48];
+            let tag = b"[store] marker check held rc=";
+            let n = log_fmt::log_field_i32(&mut m, 0, tag, s.store_gate.held);
+            dev_log(sys, 2, m.as_ptr(), n);
         }
     }
     v
@@ -1163,39 +1158,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
             s.comp_step[3].record(dev_micros(sys).wrapping_sub(t0));
 
-            // Per-component step accounting (§8 rule 8): publish each
-            // component's step-time histogram every second under its own
-            // source id (the volatile variant's ledger entry stays zero
-            // and is skipped).
-            if now.wrapping_sub(s.comp_step_last_ms) >= 1000 {
-                s.comp_step_last_ms = now;
-                s.comp_step[0].emit(
-                    sys,
-                    s.slots[i].wal.out_metrics,
-                    wire::SOURCE_ID_KEYS,
-                    s.slots[i].partition_id,
-                );
-                s.comp_step[1].emit(
-                    sys,
-                    s.slots[i].wal.out_metrics,
-                    wire::SOURCE_ID_WAL,
-                    s.slots[i].partition_id,
-                );
-                #[cfg(not(feature = "volatile"))]
-                s.comp_step[2].emit(
-                    sys,
-                    s.slots[i].wal.out_metrics,
-                    wire::SOURCE_ID_LEDGER,
-                    s.slots[i].partition_id,
-                );
-                s.comp_step[3].emit(
-                    sys,
-                    s.slots[i].wal.out_metrics,
-                    wire::SOURCE_ID_SNAPSHOT,
-                    s.slots[i].partition_id,
-                );
-            }
-
             if slot_wal_rc == StepReturn::Burst {
                 wal_rc = StepReturn::Burst;
             }
@@ -1203,6 +1165,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         if let Some(report) = s.ring.due(sys, now, s.active_slots as usize) {
             report_ring(s, sys, &report);
+            wal::next_refetch_interval(&mut s.slots[report.group].wal);
         }
 
         // A step that did synchronous disk work (WAL replay's FS_OPEN, a

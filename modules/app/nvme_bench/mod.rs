@@ -31,8 +31,8 @@
 //! inside a cooperative module.
 //!
 //! Results are emitted two ways: parseable `[nvbench] ...` lines over
-//! `dev_log` (the rig's UDP `log_net` channel) and typed
-//! `MSG_METRIC_SAMPLE` to operations so `/metrics` carries the floor.
+//! `dev_log` (the rig's UDP `log_net` channel) and the module's
+//! instruments on the telemetry ring.
 //!
 //! The benchmark is a phased state machine advanced a bounded number of
 //! blocks per `module_step` so it never overruns the cooperative step
@@ -87,7 +87,7 @@ const FENCE_RING_MAX: usize = 8;
 /// 4 KiB–64 KiB range; the `fio` cross-check covers larger blocks.
 const BLOCK_MAX: usize = 64 * 1024;
 
-const METRICS_INTERVAL_MS: u64 = 1000;
+const HEARTBEAT_INTERVAL_MS: u64 = 1000;
 
 /// Sized for the longest line the module composes: the PH_DONE
 /// fsync-histogram heartbeat — "[nvbench] fsyncus" (17 B) + " <u32>"
@@ -251,8 +251,7 @@ fluxor_rt::define_params! {
 #[repr(C)]
 struct ModuleState {
     syscalls: *const SyscallTable,
-    in_trigger: i32,  // in[0]: unused start trigger (may be unwired)
-    out_metrics: i32, // out[0]: MSG_METRIC_SAMPLE to operations
+    in_trigger: i32, // in[0]: unused start trigger (may be unwired)
 
     // Params
     block_size: u32,
@@ -326,7 +325,7 @@ struct ModuleState {
     rand_kbps: u32,
     fsync_buckets: [u32; wire::hist::FSYNC_LATENCY_US.len() + 1],
 
-    last_metrics_ms: u64,
+    last_heartbeat_ms: u64,
     ring: ring_metrics::RingClock,
     reported: bool,
 
@@ -345,7 +344,7 @@ fluxor_rt::module_facts! { state: ModuleState }
 #[link_section = ".text.module_new"]
 pub unsafe extern "C" fn module_new(
     in_chan: i32,
-    out_chan: i32,
+    _out_chan: i32,
     _ctrl_chan: i32,
     params: *const u8,
     params_len: usize,
@@ -367,7 +366,6 @@ pub unsafe extern "C" fn module_new(
         let sys = &*(syscalls as *const SyscallTable);
         s.syscalls = sys;
         s.in_trigger = in_chan;
-        s.out_metrics = out_chan;
 
         s.phase = PH_OPEN;
         s.file = -1;
@@ -387,7 +385,7 @@ pub unsafe extern "C" fn module_new(
         s.seq_kbps = 0;
         s.rand_kbps = 0;
         s.fsync_buckets = [0u32; wire::hist::FSYNC_LATENCY_US.len() + 1];
-        s.last_metrics_ms = 0;
+        s.last_heartbeat_ms = 0;
         s.reported = false;
         s.fs_caps = 0;
         s.fs_async = 0;
@@ -842,20 +840,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // `StepOutcome::Ready`. A load generator has no serving-state to reach
         // — it is "ready" the instant it is stepped — so we advertise Ready on
         // the first step, mirroring `foundation/ip` signalling Ready once
-        // `ip_configured`. Without this, a downstream aggregator whose ONLY
-        // forward upstream is this bench (operations in nvme-bench-pi5)
-        // would stay ready-gated forever — its `/metrics` export never fills.
-        // The bit is sticky (the scheduler clears it only on module restart),
-        // so this fires exactly once; we still emit metrics this tick — only
-        // the StepOutcome differs. (The busy consensus graph is unaffected: its
-        // operations upstreams are non-deferred, so they are ready by
-        // default and never gate it.)
+        // `ip_configured`. The bit is sticky (the scheduler clears it only on
+        // module restart), so this fires exactly once.
         if s.steps == 1 {
             // The deadline is the step guard's, so it is read in a step.
             if s.step_budget_us == 0 {
                 s.step_budget_us = derived_step_budget_us(sys);
             }
-            emit_metrics(s, sys);
+            heartbeat(s, sys);
             return StepReturn::Ready; // StepOutcome::Ready
         }
 
@@ -865,7 +857,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // while the provider is mid-init (see start_delay_ms). The hb keeps
         // emitting during the wait, so liveness stays observable.
         if (dev_millis(sys) as u32) < s.start_delay_ms {
-            emit_metrics(s, sys);
+            heartbeat(s, sys);
             return StepReturn::Continue;
         }
 
@@ -901,7 +893,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     // root/FAT reads) — retry patiently up to `open_retry_max`.
                     // A HARD error (UNKNOWN_OP/NO_DEVICE: no FS provider wired) gives
                     // up fast. The rc + retry count are emitted every heartbeat
-                    // (see emit_metrics) so the wait is visible, not silent.
+                    // (see heartbeat) so the wait is visible, not silent.
                     s.open_retries += 1;
                     let hard = !later(s.file);
                     let give_up = s.open_retries >= s.open_retry_max
@@ -928,7 +920,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     // one, which is the mislabelling this tier exists to end.
                     if !probe_fs_caps(s, sys) {
                         // Asked again next step, on the same descriptor.
-                        emit_metrics(s, sys);
+                        heartbeat(s, sys);
                         return StepReturn::Continue;
                     }
                     if !s.name_fenced {
@@ -942,13 +934,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                             let rc = SysFs(sys).fsync_name(&path[..path.len()]);
                             if later(rc) {
                                 // The same fence is asked again next step.
-                                emit_metrics(s, sys);
+                                heartbeat(s, sys);
                                 return StepReturn::Continue;
                             }
                             if rc != 0 {
                                 s.io_errors = s.io_errors.saturating_add(1);
                                 bench_abort(s, sys, b"[nvbench] FAIL name fence rc=", rc);
-                                emit_metrics(s, sys);
+                                heartbeat(s, sys);
                                 return StepReturn::Continue;
                             }
                             s.name_fenced = true;
@@ -1101,7 +1093,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         // Provider not ready — retry next step (don't arm).
                         s.open_retries += 1;
                         if s.open_retries < s.open_retry_max {
-                            emit_metrics(s, sys);
+                            heartbeat(s, sys);
                             return StepReturn::Continue;
                         }
                         // Fall through to fail on persistent answer::RETRY.
@@ -1125,7 +1117,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         // Open succeeded — do the read-back on subsequent steps
                         // so the open's directory walk and the first read chunk
                         // don't share one step's deadline.
-                        emit_metrics(s, sys);
+                        heartbeat(s, sys);
                         return StepReturn::Continue;
                     }
                 }
@@ -1208,9 +1200,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if matches!(phase_before, PH_SEQ | PH_RAND | PH_VERIFY) || s.phase != phase_before {
             dev_report_step_effect(sys, step_effect::WORK_DONE);
         }
-        // Emit metrics each second so /metrics carries live progress and
-        // the final floor numbers.
-        emit_metrics(s, sys);
+        heartbeat(s, sys);
         StepReturn::Continue
     }
 }
@@ -1218,91 +1208,48 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 /// Readings in [`samples`].
 const METRICS: usize = 16;
 
-/// What this module reports, in the order the manifest lists it. The
-/// metrics channel and the telemetry ring both publish this.
+/// What this module reports, in the order the manifest lists it.
 #[must_use]
-fn samples(s: &ModuleState) -> [(u16, u8, i64); METRICS] {
-    let kc = wire::METRIC_KIND_COUNTER;
-    let kg = wire::METRIC_KIND_GAUGE;
+fn samples(s: &ModuleState) -> [ring_metrics::Sample; METRICS] {
     [
-        (wire::metric_ids::NVBENCH_PHASE, kg, i64::from(s.phase)),
-        (
-            wire::metric_ids::NVBENCH_BYTES_WRITTEN,
-            kc,
-            s.bytes_written as i64,
-        ),
-        (
-            wire::metric_ids::NVBENCH_SEQ_KBPS,
-            kg,
-            i64::from(s.seq_kbps),
-        ),
-        (
-            wire::metric_ids::NVBENCH_RAND_KBPS,
-            kg,
-            i64::from(s.rand_kbps),
-        ),
-        (wire::metric_ids::NVBENCH_FSYNCS, kc, i64::from(s.fsyncs)),
-        (wire::metric_ids::NVBENCH_STEPS, kc, s.steps as i64),
-        (
-            wire::metric_ids::NVBENCH_OPEN_RC,
-            kg,
-            i64::from(s.last_open_rc),
-        ),
-        (
-            wire::metric_ids::NVBENCH_OPEN_RETRIES,
-            kc,
-            i64::from(s.open_retries),
-        ),
-        (
-            wire::metric_ids::NVBENCH_VERIFY_FAIL,
-            kg,
-            i64::from(s.verify_fail),
-        ),
-        (
-            wire::metric_ids::NVBENCH_IO_ERRORS,
-            kc,
-            i64::from(s.io_errors),
-        ),
-        (wire::metric_ids::NVBENCH_IO_MODE, kg, i64::from(s.io_mode)),
-        (
-            wire::metric_ids::NVBENCH_FENCES_SUBMITTED,
-            kc,
-            i64::from(s.fences_submitted),
-        ),
-        (
-            wire::metric_ids::NVBENCH_FENCES_DONE,
-            kc,
-            i64::from(s.fences_done),
-        ),
-        (
-            wire::metric_ids::NVBENCH_FENCES_OUTSTANDING,
-            kg,
-            i64::from(s.fence_count),
-        ),
-        (
-            wire::metric_ids::NVBENCH_WRITE_AGAIN,
-            kc,
-            i64::from(s.write_again),
-        ),
-        (
-            wire::metric_ids::NVBENCH_FENCE_AGAIN,
-            kc,
-            i64::from(s.fence_again),
-        ),
+        ring_metrics::gauge("phase", i64::from(s.phase)),
+        ring_metrics::counter("bytes_written", s.bytes_written as i64),
+        ring_metrics::gauge("seq_kbps", i64::from(s.seq_kbps)),
+        ring_metrics::gauge("rand_kbps", i64::from(s.rand_kbps)),
+        ring_metrics::counter("fsyncs", i64::from(s.fsyncs)),
+        ring_metrics::counter("steps", s.steps as i64),
+        ring_metrics::gauge("open_rc", i64::from(s.last_open_rc)),
+        ring_metrics::counter("open_retries", i64::from(s.open_retries)),
+        ring_metrics::gauge("verify_fail", i64::from(s.verify_fail)),
+        // Failed FS_WRITE/FS_SEEK/FS_FSYNC ops (short write, answer). Non-zero
+        // invalidates the throughput figures for the run.
+        ring_metrics::counter("io_errors", i64::from(s.io_errors)),
+        // 0 = synchronous QD1 tier, 1 = pipelined async-fence tier.
+        ring_metrics::gauge("io_mode", i64::from(s.io_mode)),
+        // Durability fences opened (`FS_FSYNC_SUBMIT`).
+        ring_metrics::counter("fences_submitted", i64::from(s.fences_submitted)),
+        // Durability fences reaped durable (`FS_FSYNC_POLL` == 0).
+        ring_metrics::counter("fences_done", i64::from(s.fences_done)),
+        // Fences currently in flight. Sitting below the configured depth with
+        // no backpressure means the bench, not the device, is the limiter.
+        ring_metrics::gauge("fences_outstanding", i64::from(s.fence_count)),
+        // `FS_WRITE_ASYNC` backpressure events (answer::RETRY or short).
+        ring_metrics::counter("write_again", i64::from(s.write_again)),
+        // `FS_FSYNC_SUBMIT` backpressure events (answer::RETRY).
+        ring_metrics::counter("fence_again", i64::from(s.fence_again)),
     ]
 }
 
-/// Emit bench counters, throughput gauges, and the fsync-latency histogram
-/// as typed samples. Module id 0x16, partition 0.
+/// The recurring log line.
 ///
 /// # Safety
 /// `sys` must be a live syscall table.
-unsafe fn emit_metrics(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn heartbeat(s: &mut ModuleState, sys: &SyscallTable) {
     let now = dev_millis(sys);
-    if now.wrapping_sub(s.last_metrics_ms) < METRICS_INTERVAL_MS {
+    if now.wrapping_sub(s.last_heartbeat_ms) < HEARTBEAT_INTERVAL_MS {
         return;
     }
-    s.last_metrics_ms = now;
+    s.last_heartbeat_ms = now;
 
     // Non-one-shot heartbeat over log_net. One-shot phase-transition lines
     // (`[nvbench] seq …`) are dropped by the log_net history-skip when they
@@ -1360,18 +1307,4 @@ unsafe fn emit_metrics(s: &mut ModuleState, sys: &SyscallTable) {
             dev_log(sys, 3, s.log_buf.as_ptr(), q);
         }
     }
-
-    if s.out_metrics < 0 {
-        return;
-    }
-    let mid = wire::SOURCE_ID_NVME_BENCH;
-    wire_channels::emit_metrics(sys, s.out_metrics, mid, 0, &samples(s));
-    wire_channels::emit_buckets(
-        sys,
-        s.out_metrics,
-        mid,
-        0,
-        wire::hist::HIST_BASE,
-        &s.fsync_buckets,
-    );
 }

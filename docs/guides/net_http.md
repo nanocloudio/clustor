@@ -65,22 +65,21 @@ The `http` component ships only in the `diag` variant of
 selects `variant: headless`, which compiles it out and omits the
 HTTP ports (`request_in`, `response_out`, `proposal`, `proposal_assigned`,
 `applied`, `proposal_rejected`) from the module's port set; readiness
-and metrics still publish on `readyz`, `why` and `export`. Such a
+still publishes on `readyz` and `why`. Such a
 graph carries no wave modules at all.
 
 ## Endpoints and method handling
 
-The endpoint surface is the GET diagnostics `/readyz`, `/why`, `/status`
-and `/metrics`, plus `POST /admin/<op>` and `POST /propose`. Routing in
+The endpoint surface is the GET diagnostics `/readyz`, `/why` and
+`/status`, plus `POST /admin/<op>` and `POST /propose`. Routing in
 `http::on_request` is method-gated only for the two POST paths
 (the request HEAD's method must be `METHOD_POST`); the diagnostic
-paths match on the target alone, so a POST to `/metrics` is answered
+paths match on the target alone, so a POST to `/status` is answered
 like a GET. Unknown targets answer 404. Every answer is `text/plain`.
 
 Every answer is one response record: a HEAD with the whole body inline
-and no MORE. `/metrics` is the largest — the telemetry export, capped
-by `telemetry::SAFE_EXPORT_MAX` — and a compile-time assertion holds it
-inside one record, so nothing streams and no response credit is spent.
+and no MORE. `/status` is the largest (`STATUS_MAX`, 4096 bytes), and a
+compile-time assertion holds it inside one record, so nothing streams and no response credit is spent.
 Wave derives `Content-Length` from the record.
 
 `/status` is the node's consensus state as text, one `key=value` line per
@@ -203,7 +202,7 @@ discipline (standards/observability.md §2).
 ## See also
 
 - [architecture/observability.md](../architecture/observability.md) —
-  the `/readyz`, `/why`, `/metrics` endpoints this surface exposes
+  the `/readyz`, `/why` and `/status` endpoints this surface exposes
   and what they assert about node state.
 - [architecture/modules.md](../architecture/modules.md) —
   `operations` and its components in the module reference.

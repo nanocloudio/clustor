@@ -1,4 +1,4 @@
-//! `frame-decode` (WP-D4): print each envelope of a captured byte
+//! `frame-decode`: print each envelope of a captured byte
 //! stream — its message type by name, its partition or target where the
 //! envelope carries one, its length, and its payload in hex.
 //!
@@ -18,7 +18,7 @@ pub const ENV_PARTITIONED: u8 = 1;
 pub const ENV_ROUTED: u8 = 2;
 
 /// Every message type, by `wire.rs` constant, in `MSG_NAMES`' order.
-pub const MSG_IDS: [u8; 113] = [
+pub const MSG_IDS: [u8; 114] = [
     wire::MSG_APPEND_ENTRIES,
     wire::MSG_APPEND_ENTRIES_RESP,
     wire::MSG_REQUEST_VOTE,
@@ -96,10 +96,11 @@ pub const MSG_IDS: [u8; 113] = [
     wire::MSG_APP_SNAPSHOT_EXPORT_CHUNK,
     wire::MSG_DEK_EPOCH,
     wire::MSG_CERT_REFRESH,
-    wire::MSG_METRICS,
     wire::MSG_READYZ,
     wire::MSG_WHY,
-    wire::MSG_METRIC_SAMPLE,
+    wire::MSG_PARTITION_STATE,
+    wire::MSG_TIMING_STATE,
+    wire::MSG_ADMIN_AUDIT,
     wire::MSG_CLIENT_FRAME,
     wire::MSG_CONN_CLOSED,
     wire::MSG_CLIENT_PEER,
@@ -211,10 +212,11 @@ fluxor_rt::name_table!(pub MSG_NAMES = [
     b"APP_SNAPSHOT_EXPORT_CHUNK",
     b"DEK_EPOCH",
     b"CERT_REFRESH",
-    b"METRICS",
     b"READYZ",
     b"WHY",
-    b"METRIC_SAMPLE",
+    b"PARTITION_STATE",
+    b"TIMING_STATE",
+    b"ADMIN_AUDIT",
     b"CLIENT_FRAME",
     b"CONN_CLOSED",
     b"CLIENT_PEER",

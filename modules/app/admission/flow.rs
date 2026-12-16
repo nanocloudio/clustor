@@ -7,9 +7,7 @@
 
 use super::abi::SyscallTable;
 use super::lag_shape::{LagWindow, Shaper};
-use super::{wire, wire_channels};
-
-const METRICS_INTERVAL_MS: u64 = 1000;
+use super::{ring_metrics, wire, wire_channels};
 
 /// The byte pool's floor: room for any one proposal, so a pool cut by lag
 /// slows large bodies and never refuses them outright.
@@ -19,7 +17,6 @@ const BYTE_FLOOR: i32 = 4096;
 pub struct Flow {
     pub in_lag: i32,      // in: MSG_LAG_SIGNAL from consensus
     pub out_credits: i32, // out: ThrottleCredits / ThrottleRefill
-    pub out_metrics: i32, // out: MetricsPayload
 
     shaper: Shaper,
     lag: LagWindow,
@@ -37,7 +34,6 @@ pub struct Flow {
     // Timing
     pub sample_period_ms: u16,
     last_sample_ms: u64,
-    last_metrics_ms: u64,
 
     /// Lag frames consumed (step effect; the periodic credit refill is
     /// not work).
@@ -54,7 +50,6 @@ pub fn work_count(f: &Flow) -> u32 {
 pub unsafe fn init(f: &mut Flow) {
     f.in_lag = -1;
     f.out_credits = -1;
-    f.out_metrics = -1;
     f.work = 0;
     f.lag = LagWindow::new();
     f.entry_credit_max = 4096;
@@ -64,7 +59,6 @@ pub unsafe fn init(f: &mut Flow) {
     f.lag_target = 1024;
     f.sample_period_ms = 100;
     f.last_sample_ms = 0;
-    f.last_metrics_ms = 0;
     f.msg_buf = [0; 32];
     arm_pools(f);
 }
@@ -113,8 +107,6 @@ pub unsafe fn step(f: &mut Flow, sys: &SyscallTable, now: u64) {
             publish_pool(f, sys, pool);
         }
     }
-
-    emit_metrics(f, sys, now);
 }
 
 /// Publish the pool as an absolute grant.
@@ -159,41 +151,15 @@ unsafe fn publish_refill(f: &mut Flow, sys: &SyscallTable, elapsed_ms: u64) {
 /// Readings in [`samples`].
 pub const METRICS: usize = 3;
 
-/// What this component reports, in the order the manifest lists it. The
-/// metrics channel and the telemetry ring both publish this.
+/// What this component reports, in the order the manifest lists it.
 #[must_use]
-pub fn samples(f: &mut Flow, now: u64) -> [(u16, u8, i64); METRICS] {
-    let kg = wire::METRIC_KIND_GAUGE;
+pub fn samples(f: &mut Flow, now: u64) -> [ring_metrics::Sample; METRICS] {
     [
-        (
-            wire::metric_ids::FLOW_ENTRY_CREDITS,
-            kg,
-            i64::from(f.entry_credits),
-        ),
-        (
-            wire::metric_ids::FLOW_BYTE_CREDITS,
-            kg,
-            i64::from(f.byte_credits),
-        ),
-        (wire::metric_ids::FLOW_LAG, kg, i64::from(f.lag.worst(now))),
+        // Remaining entry-credit pool.
+        ring_metrics::gauge("flow_entry_credits", i64::from(f.entry_credits)),
+        // Remaining byte-credit pool.
+        ring_metrics::gauge("flow_byte_credits", i64::from(f.byte_credits)),
+        // The lag, in entries, the pools are being steered by.
+        ring_metrics::gauge("flow_lag", i64::from(f.lag.worst(now))),
     ]
-}
-
-/// Emit the entry/byte credit-pool depths as typed gauges. Node-level
-/// component, so partition_id is 0. Dropped under backpressure.
-unsafe fn emit_metrics(f: &mut Flow, sys: &SyscallTable, now: u64) {
-    if f.out_metrics < 0 {
-        return;
-    }
-    if now.wrapping_sub(f.last_metrics_ms) < METRICS_INTERVAL_MS {
-        return;
-    }
-    f.last_metrics_ms = now;
-    wire_channels::emit_metrics(
-        sys,
-        f.out_metrics,
-        wire::SOURCE_ID_FLOW,
-        0,
-        &samples(f, now),
-    );
 }

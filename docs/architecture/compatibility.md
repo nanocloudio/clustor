@@ -44,8 +44,8 @@ Two places use it:
   inbound ones are dropped whole, outbound ones are not sent. A digest
   that differs, or a malformed record, refuses the link for its life,
   logs `[pr] peer surface differs; link refused p=N` and counts on the
-  `[pr] id` line (`surface_refused=`) and as `PEER_SURFACE_REFUSED`. A
-  peer that sends nothing, an older build, is never admitted. A new
+  `[pr] id` line (`surface_refused=`) and as `peer_surface_refused`. A
+  peer that sends nothing is never admitted. A new
   link starts the check again, so a node replaced with the right build
   rejoins on its next dial. Mixed-build clusters therefore fail closed,
   as unreachable peers, rather than misparsing each other.
@@ -56,11 +56,11 @@ Two places use it:
 
 ### The store markers
 
-Records on disk are found by name, so a build that renamed them would
-leave an older build finding nothing and starting fresh on a full
-store: a raft node that forgets its vote, a WAL that appends over its
-log. Each store directory therefore holds a marker whose name never
-changes (`modules/common/store_marker.rs`):
+Records on disk are found by name, so a build that named them otherwise
+would find nothing and start fresh on a full store: a raft node that
+forgets its vote, a WAL that appends over its log. Each store directory
+therefore holds a marker whose name never changes
+(`modules/common/store_marker.rs`):
 durability's `<wal_dir>/wal.store` and consensus's
 `<meta_dir>/meta.store` (`WAL.STO` / `META.STO` at the FS root). The
 record is in [formats.md](formats.md#store-markers).
@@ -70,10 +70,10 @@ Before either module touches anything else in its directory:
 - A marker whose CRC verifies but whose magic, id or reserved bytes do
   not refuses the store. Durability logs `[store] REFUSED: another
   build wrote this store, format id=N` and starts no slot; raft logs
-  `[raft] meta refused p=… reason=5`. The node is never ready.
+  `[raft] meta refused p=… reason=4`. The node is never ready.
 - A torn or damaged marker (1 to 15 bytes, or a failing CRC) refuses
   the same way (`[store] REFUSED: the store marker is damaged`, raft
-  `reason=6`). The marker is written once, when the store is created,
+  `reason=5`). The marker is written once, when the store is created,
   so this is a creation cut short or media damage. The store's other
   records are this build's, and deleting the marker by hand lets the
   next boot write it again.
@@ -81,7 +81,9 @@ Before either module touches anything else in its directory:
   and is created and made durable, name included. An empty marker
   (created, never written) counts as absent.
 - Any other answer proves nothing and holds the boot, asked again each
-  step (`[store] marker check held`).
+  step (`[store] marker check held rc=…`, raft `[store] meta marker check
+  held rc=…`, with the provider's answer). `rc=-28` is a full disk: a new
+  store needs room for its first files.
 
 Every message uses a 3-byte envelope `[msg_type:u8][len:u16 LE]`
 followed by the payload, so the maximum payload is 0xFFFF bytes.
@@ -132,18 +134,5 @@ work.
 
 `GET /readyz` returns 200 with a one-byte body when the node is
 ready and 503 otherwise (`modules/app/operations/http.rs`).
-Readiness is computed by the telemetry component
-(`modules/app/operations/telemetry.rs`) from its aggregated metric
-table: the node is ready when at least one raft instance is present
-and every raft instance reports `RAFT_READY=1` (boot replay done,
-metadata loaded, consensus established), and, if any apply instance
-is present, every one reports `APPLY_CAUGHT_UP=1` (apply cursor at
-the commit horizon). Scanning all slots handles multi-partition
-graphs without special-casing.
-
-Readiness is level-triggered: it is recomputed every step and drops
-back to 503 if a node loses its leader or apply falls behind. A
-gauge that has not been re-reported for 3 s counts as not ready, so
-a dead producer cannot hold `/readyz` at 200. A 500 ms boot floor
-prevents a 200 before the first sample window has populated the
-table.
+It is judged when asked, from the newest state of each partition the
+node hosts. See [observability.md](observability.md#http-surface).

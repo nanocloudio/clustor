@@ -30,7 +30,7 @@ use super::abi::SyscallTable;
 use super::collections::Crc32c;
 use super::log_fmt::log_field;
 use super::types::{Index, Term};
-use super::{dev_log, dev_millis, wire, wire_channels};
+use super::{dev_log, dev_millis, ring_metrics, wire, wire_channels};
 use crate::abi::contracts::key_vault as kv;
 
 use super::fs_seam::{Fs, SysFs, WriteOp};
@@ -47,7 +47,7 @@ use fluxor_abi::contracts::storage::fs::caps;
 /// `name_fence` postures — see `durability/mod.rs` param 15.
 const NAME_FENCE_STRICT: u8 = 1;
 
-/// `name_fence_probe` / `SNAP_NAME_FENCE` dispositions.
+/// `name_fence_probe` / `snap_name_fence` dispositions.
 const NAME_FENCE_UNPROBED: u8 = 0;
 const NAME_FENCE_PRESENT: u8 = 1;
 const NAME_FENCE_ABSENT: u8 = 2;
@@ -143,8 +143,6 @@ const MAX_CHUNK_BODY: usize = 4 * 1024;
 /// wedged app only costs one rotation's snapshot.
 const APP_CAPTURE_TIMEOUT_TICKS: u32 = 2000;
 
-const METRICS_INTERVAL_MS: u64 = 1000;
-
 /// Plaintext one sealed chunk carries: the transfer chunk size, so a
 /// sealed body reads back in exactly the pieces an unsealed one does.
 const SEAL_CHUNK_PLAIN: usize = MAX_CHUNK_BODY;
@@ -171,10 +169,9 @@ pub struct Snapshot {
     pub in_import: i32, // in[4]: import chunks from replicator (InstallSnapshot RPC)
     pub in_trigger: i32, // in[5]: external SnapshotTrigger (wal rotation arrives in-module)
     pub in_install_request: i32, // in[6]: MSG_SNAPSHOT_INSTALL_REQUEST from replicator
-    pub out_export: i32, // out[6]: export chunks to replicator (peer transfer)
-    pub out_manifest: i32, // out[7]: manifest auth to peer_router (deferred)
-    pub out_metrics: i32, // shares the wal's out[4] metrics port (see mod.rs)
-    pub out_installed: i32, // out[8]: MSG_SNAPSHOT_INSTALLED to consensus
+    pub out_export: i32, // out[5]: export chunks to replicator (peer transfer)
+    pub out_manifest: i32, // out[6]: manifest auth to peer_router (deferred)
+    pub out_installed: i32, // out[7]: MSG_SNAPSHOT_INSTALLED to consensus
 
     // Most recent snapshot we persisted: the index, that entry's term, and the
     // configuration as of its index. Used to answer on-demand install
@@ -261,7 +258,7 @@ pub struct Snapshot {
     /// composite so segments, snapshots and pointer slots share one
     /// posture.
     pub name_fence: u8,
-    /// Counter behind `SNAP_NAME_UNFENCED`.
+    /// Counter behind `snap_name_unfenced`.
     name_unfenced: u32,
 
     // State
@@ -280,16 +277,12 @@ pub struct Snapshot {
     install_failures: u32,
 
     // Metrics
-    last_metrics_ms: u64,
     /// Monotonic ms when the current install's first chunk arrived;
-    /// used to time `clustor.snapshot.transfer_seconds`.
+    /// used to time `snapshot_transfer_us`.
     install_start_ms: u64,
-    /// `clustor.snapshot.transfer_seconds` cumulative bucket counts: wall
-    /// time from first install chunk to `done`, ms-classified against
-    /// `wire::hist::SNAPSHOT_MS`.
-    transfer_buckets: [u32; wire::hist::SNAPSHOT_MS.len() + 1],
-    /// Kernel-ring twin (`SNAPSHOT_RING_US`, 16 buckets, µs — see wire::hist).
-    pub ring_transfer_buckets: [u64; wire::hist::SNAPSHOT_RING_US.len() + 1],
+    /// `snapshot_transfer_us`: from an install's first chunk to its last, by
+    /// `wire::hist::SNAPSHOT_TRANSFER_US`.
+    pub transfer_buckets: [u32; wire::hist::SNAPSHOT_TRANSFER_US.len() + 1],
 
     // In-flight install state (single-stream, fail-open if interleaved):
     in_progress_term: u64,
@@ -614,7 +607,6 @@ pub unsafe fn init(s: &mut Snapshot) {
     s.in_install_request = -1;
     s.out_export = -1;
     s.out_manifest = -1;
-    s.out_metrics = -1;
     s.out_installed = -1;
     s.in_app_body = -1;
     s.out_app_ctl = -1;
@@ -651,10 +643,8 @@ pub unsafe fn init(s: &mut Snapshot) {
     s.triggers_deferred = 0;
     s.snap_bytes_written = 0;
     s.install_failures = 0;
-    s.last_metrics_ms = 0;
     s.install_start_ms = 0;
-    s.transfer_buckets = [0u32; wire::hist::SNAPSHOT_MS.len() + 1];
-    s.ring_transfer_buckets = [0u64; wire::hist::SNAPSHOT_RING_US.len() + 1];
+    s.transfer_buckets = [0u32; wire::hist::SNAPSHOT_TRANSFER_US.len() + 1];
     s.in_progress_term = 0;
     s.in_progress_last_idx = 0;
     s.in_progress_last_term = 0;
@@ -1147,7 +1137,6 @@ pub unsafe fn step(s: &mut Snapshot, sys: &SyscallTable) -> bool {
     complete_writer(s, sys);
     unlink_step(s, sys);
     if writer_holds_input(s) || s.boot_phase == BOOT_LOAD || s.boot_phase == BOOT_EMIT {
-        emit_metrics(s, sys);
         return cold_fs;
     }
 
@@ -1200,7 +1189,7 @@ pub unsafe fn step(s: &mut Snapshot, sys: &SyscallTable) -> bool {
             if msg_type != wire::MSG_SNAPSHOT_INSTALL_REQUEST {
                 continue;
             }
-            let Some((target, commit)) =
+            let Some((target, commit, leader_term)) =
                 wire::decode_snapshot_install_request(&s.msg_buf[..plen as usize])
             else {
                 continue;
@@ -1210,8 +1199,6 @@ pub unsafe fn step(s: &mut Snapshot, sys: &SyscallTable) -> bool {
             // is a marker only this node can adopt) nor a bare manifest
             // (which a peer would adopt with no state behind it).
             if s.out_app_ctl >= 0 && s.in_app_body >= 0 {
-                let leader_term =
-                    wire::decode_snapshot_install_request_term(&s.msg_buf[..plen as usize]);
                 xfer_ask(s, sys, target, commit, leader_term);
                 continue;
             }
@@ -1221,8 +1208,7 @@ pub unsafe fn step(s: &mut Snapshot, sys: &SyscallTable) -> bool {
                 // Answered once the composite has the term of the entry
                 // there ([`resolve_install`]).
                 s.install_wanted = commit;
-                s.install_leader_term =
-                    wire::decode_snapshot_install_request_term(&s.msg_buf[..plen as usize]);
+                s.install_leader_term = leader_term;
             }
         }
         // At most one demand capture per step, and none while an app
@@ -1414,7 +1400,6 @@ pub unsafe fn step(s: &mut Snapshot, sys: &SyscallTable) -> bool {
     }
 
     // 4. Periodic metrics.
-    emit_metrics(s, sys);
 
     cold_fs
 }
@@ -1459,98 +1444,44 @@ pub unsafe fn resolve_install<F: Fn(Index) -> Option<Term>>(
 /// Readings in [`samples`].
 pub const METRICS: usize = 11;
 
-/// What this component reports, in the order the manifest lists it. The
-/// metrics channel and the telemetry ring both publish this.
+/// What this component reports, in the order the manifest lists it.
 #[must_use]
-pub fn samples(s: &Snapshot) -> [(u16, u8, i64); METRICS] {
-    let kc = wire::METRIC_KIND_COUNTER;
-    let kg = wire::METRIC_KIND_GAUGE;
+pub fn samples(s: &Snapshot) -> [ring_metrics::Sample; METRICS] {
     [
-        (
-            wire::metric_ids::SNAP_NAME_FENCE,
-            kg,
-            i64::from(s.name_fence_probe),
-        ),
-        (
-            wire::metric_ids::SNAP_SNAPSHOTS_TAKEN,
-            kc,
-            i64::from(s.snapshots_taken),
-        ),
-        (
-            wire::metric_ids::SNAP_CHUNKS_IMPORTED,
-            kc,
-            i64::from(s.chunks_imported),
-        ),
-        (
-            wire::metric_ids::SNAP_TRIGGERS_DEFERRED,
-            kc,
-            i64::from(s.triggers_deferred),
-        ),
-        (
-            wire::metric_ids::SNAP_BYTES_WRITTEN,
-            kc,
-            s.snap_bytes_written as i64,
-        ),
-        (
-            wire::metric_ids::SNAP_INSTALL_FAILURES,
-            kc,
-            i64::from(s.install_failures),
-        ),
-        (
-            wire::metric_ids::SNAP_APP_BODIES_RECEIVED,
-            kc,
-            i64::from(s.app_bodies_received),
-        ),
-        (
-            wire::metric_ids::SNAP_APP_CAPTURES_TIMED_OUT,
-            kc,
+        // The provider's name-publication disposition for snapshot artefacts
+        // and pointer slots. `0` = not probed, `1` = `caps::FSYNC_NAME`
+        // advertised, `2` = absent.
+        ring_metrics::gauge("snap_name_fence", i64::from(s.name_fence_probe)),
+        ring_metrics::counter("snap_snapshots_taken", i64::from(s.snapshots_taken)),
+        ring_metrics::counter("snap_chunks_imported", i64::from(s.chunks_imported)),
+        ring_metrics::counter("snap_triggers_deferred", i64::from(s.triggers_deferred)),
+        // Snapshot body bytes durably written to disk.
+        ring_metrics::counter("snap_bytes_written", s.snap_bytes_written as i64),
+        // Durable-install failures (short write / fsync error) — the install
+        // signal was withheld so consensus never trusts a torn body.
+        ring_metrics::counter("snap_install_failures", i64::from(s.install_failures)),
+        // Complete app-snapshot bodies received from the state machine.
+        ring_metrics::counter("snap_app_bodies_received", i64::from(s.app_bodies_received)),
+        // App-snapshot captures that timed out with no body — the app refused
+        // (capacity denial) or is wedged; either way the WAL cannot compact
+        // until a capture completes.
+        ring_metrics::counter(
+            "snap_app_captures_timed_out",
             i64::from(s.app_captures_timed_out),
         ),
-        (
-            wire::metric_ids::SNAP_NAME_UNFENCED,
-            kc,
-            i64::from(s.name_unfenced),
-        ),
-        (
-            wire::metric_ids::SNAP_PTR_REFUSED,
-            kg,
-            i64::from(s.ptr_refused),
-        ),
-        (
-            wire::metric_ids::SNAP_LAST_BYTES,
-            kg,
-            i64::from(s.last_snapshot_bytes),
-        ),
+        // Snapshot names published or retired without a name fence. Non-zero
+        // means a recovery root's discoverability rests on the provider's own
+        // flushing policy; the strict posture refuses the publication instead
+        // and leaves this at 0.
+        ring_metrics::counter("snap_name_unfenced", i64::from(s.name_unfenced)),
+        // Boot refused this replica's snapshot pointer
+        // (`snapshot::PTR_REFUSED_*`: 1 another build's record, 2 both slots
+        // damaged); boot holds while non-zero.
+        ring_metrics::gauge("snap_ptr_refused", i64::from(s.ptr_refused)),
+        // Body bytes of the last local snapshot made durable (0 until one is).
+        // The disk reserve is sized from it.
+        ring_metrics::gauge("snap_last_bytes", i64::from(s.last_snapshot_bytes)),
     ]
-}
-
-/// Emit snapshot counters and the transfer-time histogram as typed samples.
-/// Partition-stamped. Dropped under backpressure.
-///
-/// # Safety
-///
-/// Caller must supply a valid `&SyscallTable` per the module ABI.
-unsafe fn emit_metrics(s: &mut Snapshot, sys: &SyscallTable) {
-    if s.out_metrics < 0 {
-        return;
-    }
-    let now = dev_millis(sys);
-    if now.wrapping_sub(s.last_metrics_ms) < METRICS_INTERVAL_MS {
-        return;
-    }
-    s.last_metrics_ms = now;
-
-    let mid = wire::SOURCE_ID_SNAPSHOT;
-    let pid = s.partition_id;
-    wire_channels::emit_metrics(sys, s.out_metrics, mid, pid, &samples(s));
-    wire_channels::emit_buckets(
-        sys,
-        s.out_metrics,
-        mid,
-        pid,
-        wire::hist::HIST_BASE,
-        &s.transfer_buckets,
-    );
 }
 
 /// Finalise a locally-taken snapshot at `(term, index)`, shipping

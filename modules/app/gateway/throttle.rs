@@ -8,10 +8,7 @@
 //! the `rejected` port for external observers.
 
 use super::abi::SyscallTable;
-use super::dev_millis;
-use super::{wire, wire_channels};
-
-const METRICS_INTERVAL_MS: u64 = 1000;
+use super::{ring_metrics, wire, wire_channels};
 
 #[repr(C)]
 pub struct Throttle {
@@ -19,13 +16,11 @@ pub struct Throttle {
     pub in_proposals: i32, // in: tagged proposals from external producers
     pub out_admitted: i32, // out: admitted ClientProposal
     pub out_rejected: i32, // out: rejection tee for external observers
-    pub out_metrics: i32,  // out: MSG_METRIC_SAMPLE
 
     entry_credits: i32,
     byte_credits: i32,
     admitted_count: u32,
     rejected_count: u32,
-    last_metrics_ms: u64,
     msg_buf: [u8; 2048],
 }
 
@@ -34,19 +29,17 @@ pub unsafe fn init(t: &mut Throttle) {
     t.in_proposals = -1;
     t.out_admitted = -1;
     t.out_rejected = -1;
-    t.out_metrics = -1;
     // Start with generous credits until the flow controller takes over
     t.entry_credits = 4096;
     t.byte_credits = 64 * 1024;
     t.admitted_count = 0;
     t.rejected_count = 0;
-    t.last_metrics_ms = 0;
 }
 
 /// Drain credit updates (keep latest / accumulate refills).
 /// Per-step bound: ≤16 credit frames. The external-proposals loop is
 /// driven by the dispatch table through [`next_external`] /
-/// [`on_proposal`]; the metrics tick by [`step_metrics`].
+/// [`on_proposal`].
 ///
 /// # Safety
 ///
@@ -134,18 +127,6 @@ pub unsafe fn next_external(
     let pl = plen as usize;
     out[..pl].copy_from_slice(&t.msg_buf[..pl]);
     Some(pl)
-}
-
-/// Metrics tick — runs at the end of the throttle's dispatch slot,
-/// after the external-proposals loop, so the counters it exports
-/// include this step's admissions.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut Throttle` and a valid
-/// `&SyscallTable` per the module ABI.
-pub unsafe fn step_metrics(t: &mut Throttle, sys: &SyscallTable) {
-    emit_metrics(t, sys);
 }
 
 /// Admit or reject one tagged proposal `[correlation_id:u64 LE][body]`.
@@ -238,37 +219,11 @@ pub fn work_count(t: &Throttle) -> u32 {
 /// Readings in [`samples`].
 pub const METRICS: usize = 2;
 
-/// What this component reports, in the order the manifest lists it. The
-/// metrics channel and the telemetry ring both publish this.
+/// What this component reports, in the order the manifest lists it.
 #[must_use]
-pub fn samples(t: &Throttle) -> [(u16, u8, i64); METRICS] {
-    let kc = wire::METRIC_KIND_COUNTER;
+pub fn samples(t: &Throttle) -> [ring_metrics::Sample; METRICS] {
     [
-        (
-            wire::metric_ids::THROTTLE_ADMITTED,
-            kc,
-            i64::from(t.admitted_count),
-        ),
-        (
-            wire::metric_ids::THROTTLE_REJECTED,
-            kc,
-            i64::from(t.rejected_count),
-        ),
+        ring_metrics::counter("throttle_admitted", i64::from(t.admitted_count)),
+        ring_metrics::counter("throttle_rejected", i64::from(t.rejected_count)),
     ]
-}
-
-/// Emit admit/reject counters as typed samples. Node-level component, so
-/// partition_id is 0. Dropped under backpressure.
-unsafe fn emit_metrics(t: &mut Throttle, sys: &SyscallTable) {
-    if t.out_metrics < 0 {
-        return;
-    }
-    let now = dev_millis(sys);
-    if now.wrapping_sub(t.last_metrics_ms) < METRICS_INTERVAL_MS {
-        return;
-    }
-    t.last_metrics_ms = now;
-
-    let mid = wire::SOURCE_ID_THROTTLE;
-    wire_channels::emit_metrics(sys, t.out_metrics, mid, 0, &samples(t));
 }

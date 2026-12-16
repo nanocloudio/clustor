@@ -75,13 +75,6 @@ name = "epoch_events"
 direction = "output"
 content_type = "OctetStream"
 
-# Per-component step-time histograms (fluxor-modules.md §8 rule 8) to
-# operations.telemetry; the module's only telemetry output.
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 [observability]
 # On the kernel telemetry ring (`modules/common/ring_metrics.rs`): an id is a
 # position in this list, which is each component's `samples()` in turn.
@@ -96,9 +89,6 @@ instrument = [
   { name = "step_placement_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
 ]
 
-# Appended LAST: port indices follow declaration order, so inserting
-# earlier would renumber every output after it.
-#
 # Migration phase records (MIG-DURABLE). The state machine refuses to
 # advance a phase whose record has not reached this sink, so a graph
 # that leaves it unwired cannot run migrations at all — which is the
@@ -114,7 +104,6 @@ content_type = "OctetStream"
 # migration's PROVISIONING phase. Wire to `consensus.cp_state`, which
 # already demuxes control-plane frames by type; consensus is at
 # fluxor's 16-port ceiling and has no room for a port of its own.
-# Appended LAST so no existing output index shifts.
 [[ports]]
 name = "slot_activate"
 direction = "output"

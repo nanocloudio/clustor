@@ -612,7 +612,7 @@ struct ModuleState {
     in_checks: i32,            // in[7]: token checks from continuity / address providers
     out_proposals: i32,        // out[0]: MSG_CLIENT_PROPOSAL to consensus.proposals_tagged
     out_replies: i32,          // out[1]: every namespace's replies, verdicts, out-of-scope answers
-    out_metrics: i32,          // out[2]: MSG_METRICS to operations
+    out_timing_state: i32,     // out[2]: MSG_TIMING_STATE to operations
     out_snapshot_export: i32,  // out[3]: capture / portable export chunks to durability
     out_install_ack: i32,      // out[5]: MSG_APP_SNAPSHOT_INSTALLED to durability
     out_ctrl: i32,             // out[4]: SessionCtrlV1 replies and grants to anchors
@@ -738,7 +738,7 @@ struct ModuleState {
     /// Cached scheduler index for MON_SESSION emission.
     self_idx: u8,
     _pad1: [u8; 7],
-    last_metrics_ms: u64,
+    last_timing_state_ms: u64,
     ring: ring_metrics::RingClock,
 
     /// Snapshot install: bytes received so far (the next chunk's offset),
@@ -940,7 +940,7 @@ pub unsafe extern "C" fn module_new(
         s.in_checks = dev_channel_port(sys, 0, 7);
         s.out_proposals = out_chan;
         s.out_replies = dev_channel_port(sys, 1, 1);
-        s.out_metrics = dev_channel_port(sys, 1, 2);
+        s.out_timing_state = dev_channel_port(sys, 1, 2);
         s.out_snapshot_export = dev_channel_port(sys, 1, 3);
         s.out_ctrl = dev_channel_port(sys, 1, 4);
         s.out_install_ack = dev_channel_port(sys, 1, 5);
@@ -985,7 +985,7 @@ pub unsafe extern "C" fn module_new(
         s.time_drain_applied = 0;
         s.self_idx = 0xFF;
         s._pad1 = [0; 7];
-        s.last_metrics_ms = 0;
+        s.last_timing_state_ms = 0;
         s.ring = ring_metrics::RingClock::new();
         s.snap_in_off = 0;
         s.install_section = SNAP_SECTION_SR;

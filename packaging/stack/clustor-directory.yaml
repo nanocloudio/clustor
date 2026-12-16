@@ -115,11 +115,7 @@ modules:
       wal_dir: ${param:wal_dir}
   - name: control_plane
   - name: admission
-  # No kernel step times: they take the node's `monitor` grant, which a
-  # workload including this stack may not hold.
   - name: operations
-    params:
-      kernel_steps: 0
 
 wiring:
   # peer_router → the group.
@@ -161,9 +157,14 @@ wiring:
   # Persistence.
   - from: consensus.log_append
     to: durability.entries
+    rate: transaction
   - from: durability.replay_complete
     to: consensus.wal_replay_complete
     rate: transaction
+  # Retires the segments a snapshot covers; without it the log grows until
+  # the disk is full and stays full.
+  - from: consensus.log_maintenance
+    to: durability.compact_before
   - from: durability.flushed
     to: consensus.wal_flushed
   - from: consensus.cross_durability_ack
@@ -231,22 +232,14 @@ wiring:
   - from: operations.raft_proposal
     to: consensus.proposals
 
-  # Telemetry.
-  - from: consensus.metrics
-    to: operations.ingest
-  - from: durability.metrics
-    to: operations.ingest
-  - from: admission.metrics
-    to: operations.ingest
-  - from: peer_router.metrics
-    to: operations.ingest
-  - from: gateway.metrics
-    to: operations.ingest
+  # What `/readyz`, `/why` and `/status` answer from.
+  - from: consensus.partition_state
+    to: operations.partition_state
 
   # The directory as the group's replicated consumer.
   - from: consensus.committed_entries
     to: session_directory.committed_entries
   - from: session_directory.proposals
     to: consensus.proposals_tagged
-  - from: session_directory.metrics
-    to: operations.ingest
+  - from: session_directory.timing_state
+    to: operations.partition_state

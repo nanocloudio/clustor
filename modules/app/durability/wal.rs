@@ -47,6 +47,7 @@ use truncate::*;
 use super::abi::SyscallTable;
 use super::collections::Crc32c;
 use super::log_fmt::{log_field, log_field_i32};
+use super::ring_metrics;
 use super::types::{Index, Term};
 use super::wal_frame;
 use super::wal_walk::{self, Entry as WalkEntry, Header as WalkHeader, REPLAY_GAP_TOLERANCE};
@@ -100,7 +101,7 @@ fn note_trigger(s: &mut Wal, term: Term, index: Index) {
 // turns the group into one provider write instead of merely grouping its
 // fsync.
 const WRITE_BUF_SIZE: usize = 16 * 1024;
-const METRICS_INTERVAL_MS: u64 = 1000;
+const HEARTBEAT_INTERVAL_MS: u64 = 1000;
 
 /// Max fence-pipelining depth. Bounds the outstanding-fence ring; the effective
 /// depth is `min(fence_depth config, FENCE_RING_MAX, nvme ASYNC_BULK_SLOTS)`.
@@ -330,12 +331,12 @@ fn stat_size(rec: &[u8]) -> u32 {
 const NAME_FENCE_AUTO: u8 = 0;
 const NAME_FENCE_STRICT: u8 = 1;
 
-/// `name_fence_probe` / `WAL_NAME_FENCE` dispositions.
+/// `name_fence_probe` / `wal_name_fence` dispositions.
 const NAME_FENCE_UNPROBED: u8 = 0;
 const NAME_FENCE_PRESENT: u8 = 1;
 const NAME_FENCE_ABSENT: u8 = 2;
 
-/// `WAL_SEGMENT_MODE` values — see the metric's own documentation.
+/// `wal_segment_mode` values — see the metric's own documentation.
 const SEGMENT_MODE_DYNAMIC: i64 = 0;
 const SEGMENT_MODE_FIXED: i64 = 1;
 const SEGMENT_MODE_FALLBACK: i64 = 2;
@@ -558,7 +559,6 @@ pub struct Wal {
     pub cold_served: u32,
     pub cold_notfound: u32,
     pub out_compaction: i32, // out[3]: SnapshotTrigger for downstream coordinators
-    pub out_metrics: i32,    // out[4]: MetricsPayload to operations.telemetry
 
     // WAL state
     pub partition_id: u16,
@@ -665,7 +665,7 @@ pub struct Wal {
     bytes_written: u64,
     /// Durable-write failures (short/failed FS_WRITE, FS_FSYNC error, or
     /// segment open failure). Each one means the entry was NOT acked durable.
-    write_errors: u32,
+    pub write_errors: u32,
     /// Sticky fail-closed latch. A later high-water ack must never cover a
     /// missing WAL record.
     continuity_fault: bool,
@@ -740,13 +740,8 @@ pub struct Wal {
     /// written behind it, so it is cut off before the first append.
     cut_seg: u32,
     cut_at: u32,
-    last_metrics_ms: u64,
-    /// `clustor.wal.fsync_latency_ms` cumulative bucket counts. One slot per
-    /// `wire::hist::FSYNC_LATENCY_US` bound plus a trailing `+Inf` overflow
-    /// bucket. Measured in µs at each `FS_FSYNC` call site; emitted as
-    /// `METRIC_KIND_HISTOGRAM` samples.
-    /// Read by mod.rs's kernel-ring emit as well as the MSG_METRIC_SAMPLE
-    /// export below — one array, two wires.
+    last_heartbeat_ms: u64,
+    /// `fsync_latency_us`: each `FS_FSYNC`, by `wire::hist::FSYNC_LATENCY_US`.
     pub fsync_buckets: [u32; wire::hist::FSYNC_LATENCY_US.len() + 1],
 
     // Replay state
@@ -813,7 +808,7 @@ pub struct Wal {
     name_fence_probe: u8,
     /// `NAME_FENCE_AUTO` or `NAME_FENCE_STRICT` (config param 15).
     pub name_fence: u8,
-    /// Counter behind `WAL_NAME_UNFENCED`: segment names minted or
+    /// Counter behind `wal_name_unfenced`: segment names minted or
     /// retired on a provider with no `caps::FSYNC_NAME`.
     name_unfenced: u32,
     /// One-shot guard for the `write_errors` step in
@@ -825,8 +820,8 @@ pub struct Wal {
     name_fence_refused: bool,
     /// One-shot guards for the two name-fence diagnostics. Both
     /// conditions recur on every publication attempt and both are
-    /// already exported as gauges (`WAL_NAME_FENCE`,
-    /// `WAL_NAME_UNFENCED`), so the log records the transition only.
+    /// already exported as gauges (`wal_name_fence`,
+    /// `wal_name_unfenced`), so the log records the transition only.
     name_fence_absent_logged: bool,
     name_fence_fail_logged: bool,
     pub fixed_segment: u8,
@@ -835,13 +830,13 @@ pub struct Wal {
     /// fixed segments were requested, the backend has no such opcode,
     /// and every segment is a normal dynamically grown file. Reported
     /// as `SEGMENT_MODE_FALLBACK` so protected operation and
-    /// compatibility operation are distinguishable from outside.
+    /// the append-file fallback are distinguishable from outside.
     preallocate_unsupported: bool,
     /// The answer of the most recent `PREALLOCATE` refusal that was NOT
     /// `UNKNOWN_OP` (allocation or device failure), or 0. Reported as
-    /// `WAL_PREALLOCATE_ERRNO`.
+    /// `wal_preallocate_errno`.
     preallocate_errno: i32,
-    /// Counter behind `WAL_PREALLOCATE_FAILURES`.
+    /// Counter behind `wal_preallocate_failures`.
     preallocate_failures: u32,
     pub preallocate_settle_ms: u16,
     preallocate_ready_at_ms: u64,
@@ -1040,6 +1035,9 @@ pub struct Wal {
     /// A segment preallocation or a batch write answered `NO_SPACE`.
     /// Cleared when a write lands, or a fixed segment is admitted.
     pub no_space: bool,
+    /// The last batch write failed for a reason other than space. Logged
+    /// on the change only: the write is retried every step.
+    pub write_failing: bool,
     /// Held by the durability composite: no segment is opened and no
     /// batch written until the reserve is back. Set when it releases the
     /// reserve, so the space freed goes to the snapshot, not the log.
@@ -1215,7 +1213,6 @@ pub unsafe fn init(s: &mut Wal) {
     s.in_compact_before = -1;
     s.out_flushed = -1;
     s.out_compaction = -1;
-    s.out_metrics = -1;
     s.out_entry_reply = -1;
     s.in_cold_read = -1;
     s.out_cold_reply = -1;
@@ -1356,7 +1353,7 @@ pub unsafe fn init(s: &mut Wal) {
     s.write_errors = 0;
     s.checksum_failures = 0;
     s.truncations = 0;
-    s.last_metrics_ms = 0;
+    s.last_heartbeat_ms = 0;
     s.fsync_buckets = [0u32; wire::hist::FSYNC_LATENCY_US.len() + 1];
     s.phase = PHASE_REPLAY;
     s.replay_seg = 1;
@@ -1390,6 +1387,7 @@ pub unsafe fn init(s: &mut Wal) {
     s.snap_trigger_dirty = false;
     wal_seal::init(&mut s.seal);
     s.no_space = false;
+    s.write_failing = false;
     s.space_hold = false;
     wal_reserve::init(&mut s.reserve);
     s.no_space_sent = 0xFF;
@@ -1506,7 +1504,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
     // it has failed closed.
     if wal_seal::enabled(s) {
         if let Some(rc) = wal_seal::boot_step(s, sys) {
-            emit_metrics(s, sys);
+            heartbeat(s, sys);
             return rc;
         }
     }
@@ -1525,7 +1523,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
     if s.retire_active {
         let worked = continue_retirement(s, sys);
         flush_truncate_ack(s, sys);
-        emit_metrics(s, sys);
+        heartbeat(s, sys);
         return if worked {
             StepReturn::Burst
         } else {
@@ -1550,7 +1548,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
                 drain_compact_before(s, sys);
                 emit_no_space(s, sys);
             }
-            emit_metrics(s, sys);
+            heartbeat(s, sys);
             return StepReturn::Continue;
         }
         if s.fixed_segment_active {
@@ -1567,7 +1565,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
     // has quiesced; otherwise the first client burst observes the SSD's
     // transient background phase as a 400+ ms queue.
     if s.fixed_segment_active && dev_millis(sys) < s.preallocate_ready_at_ms {
-        emit_metrics(s, sys);
+        heartbeat(s, sys);
         return StepReturn::Continue;
     }
 
@@ -1624,8 +1622,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
 
     // 2. Persist complete records up to the live transaction budget. A
     // classed input derives its grant from the graph and current pacer
-    // period; an unclassed legacy graph retains one-record-per-step
-    // behaviour. Atomic records may overshoot the byte grant by at most
+    // period; an unclassed one persists one record per step. Atomic records may overshoot the byte grant by at most
     // one validated max_record.
     let grant = dev_input_flow_budget(sys, 0) as u64;
     s.input_budget_bytes = grant.min(u32::MAX as u64) as u32;
@@ -1669,7 +1666,7 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
     step_entry_scan(s, sys);
 
     // 4. Emit metrics periodically
-    emit_metrics(s, sys);
+    heartbeat(s, sys);
 
     // Physical segment removal is synchronous provider work (unlink +
     // directory fence per file), well above a steady-state step even at

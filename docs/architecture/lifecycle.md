@@ -106,8 +106,8 @@ in that state enters **repairing** (`types::replay_lost`):
 
 It logs `[raft] repairing p=… lost=… target=…` on entry and
 `[raft] repaired p=… at=…` on exit. `/readyz` is 503 meanwhile, `/why`
-reports `RAFT_HOLD_REPAIRING`, and the gauges `RAFT_REPAIRING` and
-`RAFT_REPLAY_LOST_ENTRIES` (mark minus high-water) show it. A torn last
+reports `RAFT_HOLD_REPAIRING`, and the gauges `raft_repairing` and
+`raft_replay_lost_entries` (mark minus high-water) show it. A torn last
 segment is the ordinary crash outcome and does not repair. Under
 `durability_mode = relaxed` nothing was promised durable, so a short
 log is not a loss and the rule does not apply. If a majority is
@@ -133,8 +133,7 @@ authoritative, fsyncs it, reads it back, and only then adopts its
 generation, so a torn or lost write damages a record nothing was
 relying on. Boot classifies both slots (`Absent` / `Valid` / `Unknown`
 / `Damaged`) and adopts the highest valid generation, unless a slot was
-written by another build, both are damaged, or only a legacy flat record
-exists. In those cases the node is `meta_refused` (see
+written by another build or both are damaged. In those cases the node is `meta_refused` (see
 [concepts.md](concepts.md)).
 The two slots live in separate files deliberately: the provider's
 read-modify-write unit is per-file, so one torn sector reaches one
@@ -462,8 +461,8 @@ the new one. It can still lead its own old group, which is why its store
 must be wiped before it runs. With an empty log it joins the new epoch
 ([wire](wire.md#raft-rpcs-0x010x0e)).
 
-`RAFT_CLUSTER_EPOCH` shows the epoch. `RAFT_EPOCH_REFUSED` and
-`REPL_EPOCH_REFUSED` count dropped records, and one that climbs means a
+`raft_cluster_epoch` shows the epoch. `raft_epoch_refused` and
+`repl_epoch_refused` count dropped records, and one that climbs means a
 replica from before is still running. The steps are in
 [operating](../guides/operating.md#a-majority-is-gone-for-good).
 
@@ -494,6 +493,14 @@ the durability composite:
 4. releases the hold only once the reserve is back. The held write
    lands and the WAL logs `[wal] disk space back`.
 
+What frees space is retiring whole segments below the snapshot, over
+`consensus.log_maintenance → durability.compact_before`. A graph without
+that edge never retires one: its log grows until the disk is full and then
+stays full. The live segment, and the one holding the snapshot's last
+entry, are never retired, so a disk that fills while the log is a single
+segment waits for space to be freed from outside, and carries on when it
+is.
+
 A truncation that arrives meanwhile is parked, with the control
 channel behind it, until space is back: it needs a quiet pipeline and
 an open segment, and space failures leave neither.
@@ -508,5 +515,5 @@ index gates commit, so the group stalls for writes until it recovers.
 
 A provider without `PREALLOCATE` keeps no reserve (`[wal] reserve
 unsupported`) and holds nothing; the snapshot re-trigger still runs.
-Gauges: `WAL_NO_SPACE`, `WAL_RESERVE_PRESENT`, `WAL_RESERVE_BYTES`,
-counter `WAL_RESERVE_RELEASES`, and `SNAP_LAST_BYTES`.
+Gauges: `wal_no_space`, `wal_reserve_present`, `wal_reserve_bytes`,
+counter `wal_reserve_releases`, and `snap_last_bytes`.

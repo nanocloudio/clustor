@@ -54,6 +54,7 @@
 //! by the 64-slot pending buffer.
 
 use super::abi::SyscallTable;
+use super::ring_metrics;
 use super::seam::{SeamRing, PROBE_QUEUE_SLOTS};
 use super::types::*;
 use super::{
@@ -102,7 +103,6 @@ const READ_TIMEOUT_MS: u64 = 5_000;
 /// 1 s-quantised clock a 1 s TTL expires the moment the clock steps,
 /// turning fresh permits into spurious read FALLBACK bursts.
 const READ_PERMIT_TTL_MS: u64 = 3_000;
-const METRICS_INTERVAL_MS: u64 = 1_000;
 
 /// Minimum spacing between re-issues of the SAME missing-index WAL refetch
 /// request. One request is outstanding at a time; if its reply is lost or
@@ -264,7 +264,6 @@ pub struct Apply {
     pub in_reads: i32,              // in: MSG_CLIENT_READ_REQUEST from the codec
     pub out_applied: i32,           // out: response stream to the codec
     pub out_committed_entries: i32, // out: per-entry MSG_COMMITTED_ENTRY stream
-    pub out_metrics: i32,           // out: MSG_METRIC_SAMPLE (shared module port)
     pub out_entry_request: i32,     // out: MSG_WAL_ENTRY_REQUEST to wal.entry_request (gap refetch)
 
     // ── Seams (consumed by raft at the top of the next dispatch) ──
@@ -294,7 +293,7 @@ pub struct Apply {
     entry_request_id: u32,
     /// `dev_millis` of the last refetch request, for re-issue throttling.
     last_entry_request_ms: u64,
-    /// Counter: entries recovered via WAL refetch (APPLY_REFETCHED gauge).
+    /// Counter: entries recovered via WAL refetch (apply_refetched gauge).
     entries_refetched: u32,
 
     // ── Commit tracking ───────────────────────────────────────
@@ -312,20 +311,16 @@ pub struct Apply {
     /// destination refused. NOT a loss count — the entry keeps its slot
     /// and is re-offered next step. A value that climbs steadily means a
     /// consumer is not draining, and `apply_index` is deliberately
-    /// frozen behind it; `APPLY_CAUGHT_UP` goes to 0 with it, so the
+    /// frozen behind it; `apply_caught_up` goes to 0 with it, so the
     /// node reports itself unready rather than diverging quietly.
     delivery_stalls: u32,
     /// `dev_millis` of the last stall warning, for log throttling.
     last_stall_log_ms: u64,
 
     // ── Metrics ───────────────────────────────────────────────
-    last_metrics_ms: u64,
-    /// `clustor.flow.apply_batch_latency_ms` cumulative bucket counts: wall
-    /// time of each horizon-delivery pass that actually applied ≥1 entry,
-    /// µs-classified.
-    apply_batch_buckets: [u32; wire::hist::APPLY_BATCH_US.len() + 1],
-    /// Kernel-ring twin (`APPLY_BATCH_RING_US`, 16 buckets — see wire::hist).
-    pub ring_apply_buckets: [u64; wire::hist::APPLY_BATCH_RING_US.len() + 1],
+    /// `apply_batch_us`: wall time of each horizon-delivery pass that applied
+    /// an entry.
+    pub apply_batch_buckets: [u32; wire::hist::APPLY_BATCH_US.len() + 1],
 
     // ── Pending-entry buffer ──────────────────────────────────
     pending: [PendingEntry; PENDING_ENTRY_SLOTS],
@@ -351,7 +346,6 @@ pub fn init(s: &mut Apply) {
     s.in_reads = -1;
     s.out_applied = -1;
     s.out_committed_entries = -1;
-    s.out_metrics = -1;
     s.out_entry_request = -1;
     s.probe_out = [0u64; PROBE_QUEUE_SLOTS];
     s.probe_out_count = 0;
@@ -371,9 +365,7 @@ pub fn init(s: &mut Apply) {
     s.entries_displaced = 0;
     s.delivery_stalls = 0;
     s.last_stall_log_ms = 0;
-    s.last_metrics_ms = 0;
     s.apply_batch_buckets = [0u32; wire::hist::APPLY_BATCH_US.len() + 1];
-    s.ring_apply_buckets = [0u64; wire::hist::APPLY_BATCH_RING_US.len() + 1];
     // `init` runs against kernel-zeroed state, so every `body` is
     // already null here; assigning `empty()` cannot strand an
     // allocation. Slots that hold one are released through
@@ -489,8 +481,6 @@ pub unsafe fn step(
         let elapsed = dev_micros(sys).wrapping_sub(batch_start);
         let b = wire::hist::bucket(&wire::hist::APPLY_BATCH_US, elapsed);
         s.apply_batch_buckets[b] = s.apply_batch_buckets[b].saturating_add(1);
-        let rb = wire::hist::bucket(&wire::hist::APPLY_BATCH_RING_US, elapsed);
-        s.ring_apply_buckets[rb] = s.ring_apply_buckets[rb].wrapping_add(1);
     }
 
     // 3) Track CP read permits — used to gate the read queue.
@@ -509,8 +499,6 @@ pub unsafe fn step(
     //    plus reject any that have timed out without freshness.
     drain_pending_reads(s, sys, now);
 
-    // 6) Periodic metrics.
-    emit_metrics(s, sys, now);
     if s.entries_applied != work_before {
         dev_report_step_effect(sys, step_effect::WORK_DONE);
     }
@@ -525,7 +513,7 @@ pub unsafe fn step(
 /// `&SyscallTable` per the module ABI in
 /// `fluxor_abi`.
 pub unsafe fn on_commit_horizon(s: &mut Apply, sys: &SyscallTable, term: Term, index: Index) {
-    // Dedup horizon advances per-shard (legacy behaviour preserved).
+    // Dedup horizon advances per shard.
     let shard = (index as usize) % DEDUP_SHARDS;
     if index <= s.dedup_shards[shard] {
         return;
@@ -543,78 +531,45 @@ pub unsafe fn on_commit_horizon(s: &mut Apply, sys: &SyscallTable, term: Term, i
     drain_pending_entries(s, sys);
 }
 
+/// Whether apply has reached the commit index.
+#[must_use]
+pub fn caught_up(s: &Apply) -> bool {
+    s.apply_index >= s.commit_horizon
+}
+
 /// Readings in [`samples`].
 pub const METRICS: usize = 8;
 
-/// What this component reports, in the order the manifest lists it. The
-/// metrics channel and the telemetry ring both publish this.
+/// What this component reports, in the order the manifest lists it.
 #[must_use]
-pub fn samples(s: &Apply) -> [(u16, u8, i64); METRICS] {
-    let kc = wire::METRIC_KIND_COUNTER;
-    let kg = wire::METRIC_KIND_GAUGE;
+pub fn samples(s: &Apply) -> [ring_metrics::Sample; METRICS] {
     let depth = s.pending.iter().filter(|e| e.index != 0).count() as i64;
-    // Readiness sub-signal (`/readyz`): apply has reached the commit.
-    let caught_up = i64::from(s.apply_index >= s.commit_horizon);
     [
-        (
-            wire::metric_ids::APPLY_ENTRIES_APPLIED,
-            kc,
-            i64::from(s.entries_applied),
-        ),
-        (wire::metric_ids::APPLY_QUEUE_DEPTH, kg, depth),
-        (
-            wire::metric_ids::APPLY_REFETCHED,
-            kc,
-            i64::from(s.entries_refetched),
-        ),
-        (wire::metric_ids::APPLY_CAUGHT_UP, kg, caught_up),
-        (wire::metric_ids::APPLY_INDEX, kg, s.apply_index as i64),
-        (
-            wire::metric_ids::APPLY_ENTRIES_EVICTED,
-            kc,
-            i64::from(s.entries_evicted),
-        ),
-        (
-            wire::metric_ids::APPLY_READS_EVICTED,
-            kc,
-            i64::from(s.reads_evicted),
-        ),
-        (
-            wire::metric_ids::APPLY_DELIVERY_STALLS,
-            kc,
-            i64::from(s.delivery_stalls),
-        ),
+        ring_metrics::counter("apply_entries_applied", i64::from(s.entries_applied)),
+        // Committed entries queued, not yet delivered.
+        ring_metrics::gauge("apply_queue_depth", depth),
+        // Committed entries refetched from the WAL after the lossy
+        // `log_observe` fan-out dropped the body under overdrive (apply-side
+        // gap recovery). Non-zero means the observer stream gapped but apply
+        // stayed lossless by reading the durable entry back from the WAL.
+        ring_metrics::counter("apply_refetched", i64::from(s.entries_refetched)),
+        // 1 while apply has reached the commit index ([`caught_up`]).
+        ring_metrics::gauge("apply_caught_up", i64::from(caught_up(s))),
+        // The highest index applied.
+        ring_metrics::gauge("apply_index", s.apply_index as i64),
+        // Pending committed entries evicted from the body buffer before they
+        // could be applied (overdrive backpressure surfaced as a drop).
+        ring_metrics::counter("apply_entries_evicted", i64::from(s.entries_evicted)),
+        // Refetch read-back slots evicted before consumption.
+        ring_metrics::counter("apply_reads_evicted", i64::from(s.reads_evicted)),
+        // Apply passes that ended holding a committed entry one of its
+        // destinations refused (client ack, admin seam, or the per-entry
+        // stream). NOT a loss count — the entry keeps its buffer slot and is
+        // re-offered on the next step, and `apply_index` is deliberately
+        // frozen behind it. A value climbing steadily means a consumer has
+        // stopped draining; `apply_caught_up` will read 0 for the same reason.
+        ring_metrics::counter("apply_delivery_stalls", i64::from(s.delivery_stalls)),
     ]
-}
-
-/// Emit apply counters, the queue-depth gauge, and the apply-batch latency
-/// histogram as typed samples. Partition-stamped so per-partition apply
-/// instances don't collide. Dropped under backpressure — telemetry never
-/// stalls the apply path.
-///
-/// # Safety
-///
-/// Caller must supply a valid `&SyscallTable` per the module ABI.
-unsafe fn emit_metrics(s: &mut Apply, sys: &SyscallTable, now: u64) {
-    if s.out_metrics < 0 {
-        return;
-    }
-    if now.wrapping_sub(s.last_metrics_ms) < METRICS_INTERVAL_MS {
-        return;
-    }
-    s.last_metrics_ms = now;
-
-    let mid = wire::SOURCE_ID_APPLY;
-    let pid = s.partition_id;
-    wire_channels::emit_metrics(sys, s.out_metrics, mid, pid, &samples(s));
-    wire_channels::emit_buckets(
-        sys,
-        s.out_metrics,
-        mid,
-        pid,
-        wire::hist::HIST_BASE,
-        &s.apply_batch_buckets,
-    );
 }
 
 /// Drain raft's appended-entry body ring (E5). ≤16 per step; a
@@ -813,7 +768,7 @@ const STALL_LOG_INTERVAL_MS: u64 = 1_000;
 ///
 /// Counted rather than dropped, and said out loud on a throttle: apply
 /// is now deliberately not advancing, and the operator needs to be able
-/// to tell that from a quiet cluster. `APPLY_CAUGHT_UP` reports the same
+/// to tell that from a quiet cluster. `apply_caught_up` reports the same
 /// condition to `/readyz`; this is the line that names the cause.
 ///
 /// # Safety
@@ -1023,7 +978,7 @@ pub unsafe fn on_entry_reply(s: &mut Apply, sys: &SyscallTable, msg: &[u8], plen
 ///
 /// The cost of this is that a consumer which stops draining stalls
 /// apply rather than being quietly skipped past. That is the intended
-/// direction: `APPLY_CAUGHT_UP` drops to 0, `/readyz` fails, and the
+/// direction: `apply_caught_up` drops to 0, `/readyz` fails, and the
 /// node stops claiming to be a replica of a log it is no longer
 /// applying.
 ///

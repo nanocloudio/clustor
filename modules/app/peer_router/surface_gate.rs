@@ -1,4 +1,4 @@
-//! The peer link's surface check (WP-F2, `rfc_upgrade_compat.md` §3).
+//! The peer link's surface check.
 //!
 //! Two builds replicate to each other only when their surface digests
 //! (`common/surface.rs`) are equal: a different digest means a different
@@ -14,8 +14,7 @@
 //! and none is sent to it. A peer whose digest differs stays that way for
 //! the life of the link: it is refused as a replication and a snapshot
 //! target, and it cannot vote here. Raft sees loss at link start, which it
-//! tolerates. An old build that never sends the record is never verified,
-//! which is the fail-closed answer for a build whose digest is unknown.
+//! tolerates. A peer that never sends the record is never verified.
 //!
 //! Pure: no syscalls, so the host tests mount this file as the router
 //! does.

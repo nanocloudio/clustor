@@ -36,9 +36,6 @@ pub mod collections;
 #[path = "../common/wire.rs"]
 pub mod wire;
 
-// Names for the numbers `/metrics` carries.
-pub mod metric_names;
-
 #[rustfmt::skip]
 #[path = "../common/replica_facade.rs"]
 pub mod replica_facade;

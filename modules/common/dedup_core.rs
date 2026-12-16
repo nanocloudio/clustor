@@ -1,4 +1,4 @@
-//! Exactly-once apply for keyed proposals (WP-B7): the state machine's
+//! Exactly-once apply for keyed proposals: the state machine's
 //! half of the delivery contract, beside `proposer_core.rs`.
 //!
 //! A tagged proposal is answered once, but the answer does not settle

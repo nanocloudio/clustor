@@ -194,8 +194,8 @@ fluxor_rt::define_params! {
 
     // Partition slot for multi-Raft graphs. Default 0 means "single
     // partition"; per-partition instances set this to their slot id and it
-    // drives the persistent metadata path and is stamped into every
-    // component's metric samples. Shared across all four components.
+    // drives the persistent metadata path and names the
+    // group in every component's readings. Shared across all four components.
     7, partition_id, u16, 0
         => |s, d, len| { s.slots[0].partition_id = p_u16(d, len, 0, 0); };
 
@@ -249,7 +249,7 @@ fluxor_rt::define_params! {
     // and election starts stay withheld rather than resting on a slot the
     // next boot may not find. 0 = auto: fence each slot's directory entry
     // through `fs::FSYNC_NAME` where the provider advertises
-    // `caps::FSYNC_NAME`, and report the disposition in `RAFT_NAME_FENCE`
+    // `caps::FSYNC_NAME`, and report the disposition in `raft_name_fence`
     // where it does not — an observation posture, not a durability one.
     13, name_fence, u8, 1
         => |s, d, len| { s.slots[0].raft.name_fence = p_u8(d, len, 0, 1); };
@@ -366,7 +366,7 @@ unsafe fn report_ring(s: &ModuleState, sys: &SyscallTable, report: &ring_metrics
     let slot = &s.slots[report.group];
     let pid = slot.partition_id;
     let dim = ring_metrics::group_dim(pid, K_MAX);
-    report.run(sys, ring_at::RAFT, dim, &raft::samples(&slot.raft));
+    report.run(sys, ring_at::RAFT, dim, &raft::metrics::samples(&slot.raft));
     report.run(sys, ring_at::REPL, dim, &replicator::samples(&slot.repl));
     for replica in 0..types::MAX_NODES {
         if let Some(lag) = replicator::follower_lag(&slot.repl, replica) {
@@ -374,11 +374,7 @@ unsafe fn report_ring(s: &ModuleState, sys: &SyscallTable, report: &ring_metrics
                 sys,
                 ring_at::FOLLOWER_LAG,
                 ring_metrics::replica_dim(pid, K_MAX, replica, types::MAX_NODES),
-                &[(
-                    wire::metric_ids::REPL_FOLLOWER_LAG,
-                    wire::METRIC_KIND_GAUGE,
-                    lag,
-                )],
+                &[ring_metrics::gauge("repl_follower_lag", lag as i64)],
             );
         }
     }
@@ -391,19 +387,37 @@ unsafe fn report_ring(s: &ModuleState, sys: &SyscallTable, report: &ring_metrics
         sys,
         ring_at::COMMIT_LATENCY,
         dim,
-        &slot.raft.ring_commit_buckets,
+        &slot.raft.commit_latency_buckets.map(u64::from),
     );
     report.hist16(
         sys,
         ring_at::APPLY_BATCH,
         dim,
-        &slot.apply.ring_apply_buckets,
+        &slot.apply.apply_batch_buckets.map(u64::from),
     );
     if report.group == 0 {
         for (i, hist) in s.comp_step.iter().enumerate() {
             report.hist8(sys, ring_at::STEP + i, hist.counts());
         }
     }
+}
+
+/// Send one hosted group's `MSG_PARTITION_STATE`. A group is said again every
+/// period, so a full channel costs one period and needs no retry.
+///
+/// # Safety
+/// `sys` must be the valid table the kernel gave this module.
+unsafe fn emit_partition_state(slot: &PrgSlot, sys: &SyscallTable, chan: i32) {
+    let state = wire::state::PartitionState {
+        caught_up: apply::caught_up(&slot.apply),
+        applied_index: apply::applied_index(&slot.apply),
+        durable_index: commit::durable_index(&slot.commit),
+        lag: core::array::from_fn(|replica| replicator::follower_lag(&slot.repl, replica)),
+        ..raft::metrics::partition_state(&slot.raft)
+    };
+    let mut buf = [0u8; wire::state::PARTITION_STATE_LEN];
+    wire::state::encode_partition_state(&mut buf, &state);
+    wire_channels::channel_write_msg(sys, chan, wire::MSG_PARTITION_STATE, &buf);
 }
 
 #[repr(C)]
@@ -413,6 +427,10 @@ struct ModuleState {
     /// out[8] `lag_signal`: one frame for the whole engine.
     out_lag: i32,
     last_lag_ms: u64,
+
+    /// out[3] `partition_state`: what `operations` answers from.
+    out_partition_state: i32,
+    state_clock: ring_metrics::RingClock,
 
     /// The store marker check every slot's metadata load waits on (when
     /// metadata persists). See `store_marker.rs`.
@@ -490,7 +508,6 @@ struct ModuleState {
     /// Per-component step-time histograms (§8 rule 8), owned by the
     /// dispatch table: [raft, replicator, commit, apply].
     comp_step: [step_accounting::CompStepHist; 4],
-    comp_step_last_ms: u64,
 
     /// Demux scratch: one inbound frame at a time.
     msg_buf: [u8; 4096],
@@ -559,6 +576,8 @@ pub unsafe extern "C" fn module_new(
         s.syscalls = sys;
         s.active_slots = 1;
         s.ring = ring_metrics::RingClock::new();
+        s.state_clock = ring_metrics::RingClock::new();
+        s.state_clock.interval_ms = wire::state::PARTITION_STATE_PERIOD_MS;
         s.slot_activations = 0;
         s.slot_activations_refused = 0;
         s.rr_offset = 0;
@@ -620,7 +639,7 @@ pub unsafe extern "C" fn module_new(
         s.slots[0].raft.out_rpc = out_chan; // out[0] rpc_out
         s.slots[0].repl.out_net = dev_channel_port(sys, 1, 1);
         s.slots[0].raft.out_log = dev_channel_port(sys, 1, 2);
-        s.slots[0].raft.out_metrics = dev_channel_port(sys, 1, 3);
+        s.out_partition_state = dev_channel_port(sys, 1, 3);
         s.slots[0].raft.out_proposal_assigned = dev_channel_port(sys, 1, 4);
         s.slots[0].raft.out_leader_state = dev_channel_port(sys, 1, 5);
         s.slots[0].raft.out_membership_state = s.slots[0].raft.out_leader_state;
@@ -639,17 +658,12 @@ pub unsafe extern "C" fn module_new(
         s.slots[0].apply.out_applied = dev_channel_port(sys, 1, 13);
         s.slots[0].apply.out_entry_request = dev_channel_port(sys, 1, 14);
         s.slots[0].raft.out_durable_horizon = dev_channel_port(sys, 1, 15);
-        // All four components share the module's metrics port.
-        s.slots[0].repl.out_metrics = s.slots[0].raft.out_metrics;
-        s.slots[0].commit.out_metrics = s.slots[0].raft.out_metrics;
-        s.slots[0].apply.out_metrics = s.slots[0].raft.out_metrics;
         // The replicator's WAL read-back requests share apply's
         // `entry_request` handle — one fan-in port at durability; the
         // bit-31 request-id namespace keeps their ids disjoint.
         s.slots[0].repl.out_wal_request = s.slots[0].apply.out_entry_request;
 
         s.comp_step = [step_accounting::CompStepHist::new(); 4];
-        s.comp_step_last_ms = 0;
 
         s.site_map = 0;
         s.min_sites = 1;
@@ -818,7 +832,6 @@ fn clone_slot_from_zero(
     dst.raft.out_rpc = src.raft.out_rpc;
     dst.repl.out_net = src.repl.out_net;
     dst.raft.out_log = src.raft.out_log;
-    dst.raft.out_metrics = src.raft.out_metrics;
     dst.raft.out_proposal_assigned = src.raft.out_proposal_assigned;
     // Leader hints stay on slot 0 ONLY.
     //
@@ -859,9 +872,6 @@ fn clone_slot_from_zero(
     dst.apply.out_committed_entries = src.apply.out_committed_entries;
     dst.apply.out_applied = src.apply.out_applied;
     dst.apply.out_entry_request = src.apply.out_entry_request;
-    dst.repl.out_metrics = src.raft.out_metrics;
-    dst.commit.out_metrics = src.raft.out_metrics;
-    dst.apply.out_metrics = src.raft.out_metrics;
     dst.repl.out_wal_request = src.apply.out_entry_request;
 
     dst.raft.election_timeout_ms = src.raft.election_timeout_ms;
@@ -1328,8 +1338,10 @@ unsafe fn store_gate_step(s: &mut ModuleState, sys: &SyscallTable) -> u8 {
             }
             if v == Verdict::Pending && s.store_gate.held != 0 && !s.store_logged {
                 s.store_logged = true;
-                let m = b"[store] meta marker check held: the fs answer proves nothing yet";
-                dev_log(sys, 2, m.as_ptr(), m.len());
+                let mut m = [0u8; 48];
+                let tag = b"[store] meta marker check held rc=";
+                let n = log_fmt::log_field_i32(&mut m, 0, tag, s.store_gate.held);
+                dev_log(sys, 2, m.as_ptr(), n);
             }
             v
         }
@@ -1700,27 +1712,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 s.comp_step[3].record(dev_micros(sys).wrapping_sub(t0));
             }
 
-            // 8. Per-component step accounting (§8 rule 8): publish each
-            //    component's step-time histogram every second under its
-            //    own source id.
-            if now.wrapping_sub(s.comp_step_last_ms) >= 1000 {
-                s.comp_step_last_ms = now;
-                const COMP_IDS: [u8; 4] = [
-                    wire::SOURCE_ID_RAFT,
-                    wire::SOURCE_ID_REPLICATOR,
-                    wire::SOURCE_ID_COMMIT,
-                    wire::SOURCE_ID_APPLY,
-                ];
-                for (h, &id) in s.comp_step.iter().zip(COMP_IDS.iter()) {
-                    h.emit(
-                        sys,
-                        s.slots[i].raft.out_metrics,
-                        id,
-                        s.slots[i].partition_id,
-                    );
-                }
-            }
-
             // A step that persisted raft metadata (vote/term change) did a
             // synchronous FS write+fsync. Classify it as Burst so the
             // scheduler forgives the one-shot overrun instead of letting it
@@ -1730,6 +1721,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if now.wrapping_sub(s.last_lag_ms) >= lag_shape::LAG_SIGNAL_PERIOD_MS {
             s.last_lag_ms = now;
             emit_lag_signal(s, sys, now);
+        }
+
+        if s.out_partition_state >= 0 {
+            if let Some(at) = s.state_clock.take(now, s.active_slots as usize) {
+                emit_partition_state(&s.slots[at], sys, s.out_partition_state);
+            }
         }
 
         if let Some(report) = s.ring.due(sys, now, s.active_slots as usize) {

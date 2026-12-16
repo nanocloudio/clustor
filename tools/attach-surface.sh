@@ -21,8 +21,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NANO="$(cd "$ROOT/.." && pwd)"
 OUT="${1:-/dev/stdout}"
 
-# Substrate module types (palette modules and their components).
-SUBSTRATE='peer_router consensus durability gateway admission control_plane operations raft_engine replicator commit_tracker apply_pipeline wal durability_ledger snapshot_engine client_codec client_surface throttle_gate flow_controller read_gate cp_bridge cp_proof_cache placement_router partition_router key_manager telemetry_agg rbac admin_handler http_adapter http_ingress session_directory'
+# Substrate module types.
+SUBSTRATE='peer_router consensus durability gateway admission control_plane operations partition_router session_directory'
 
 edges() { # edges <label> <dir>... -> "from_port to_port label" per edge
     local label="$1"; shift

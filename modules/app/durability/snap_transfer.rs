@@ -195,13 +195,11 @@ pub(super) unsafe fn install_done(s: &mut Snapshot, sys: &SyscallTable, durable:
     }
     // Fold the install duration into the transfer histogram.
     let elapsed_ms = dev_millis(sys).wrapping_sub(s.install_start_ms);
-    let b = wire::hist::bucket(&wire::hist::SNAPSHOT_MS, elapsed_ms);
-    s.transfer_buckets[b] = s.transfer_buckets[b].saturating_add(1);
-    let rb = wire::hist::bucket(
-        &wire::hist::SNAPSHOT_RING_US,
+    let b = wire::hist::bucket(
+        &wire::hist::SNAPSHOT_TRANSFER_US,
         elapsed_ms.saturating_mul(1_000),
     );
-    s.ring_transfer_buckets[rb] = s.ring_transfer_buckets[rb].wrapping_add(1);
+    s.transfer_buckets[b] = s.transfer_buckets[b].saturating_add(1);
     s.in_progress_active = false;
     s.body_len = 0;
     s.in_progress_offset = 0;
@@ -269,16 +267,11 @@ pub(super) unsafe fn xfer_relay(s: &mut Snapshot, sys: &SyscallTable, pl: usize)
         xfer_abandon(s, sys);
         return;
     }
-    let leader_term = if s.xfer_leader_term != 0 {
-        s.xfer_leader_term
-    } else {
-        term
-    };
     let membership = membership_of(s, index);
     let mut hdr = [0u8; wire::INSTALL_SNAPSHOT_HDR];
     if wire::encode_install_snapshot(
         &mut hdr,
-        leader_term,
+        s.xfer_leader_term,
         index,
         term,
         offset,

@@ -12,7 +12,7 @@ library: `consensus` runs elections and orders the apply stream,
 watermarks, `gateway` frames and admits client traffic, `admission`
 gates reads and paces intake, `peer_router` moves bytes between
 replicas, `control_plane` publishes proofs and placement, and
-`operations` carries admin and telemetry. The same graph runs as a
+`operations` carries admin and diagnostics. The same graph runs as a
 single node or a three-node cluster; only the config changes.
 
 ## Start here

@@ -75,7 +75,6 @@ max_inline_lines = 80
 files = [
     "tests/fs_async.rs",
     "tests/gateway_namespaces.rs",
-    "tests/kernel_steps.rs",
     "tests/name_fence.rs",
     "tests/operations_exchange.rs",
     "tests/raft_fault_matrix.rs",
@@ -116,7 +115,6 @@ files = [
     "tests/flow_token.rs",
     "tests/fs_async.rs",
     "tests/gateway_namespaces.rs",
-    "tests/kernel_steps.rs",
     "tests/name_fence.rs",
     "tests/operation_registry.rs",
     "tests/operations_exchange.rs",
@@ -145,7 +143,6 @@ tests' to use."""
 files = [
     "tests/fs_async.rs",
     "tests/gateway_namespaces.rs",
-    "tests/kernel_steps.rs",
     "tests/name_fence.rs",
     "tests/operations_exchange.rs",
     "tests/raft_fault_matrix.rs",

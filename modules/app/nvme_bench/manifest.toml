@@ -12,11 +12,6 @@ name = "trigger"
 direction = "input"
 content_type = "OctetStream"
 
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 # Writes its scratch file at `wal/nvbench.bin` (same directory the WAL
 # uses), so the operator's existing `wal/` mount/symlink covers it.
 [[resources]]

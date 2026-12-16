@@ -9,7 +9,7 @@
 //! HTTP — the operations module owns the HTTP diagnostic surface.
 
 use super::abi::SyscallTable;
-use super::{codec, wire, wire_channels};
+use super::{codec, ring_metrics, wire, wire_channels};
 
 /// One pull off the `requests` port: nothing readable (or the
 /// consume-gate closed), a frame routed internally (raft RPC / admin
@@ -300,17 +300,13 @@ pub const METRICS: usize = 2;
 /// counted loss), in the order the manifest lists them. The metrics
 /// channel and the telemetry ring both publish this.
 #[must_use]
-pub fn samples(s: &Surface) -> [(u16, u8, i64); METRICS] {
-    let kc = wire::METRIC_KIND_COUNTER;
+pub fn samples(s: &Surface) -> [ring_metrics::Sample; METRICS] {
     [
-        (
-            wire::metric_ids::SURFACE_RESPONSES_DROPPED,
-            kc,
-            i64::from(responses_dropped(s)),
-        ),
-        (
-            wire::metric_ids::SURFACE_CLIENT_REPLIES_DISCARDED,
-            kc,
+        // Responses dropped because the retry slot still held one.
+        ring_metrics::counter("surface_responses_dropped", i64::from(responses_dropped(s))),
+        // Replies to `client_requests` producers that read none, discarded.
+        ring_metrics::counter(
+            "surface_client_replies_discarded",
             i64::from(client_replies_discarded(s)),
         ),
     ]
