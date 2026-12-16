@@ -655,6 +655,7 @@ pub unsafe extern "C" fn module_new(
         s.slots[0].repl.out_snapshot_request = dev_channel_port(sys, 1, 10);
         s.slots[0].repl.out_cross_durability_ack = dev_channel_port(sys, 1, 11);
         s.slots[0].apply.out_committed_entries = dev_channel_port(sys, 1, 12);
+        s.slots[0].raft.feeds_app = s.slots[0].apply.out_committed_entries >= 0;
         s.slots[0].apply.out_applied = dev_channel_port(sys, 1, 13);
         s.slots[0].apply.out_entry_request = dev_channel_port(sys, 1, 14);
         s.slots[0].raft.out_durable_horizon = dev_channel_port(sys, 1, 15);
@@ -870,6 +871,7 @@ fn clone_slot_from_zero(
     // 60/60 at K=1.
     dst.raft.forward_proposals = src.raft.forward_proposals;
     dst.apply.out_committed_entries = src.apply.out_committed_entries;
+    dst.raft.feeds_app = src.raft.feeds_app;
     dst.apply.out_applied = src.apply.out_applied;
     dst.apply.out_entry_request = src.apply.out_entry_request;
     dst.repl.out_wal_request = src.apply.out_entry_request;
@@ -1246,6 +1248,11 @@ unsafe fn intake_demux(s: &mut ModuleState, sys: &SyscallTable) {
     let ack = s.slots[0].repl.in_ack;
     demux_partitioned(s, sys, ack, 6, per(8), OnFull::Drop, |sl| {
         &mut sl.repl.inbox_ack
+    });
+    // Held, not dropped: a gap in an install's stream costs all of it.
+    let srx = s.slots[0].repl.in_snapshot_rx;
+    demux_partitioned(s, sys, srx, 8, per(4), OnFull::Hold, |sl| {
+        &mut sl.repl.inbox_snap_rx
     });
     let adm = s.slots[0].raft.in_admin;
     demux_partitioned(s, sys, adm, 7, per(4), OnFull::Hold, |sl| {

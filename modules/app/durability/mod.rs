@@ -26,6 +26,12 @@
 //!
 //! ## Dispatch table
 //!
+//! Ahead of them, once a step and for every hosted group together,
+//! [`app_ports`] takes what the application sent (≤4 body frames, at
+//! most one a capture's; ≤16 acknowledgements) and passes the capture
+//! and export turns. The groups then run in an order that rotates by one
+//! each step, since the output ports they share fill in that order.
+//!
 //! Components step in a fixed order; intra-step delivery order is
 //! owned HERE and nowhere else:
 //!
@@ -51,9 +57,9 @@
 //!      4b. high-water seam — the wal's current `(term, index)` is
 //!      delivered to `snapshot::on_wal_high_water`: the capture point
 //!      for a demand-triggered snapshot. O(1).
-//!   5. `snapshot` — floors, external triggers, install transfer.
+//!   5. `snapshot` — triggers, install transfer.
 //!      Bound (`snapshot::step`): ≤4 frames per input family + ≤1
-//!      app-body chunk + ≤1 demand-triggered capture (a synchronous
+//!      demand-triggered capture (a synchronous
 //!      finalise, reported as a cold-FS step → Burst).
 //!      5b. install fast-forward — an accepted peer install latches
 //!      `(term, index)` for `wal::on_snapshot_installed`, so the wal
@@ -124,6 +130,7 @@ pub mod store_marker;
 #[path = "../../common/store_names.rs"]
 pub mod store_names;
 
+pub mod app_ports;
 mod keys;
 #[cfg(not(feature = "volatile"))]
 mod ledger;
@@ -304,6 +311,10 @@ fluxor_rt::define_params! {
 /// `partition_router.proposals_p0` alone whatever K is.
 const K_MAX: usize = 64;
 
+/// Components whose step time is measured apart: keys, wal, ledger,
+/// snapshot.
+const COMPONENTS: usize = 4;
+
 /// Where each component's readings start in the manifest's `metrics` list
 /// (`ring_metrics`).
 mod ring_at {
@@ -315,6 +326,7 @@ mod ring_at {
     pub const SNAPSHOT_TRANSFER: usize = FSYNC_LATENCY + 1;
     /// One per component, in `comp_step` order.
     pub const STEP: usize = SNAPSHOT_TRANSFER + 1;
+    pub const MISROUTED: usize = STEP + super::COMPONENTS;
 }
 
 /// Report one hosted group on the telemetry ring, and with the first the
@@ -348,6 +360,9 @@ unsafe fn report_ring(s: &ModuleState, sys: &SyscallTable, report: &ring_metrics
         for (i, hist) in s.comp_step.iter().enumerate() {
             report.hist8(sys, ring_at::STEP + i, hist.counts());
         }
+        let misrouted = s.frames_misrouted.saturating_add(s.app.misrouted);
+        let misrouted = ring_metrics::counter("frames_misrouted", i64::from(misrouted));
+        report.run(sys, ring_at::MISROUTED, ring_metrics::NODE, &[misrouted]);
     }
 }
 
@@ -411,6 +426,13 @@ struct ModuleState {
     ring: ring_metrics::RingClock,
     /// Frames whose envelope named a partition no slot hosts.
     frames_misrouted: u32,
+    /// The application's snapshot ports, and whose turn each is.
+    app: app_ports::AppPorts,
+    /// in: `MSG_SNAPSHOT_TRIGGER` from outside the instance.
+    in_trigger: i32,
+    /// The slot the next step's dispatch starts at: the ports the groups
+    /// share fill in that order.
+    first_slot: u8,
     /// The graph is stopping: `module_drain` asked every hosted log to
     /// finish what it has in flight, and the step answers `Done` once
     /// they all have.
@@ -422,7 +444,7 @@ struct ModuleState {
     /// Per-component step-time histograms (§8 rule 8), owned by the
     /// dispatch table: [keys, wal, ledger, snapshot]. The volatile
     /// variant leaves the ledger entry idle.
-    comp_step: [step_accounting::CompStepHist; 4],
+    comp_step: [step_accounting::CompStepHist; COMPONENTS],
 }
 
 /// Per-module heap arena, shared by every hosted group.
@@ -478,6 +500,8 @@ pub unsafe extern "C" fn module_new(
         s.active_slots = 1;
         s.ring = ring_metrics::RingClock::new();
         s.frames_misrouted = 0;
+        s.app = app_ports::AppPorts::unwired();
+        s.first_slot = 0;
         s.draining = false;
         s.root_path = 0;
         s.name_fence = 0;
@@ -512,10 +536,11 @@ pub unsafe extern "C" fn module_new(
             s.slots[0].ledger.in_ack = dev_channel_port(sys, 0, 3);
         }
         s.slots[0].snapshot.in_import = dev_channel_port(sys, 0, 4);
-        s.slots[0].snapshot.in_trigger = dev_channel_port(sys, 0, 5);
+        s.in_trigger = dev_channel_port(sys, 0, 5);
         s.slots[0].snapshot.in_install_request = dev_channel_port(sys, 0, 6);
         s.slots[0].wal.in_retention_floor = dev_channel_port(sys, 0, 7);
-        s.slots[0].snapshot.in_app_body = dev_channel_port(sys, 0, 8);
+        s.app.in_body = dev_channel_port(sys, 0, 8);
+        s.slots[0].snapshot.in_app_body = s.app.in_body;
         // Input 9: runtime group activation.
         s.in_slot_activate = dev_channel_port(sys, 0, 9);
         s.slot_activations = 0;
@@ -526,7 +551,8 @@ pub unsafe extern "C" fn module_new(
         // Input 10: cold reads, answered on output 10.
         s.slots[0].wal.in_cold_read = dev_channel_port(sys, 0, 10);
         // Input 11: the app's install acknowledgements.
-        s.slots[0].snapshot.in_app_ack = dev_channel_port(sys, 0, 11);
+        s.app.in_ack = dev_channel_port(sys, 0, 11);
+        s.slots[0].snapshot.in_app_ack = s.app.in_ack;
         s.slots[0].wal.out_cold_reply = dev_channel_port(sys, 1, 10);
         s.slots[0].wal.out_compaction = dev_channel_port(sys, 1, 3);
         #[cfg(not(feature = "volatile"))]
@@ -540,7 +566,7 @@ pub unsafe extern "C" fn module_new(
         s.slots[0].keys.out_cert = dev_channel_port(sys, 1, 9);
         // The snapshot component shares the module's metrics port.
 
-        s.comp_step = [step_accounting::CompStepHist::new(); 4];
+        s.comp_step = [step_accounting::CompStepHist::new(); COMPONENTS];
         set_defaults(s);
         if !params.is_null() && params_len >= 4 {
             parse_tlv(s, params, params_len);
@@ -580,12 +606,6 @@ pub unsafe extern "C" fn module_new(
             dev_log(sys, 1, m.as_ptr(), m.len());
             return -22;
         }
-        if s.active_slots > 1 && app_snapshots_wired(s) {
-            let m =
-                b"[snap] app snapshots refused with partitions>1: their frames name no partition";
-            dev_log(sys, 1, m.as_ptr(), m.len());
-            return -22;
-        }
         // Slots 1..K-1 mirror slot 0's channel handles — every hosted
         // group shares this instance's ports. They differ only in
         // identity: `partition_id = base + i`, which is what puts each
@@ -616,21 +636,22 @@ pub unsafe extern "C" fn module_new(
     }
 }
 
-/// Largest partitioned frame the intake demux places: the shared
-/// entry-body cap plus envelope slack.
-const DEMUX_BUF: usize = wal_frame::MAX_ENTRY_BODY + 64;
+/// Largest partitioned frame the module reads: a chunk of a state
+/// machine's capture. Entries and install frames are shorter.
+const DEMUX_BUF: usize = wire::APP_SNAPSHOT_FRAME_MAX;
+const _: () = assert!(DEMUX_BUF >= wal_frame::MAX_ENTRY_BODY + 64);
 // An install frame at its longest fits, header included.
 const _: () = assert!(
     DEMUX_BUF >= wire::PARTITIONED_HDR + wire::INSTALL_SNAPSHOT_HDR + wire::XFER_CHUNK_BODY
 );
 
-/// Index of the slot hosting `partition_id`, if any.
-/// Whether a state machine's snapshot ports are wired. Their frames name no
-/// partition, so every hosted group would read the others' captures: they
-/// go with one group an instance, at boot and at a later activation.
-fn app_snapshots_wired(s: &ModuleState) -> bool {
-    let snapshot = &s.slots[0].snapshot;
-    snapshot.out_app_ctl >= 0 || snapshot.in_app_body >= 0
+impl app_ports::Hosted for DurSlot {
+    fn partition_id(&self) -> u16 {
+        self.partition_id
+    }
+    fn snapshot(&mut self) -> &mut snapshot::Snapshot {
+        &mut self.snapshot
+    }
 }
 
 /// Bring up a new hosted group at runtime — the durability half of a
@@ -672,7 +693,7 @@ unsafe fn drain_slot_activate(s: &mut ModuleState, sys: &SyscallTable) {
             continue;
         }
         let idx = s.active_slots as usize;
-        if idx == 0 || idx >= K_MAX || app_snapshots_wired(s) {
+        if idx == 0 || idx >= K_MAX {
             s.slot_activations_refused = s.slot_activations_refused.wrapping_add(1);
             continue;
         }
@@ -693,6 +714,7 @@ unsafe fn drain_slot_activate(s: &mut ModuleState, sys: &SyscallTable) {
     }
 }
 
+/// Index of the slot hosting `partition_id`, if any.
 fn slot_for(s: &ModuleState, partition_id: u16) -> Option<usize> {
     let mut i = 0;
     while i < s.active_slots as usize {
@@ -772,6 +794,8 @@ unsafe fn intake_demux(s: &mut ModuleState, sys: &SyscallTable) {
     demux_partitioned(s, sys, im, 8, |sl| &mut sl.snapshot.inbox_import);
     let ir = s.slots[0].snapshot.in_install_request;
     demux_partitioned(s, sys, ir, 4, |sl| &mut sl.snapshot.inbox_install_req);
+    let tr = s.in_trigger;
+    demux_partitioned(s, sys, tr, 4, |sl| &mut sl.snapshot.inbox_install_req);
     let cb = s.slots[0].wal.in_compact_before;
     demux_partitioned(s, sys, cb, 8, |sl| &mut sl.wal.inbox_control);
     let rf = s.slots[0].wal.in_retention_floor;
@@ -815,11 +839,8 @@ fn clone_slot_from_zero(
     dst.wal.out_cold_reply = src.wal.out_cold_reply;
     dst.wal.out_compaction = src.wal.out_compaction;
     dst.snapshot.in_import = src.snapshot.in_import;
-    dst.snapshot.in_trigger = src.snapshot.in_trigger;
     dst.snapshot.in_install_request = src.snapshot.in_install_request;
-    // `in_app_ack` is not mirrored: the app's channel is not partitioned,
-    // and a slot reading it would consume another's acknowledgement. The
-    // other slots' installs are signalled once handed over.
+    dst.snapshot.in_app_ack = src.snapshot.in_app_ack;
     dst.wal.in_retention_floor = src.wal.in_retention_floor;
     dst.snapshot.in_app_body = src.snapshot.in_app_body;
     dst.snapshot.out_export = src.snapshot.out_export;
@@ -1032,7 +1053,18 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // which is the honest answer: the step really did that work.
         let mut wal_rc = StepReturn::Continue;
         let mut cold_fs = false;
-        for i in 0..s.active_slots as usize {
+        // What the application sent, and whose turn its ports are.
+        {
+            let (slots, active) = (&mut s.slots, s.active_slots as usize);
+            if app_ports::step(&mut s.app, sys, now, &mut slots[..active], &mut s.demux_buf) {
+                cold_fs = true;
+            }
+        }
+        let k = s.active_slots as usize;
+        let first = s.first_slot as usize % k;
+        s.first_slot = ((first + 1) % k) as u8;
+        for n in 0..k {
+            let i = (first + n) % k;
             let t0 = dev_micros(sys);
             let epoch = keys::step(&mut s.slots[i].keys, sys, now);
             s.comp_step[0].record(dev_micros(sys).wrapping_sub(t0));

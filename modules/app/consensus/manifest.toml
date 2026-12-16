@@ -139,6 +139,8 @@ name = "ack"
 direction = "input"
 content_type = "OctetStream"
 
+# Install frames from durability's `export_chunks`, in the 5-byte
+# partitioned envelope: each goes out as its own group's.
 [[ports]]
 name = "snapshot_rx"
 direction = "input"
@@ -427,7 +429,7 @@ metrics = [
   "raft_batch_refusals", "raft_proposals_unanswered", "raft_ae_unverified",
   "raft_meta_write_errors", "raft_name_fence", "raft_name_unfenced",
   "raft_truncate_holds", "raft_truncate_nacks", "raft_cluster_epoch",
-  "raft_epoch_refused",
+  "raft_epoch_refused", "raft_trims_refused",
   # replicator
   "repl_rpcs_sent", "repl_acks_received", "repl_nacks_received",
   "repl_catchup_sent", "repl_inflight_depth", "repl_backpressure",
@@ -487,6 +489,7 @@ instrument = [
   { name = "raft_truncate_nacks", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "raft_cluster_epoch", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "raft_epoch_refused", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "raft_trims_refused", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "repl_rpcs_sent", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "repl_acks_received", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "repl_nacks_received", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },

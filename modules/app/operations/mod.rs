@@ -323,7 +323,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         s.comp_step[1].record(t1.wrapping_sub(t0));
         t0 = t1;
 
-        admin::step(&mut s.admin, sys, now);
+        admin::step(&mut s.admin, sys, now, &s.health.partitions);
         s.comp_step[2].record(dev_micros(sys).wrapping_sub(t0));
 
         #[cfg(feature = "http")]
@@ -445,7 +445,14 @@ unsafe fn route_admin(
 ) -> bool {
     let authorized = rbac::evaluate(&mut s.rbac, sys, origin, &env[..len]);
     if authorized {
-        admin::on_command(&mut s.admin, sys, now, &env[..len], admin_origin(origin));
+        admin::on_command(
+            &mut s.admin,
+            sys,
+            now,
+            &s.health.partitions,
+            &env[..len],
+            admin_origin(origin),
+        );
     }
     authorized
 }
@@ -486,9 +493,11 @@ unsafe fn route_http_request(
         health,
     ) {
         http::ReqOut::Done => {}
-        http::ReqOut::Status => {
+        http::ReqOut::Status { from } => {
             let p = &s.health.partitions;
-            http::finish_status(&mut s.http, sys, id, |out| status::render(p, now, out));
+            http::finish_status(&mut s.http, sys, id, |out| {
+                status::render(p, now, from, out)
+            });
         }
         http::ReqOut::Admin { op_code, len } => {
             let mut env = [0u8; 1024];
@@ -499,6 +508,10 @@ unsafe fn route_http_request(
                 op_code,
                 authorized,
                 observable: admin::outcomes_observable(&s.admin),
+                answered: admin::take_http_answer_to(
+                    &mut s.admin,
+                    u16::from_le_bytes([env[0], env[1]]),
+                ),
             };
             http::finish_admin(&mut s.http, sys, id, admission, now);
         }

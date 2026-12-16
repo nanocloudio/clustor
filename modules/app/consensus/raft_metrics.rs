@@ -197,5 +197,9 @@ pub fn samples(s: &Raft) -> [ring_metrics::Sample; METRICS] {
         // a forced reconfiguration means a replica it left behind is still
         // running.
         ring_metrics::counter("raft_epoch_refused", i64::from(s.epoch_refused)),
+        // Local snapshots the log was not trimmed for, because a state
+        // machine is fed from it and the snapshot carries none of its state.
+        // Rising means the log only grows: wire the app snapshot ports.
+        ring_metrics::counter("raft_trims_refused", i64::from(s.trims_refused)),
     ]
 }

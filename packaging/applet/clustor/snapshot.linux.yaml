@@ -14,11 +14,13 @@ platform:
 
 params:
   authority: {type: string, required: true, example: "127.0.0.1:18180", description: "The node's HTTP address, host:port."}
+  target_partition: {type: string, default: only, description: "The partition to act on, or all."}
 
 modules:
   - name: clustor_cli
     command: snapshot
     authority: ${param:authority}
+    target_partition: ${param:target_partition}
   - name: http
     # The client's exchange-provider ports live in its `h1_exchange` variant.
     variant: h1_exchange

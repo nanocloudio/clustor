@@ -174,8 +174,8 @@ max_record = 6
 
 # To durability's `app_snapshot_body`: the image answering a capture
 # request, done=1 terminated — MSG_APP_SNAPSHOT_CHUNK for a local capture,
-# MSG_APP_SNAPSHOT_EXPORT_CHUNK (carrying the request's xfer id) for a
-# portable copy. Optional, with `snapshot_ctl`.
+# MSG_APP_SNAPSHOT_EXPORT_CHUNK for a portable copy, each carrying the
+# request's id, in the partitioned envelope. Optional, with `snapshot_ctl`.
 [[ports]]
 name = "snapshot_export"
 index = 3
@@ -192,8 +192,8 @@ direction = "output"
 content_type = "OctetStream"
 
 # To durability's `app_install_ack`: MSG_APP_SNAPSHOT_INSTALLED
-# ([partition_id:u16][index:u64]) once an installed image's state is
-# resident. Optional, with `snapshot_ctl`.
+# ([index:u64], in the partitioned envelope) once an installed image's
+# state is resident. Optional, with `snapshot_ctl`.
 [[ports]]
 name = "install_ack"
 index = 5

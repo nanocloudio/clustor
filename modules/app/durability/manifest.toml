@@ -147,6 +147,8 @@ name = "import_chunks"
 direction = "input"
 content_type = "OctetStream"
 
+# `MSG_SNAPSHOT_TRIGGER`, partitioned: take a snapshot of that partition at
+# its log's high-water.
 [[ports]]
 name = "trigger"
 direction = "input"
@@ -173,12 +175,16 @@ name = "retention_floor"
 direction = "input"
 content_type = "OctetStream"
 
+# The state machine's answers to `app_snapshot_ctl`, partitioned: a local
+# capture's chunks, and a portable copy's to relay to a peer. Always read;
+# a frame that answers nothing under way is dropped and counted.
 [[ports]]
 name = "app_snapshot_body"
 direction = "input"
 content_type = "OctetStream"
 buffer_size = 16384
-max_record = 4124
+# Envelope (5) + chunk header (28) + body (4096).
+max_record = 4129
 rate_class_max = "transaction"
 
 # ── outputs ──────────────────────────────────────────────────
@@ -222,6 +228,8 @@ buffer_size = 8192
 max_record = 22
 rate_class_max = "transaction"
 
+# Install frames for peers, partitioned, whatever the number of hosted
+# partitions.
 [[ports]]
 name = "export_chunks"
 direction = "output"
@@ -237,12 +245,16 @@ name = "installed_local"
 direction = "output"
 content_type = "OctetStream"
 
+# Capture requests, images and durability notices for the state machine,
+# partitioned: one machine may serve every hosted partition. One local
+# capture and one portable copy are asked for at a time, in turn.
 [[ports]]
 name = "app_snapshot_ctl"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
-max_record = 4124
+# Envelope (5) + chunk header (28) + body (4096).
+max_record = 4129
 rate_class_max = "transaction"
 
 [[ports]]
@@ -272,11 +284,14 @@ metrics = [
   "snap_name_fence", "snap_snapshots_taken", "snap_chunks_imported",
   "snap_triggers_deferred", "snap_bytes_written", "snap_install_failures",
   "snap_app_bodies_received", "snap_app_captures_timed_out",
+  "snap_app_frames_stale",
   "snap_name_unfenced", "snap_ptr_refused", "snap_last_bytes",
   # latencies
   "fsync_latency_us", "snapshot_transfer_us",
   # step time of each component, µs
   "step_keys_us", "step_wal_us", "step_ledger_us", "step_snapshot_us",
+  # frames for a partition this instance does not host
+  "frames_misrouted",
 ]
 # What a reader needs beyond the name: kind, dimensions, histogram bounds.
 instrument = [
@@ -324,6 +339,7 @@ instrument = [
   { name = "snap_install_failures", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "snap_app_bodies_received", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "snap_app_captures_timed_out", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "snap_app_frames_stale", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "snap_name_unfenced", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "snap_ptr_refused", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "snap_last_bytes", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
@@ -333,6 +349,7 @@ instrument = [
   { name = "step_wal_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
   { name = "step_ledger_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
   { name = "step_snapshot_us", kind = "histogram", bounds_us = [1, 3, 7, 15, 31, 63, 255] },
+  { name = "frames_misrouted", kind = "counter" },
 ]
 
 # Runtime group activation (MSG_SLOT_ACTIVATE), the durability half of a
@@ -361,7 +378,7 @@ direction = "output"
 content_type = "OctetStream"
 
 # in[11]: the app's install acknowledgements (`MSG_APP_SNAPSHOT_INSTALLED`,
-# lattice's `install_ack_out`). With it wired a peer install is told to
+# partitioned). With it wired a peer install is told to
 # raft only once the app holds the state; unwired, once it was handed over.
 [[ports]]
 name = "app_install_ack"

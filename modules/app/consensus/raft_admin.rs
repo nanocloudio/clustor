@@ -80,8 +80,12 @@ pub(super) unsafe fn drain_admin_committed(
                 }
                 s.msg_buf.copy_within(16..pl, 0);
                 let pl = pl - 16;
-                let command_id =
-                    u32::from_le_bytes([s.msg_buf[0], s.msg_buf[1], s.msg_buf[2], s.msg_buf[3]]);
+                let (asked, command_id) = wire::split_admin_entry_id(u32::from_le_bytes([
+                    s.msg_buf[0],
+                    s.msg_buf[1],
+                    s.msg_buf[2],
+                    s.msg_buf[3],
+                ]));
                 let op_code = s.msg_buf[4];
                 let status = match op_code {
                     wire::ADMIN_OP_FREEZE | wire::ADMIN_OP_THAW => {
@@ -94,7 +98,10 @@ pub(super) unsafe fn drain_admin_committed(
                     }
                     _ => apply_admin_op(s, op_code, &s.msg_buf as *const _ as *const u8, pl),
                 };
-                emit_admin_applied(s, sys, command_id, status);
+                // Every replica applies it; the one that was asked answers.
+                if asked == s.self_id {
+                    emit_admin_applied(s, sys, command_id, status);
+                }
             }
             wire::MSG_CONFIG_COMMITTED => {
                 apply_config_change(s, sys, pl);
@@ -111,6 +118,7 @@ pub(super) unsafe fn drain_admin_committed(
 /// `&SyscallTable` whose function pointers reach live kernel
 /// routines per the module ABI in `fluxor_abi`.
 pub(super) unsafe fn drain_admin(s: &mut Raft, sys: &SyscallTable, _now: u64) {
+    append_staged_admin(s, sys);
     if s.in_admin < 0 {
         return;
     }
@@ -140,6 +148,13 @@ pub(super) unsafe fn drain_admin(s: &mut Raft, sys: &SyscallTable, _now: u64) {
             emit_admin_applied(s, sys, command_id, wire::ADMIN_STATUS_NOT_LEADER);
             continue;
         }
+        if admin_op_replicates(op_code) {
+            if let Some(refused) = stage_admin(s, s.self_id, command_id, plen as usize) {
+                emit_admin_applied(s, sys, command_id, refused);
+            }
+            append_staged_admin(s, sys);
+            continue;
+        }
         let status = apply_admin_op(
             s,
             op_code,
@@ -150,16 +165,136 @@ pub(super) unsafe fn drain_admin(s: &mut Raft, sys: &SyscallTable, _now: u64) {
     }
 }
 
-/// Admin ops only the leader can run — the ones a follower forwards.
-pub(super) fn admin_op_is_leaders(op_code: u8) -> bool {
+/// Admin ops that are entries of the partition's log: every replica applies
+/// them, at one place in it.
+pub(super) fn admin_op_replicates(op_code: u8) -> bool {
     matches!(
         op_code,
-        wire::ADMIN_OP_TRANSFER_LEADER
-            | wire::ADMIN_OP_ADD_VOTER
-            | wire::ADMIN_OP_REMOVE_VOTER
-            | wire::ADMIN_OP_ADD_LEARNER
-            | wire::ADMIN_OP_REMOVE_LEARNER
+        wire::ADMIN_OP_FREEZE | wire::ADMIN_OP_THAW | wire::ADMIN_OP_DURABILITY_MODE
     )
+}
+
+/// Take in the replicated op in `msg_buf[..plen]`
+/// (`[command_id][op_code][op_body]`), which `origin` was asked, for
+/// `append_staged_admin`. The status it is refused with, if it is.
+///
+/// A `FREEZE` or `THAW` is refused while another change to the
+/// configuration is in the log uncommitted, as membership changes are: the
+/// WAL remembers the configurations of only so many uncommitted entries
+/// (`wire::CfgTrack`). In strict fallback only `THAW` is let in, the one
+/// that recovers from it.
+fn stage_admin(s: &mut Raft, origin: u8, command_id: u32, plen: usize) -> Option<u8> {
+    let op = &s.msg_buf[4..plen];
+    let op_code = op[0];
+    if s.strict_fallback && op_code != wire::ADMIN_OP_THAW {
+        return Some(wire::ADMIN_STATUS_FALLBACK);
+    }
+    let fences = op_code != wire::ADMIN_OP_DURABILITY_MODE;
+    if s.staged_admin.len != 0
+        || op.len() > ADMIN_OP_LEN
+        || (fences && (s.config_fence > s.commit_index || membership(s).forced()))
+        || (op_code == wire::ADMIN_OP_DURABILITY_MODE
+            && !matches!(
+                op.get(1),
+                Some(&(DUR_STRICT | DUR_GROUP_FSYNC | DUR_RELAXED))
+            ))
+    {
+        return Some(wire::ADMIN_STATUS_REJECTED);
+    }
+    s.staged_admin.op[..op.len()].copy_from_slice(op);
+    s.staged_admin.len = op.len() as u8;
+    s.staged_admin.origin = origin;
+    s.staged_admin.command_id = command_id;
+    None
+}
+
+/// Append the staged admin op, as soon as the gates a leader's other
+/// entries wait behind (`step_leader`) are open; frozen or not, for `THAW`
+/// is such an op. One whose leader stepped down first is answered
+/// `NOT_LEADER`: it is in no log.
+///
+/// # Safety
+///
+/// Caller must hold an exclusive `&mut Raft` and supply a valid
+/// `&SyscallTable` per the module ABI.
+unsafe fn append_staged_admin(s: &mut Raft, sys: &SyscallTable) {
+    let StagedAdmin {
+        len,
+        origin,
+        command_id,
+        op,
+    } = s.staged_admin;
+    if len == 0 {
+        return;
+    }
+    if s.role != ROLE_LEADER {
+        if origin == s.self_id {
+            if !flush_admin_applied(s, sys) {
+                return;
+            }
+            emit_admin_applied(s, sys, command_id, wire::ADMIN_STATUS_NOT_LEADER);
+        } else {
+            answer_admin_forward(s, sys, origin, command_id, wire::ADMIN_STATUS_NOT_LEADER);
+        }
+        s.staged_admin = StagedAdmin::empty();
+        return;
+    }
+    if s.noop_pending
+        || s.awaiting_replay
+        || s.truncate_pending
+        || s.wal_no_space
+        || s.pending_transfer_to != NO_TRANSFER
+        || s.last_log_index.saturating_sub(s.commit_index) >= MAX_UNCOMMITTED_INFLIGHT
+    {
+        return;
+    }
+    let mut body = [0u8; ADMIN_ENTRY_HDR + ADMIN_OP_LEN];
+    body[..8].copy_from_slice(&wire::ADMIN_MAGIC);
+    body[8..ADMIN_ENTRY_HDR]
+        .copy_from_slice(&wire::admin_entry_id(origin, command_id).to_le_bytes());
+    body[ADMIN_ENTRY_HDR..].copy_from_slice(&op);
+    if !append_entry(s, sys, &body[..ADMIN_ENTRY_HDR + len as usize]) {
+        return;
+    }
+    if op[0] != wire::ADMIN_OP_DURABILITY_MODE {
+        s.config_fence = queued_at(s);
+    }
+    s.staged_admin = StagedAdmin::empty();
+    if origin != s.self_id {
+        answer_admin_forward(s, sys, origin, command_id, wire::ADMIN_STATUS_OK);
+    }
+}
+
+/// Answer the replica that forwarded `command_id`.
+///
+/// # Safety
+///
+/// Caller must hold an exclusive `&mut Raft` and supply a valid
+/// `&SyscallTable` per the module ABI.
+unsafe fn answer_admin_forward(
+    s: &mut Raft,
+    sys: &SyscallTable,
+    origin: u8,
+    command_id: u32,
+    status: u8,
+) {
+    let mut resp = [0u8; 5];
+    resp[..4].copy_from_slice(&command_id.to_le_bytes());
+    resp[4] = status;
+    let _ = rpc_send(s, sys, origin, wire::MSG_ADMIN_FORWARD_RESP, &resp);
+}
+
+/// Admin ops only the leader can run — the ones a follower forwards.
+pub(super) fn admin_op_is_leaders(op_code: u8) -> bool {
+    admin_op_replicates(op_code)
+        || matches!(
+            op_code,
+            wire::ADMIN_OP_TRANSFER_LEADER
+                | wire::ADMIN_OP_ADD_VOTER
+                | wire::ADMIN_OP_REMOVE_VOTER
+                | wire::ADMIN_OP_ADD_LEARNER
+                | wire::ADMIN_OP_REMOVE_LEARNER
+        )
 }
 
 /// Forward the admin command in `msg_buf[..plen]`
@@ -185,10 +320,10 @@ pub(super) unsafe fn forward_admin(
         return false;
     };
     let op_len = plen - 4;
-    if op_len > 64 {
+    if op_len > ADMIN_OP_LEN {
         return false;
     }
-    let mut buf = [0u8; wire::ADMIN_FORWARD_HDR + 64];
+    let mut buf = [0u8; wire::ADMIN_FORWARD_HDR + ADMIN_OP_LEN];
     buf[0] = s.self_id;
     buf[1..5].copy_from_slice(&command_id.to_le_bytes());
     buf[5..13].copy_from_slice(&s.current_term.to_le_bytes());
@@ -198,6 +333,7 @@ pub(super) unsafe fn forward_admin(
     }
     s.admin_fwd[i] = ForwardedAdmin {
         command_id,
+        replicated: admin_op_replicates(s.msg_buf[4]),
         deadline_ms: now + ADMIN_FWD_DEADLINE_MS,
         status: 0,
         answered: false,
@@ -206,7 +342,9 @@ pub(super) unsafe fn forward_admin(
 }
 
 /// Announce forwarded admin answers (and expired asks, as NOT_LEADER) on
-/// `admin_applied`, one at a time like every admin status.
+/// `admin_applied`, one at a time like every admin status. A replicated op
+/// is announced here only when it was refused: one in the log is answered
+/// as it applies, and one whose answer was lost may be.
 ///
 /// # Safety
 ///
@@ -219,6 +357,10 @@ pub(super) unsafe fn service_admin_forwards(s: &mut Raft, sys: &SyscallTable, no
             continue;
         }
         if !a.answered && now < a.deadline_ms {
+            continue;
+        }
+        if a.replicated && (!a.answered || a.status == wire::ADMIN_STATUS_OK) {
+            s.admin_fwd[i] = ForwardedAdmin::empty();
             continue;
         }
         if !flush_admin_applied(s, sys) {
@@ -266,12 +408,17 @@ pub(super) unsafe fn handle_admin_forward(s: &mut Raft, sys: &SyscallTable, plen
         let n = pl - 9;
         s.msg_buf.copy_within(9..pl, 0);
         s.msg_buf[..4].copy_from_slice(&cid);
-        apply_admin_op(s, op_code, &s.msg_buf as *const _ as *const u8, n)
+        if admin_op_replicates(op_code) {
+            match stage_admin(s, origin, u32::from_le_bytes(cid), n) {
+                Some(refused) => refused,
+                // Answered once it is in the log.
+                None => return,
+            }
+        } else {
+            apply_admin_op(s, op_code, &s.msg_buf as *const _ as *const u8, n)
+        }
     };
-    let mut resp = [0u8; 5];
-    resp[..4].copy_from_slice(&cid);
-    resp[4] = status;
-    let _ = rpc_send(s, sys, origin, wire::MSG_ADMIN_FORWARD_RESP, &resp);
+    answer_admin_forward(s, sys, origin, u32::from_le_bytes(cid), status);
 }
 
 /// The leader's answer to an admin op this node forwarded.
@@ -582,18 +729,4 @@ pub(super) unsafe fn drive_transfer(s: &mut Raft, sys: &SyscallTable, now: u64) 
         s.transfer_sent = true;
         dev_log(sys, 3, b"[raft] timeout_now tx".as_ptr(), 21);
     }
-}
-
-/// Whether a replicated admin envelope (`ADMIN_MAGIC` + `[command_id]
-/// [op_code]...`) may still reach the log on a frozen or strict-fallback
-/// node. Freeze alone exempts every admin op: freeze gates client
-/// writes, and the THAW that lifts it rides this path. Strict fallback
-/// exempts only the ops that recover from it: THAW, dropping the voter
-/// that cannot be reached, and moving leadership elsewhere.
-pub(super) fn admin_envelope_exempt(op_code: u8, strict_fallback: bool) -> bool {
-    !strict_fallback
-        || matches!(
-            op_code,
-            wire::ADMIN_OP_THAW | wire::ADMIN_OP_REMOVE_VOTER | wire::ADMIN_OP_TRANSFER_LEADER
-        )
 }

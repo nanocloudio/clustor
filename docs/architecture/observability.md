@@ -141,9 +141,9 @@ diagnostic listener (see [../guides/net_http.md](../guides/net_http.md)):
 |---|---|
 | `GET /readyz` | One-byte body (0 or 1); status 200 when ready, 503 otherwise. |
 | `GET /why` | Three-byte body (`wire::WHY_LEN`): format version (`wire::WHY_VERSION` = 2); `timing_pause_reason` (`wire::TIMING_PAUSE_*`), why deterministic time production is paused on this node, 0 when producing; `raft_hold_reason` (`wire::RAFT_HOLD_*`, the highest any partition gives), why raft holds the node not ready, 0 when it does not. `RAFT_HOLD_META` (1) means raft refused to boot on its metadata ([concepts.md](concepts.md)); `RAFT_HOLD_REPAIRING` (2) means recovery lost entries this node may have acknowledged and it is waiting for the leader to repair it ([lifecycle.md](lifecycle.md)). |
-| `GET /status` | The build's surface digest, then one text line per partition: verdict, role, term, indexes, members, follower lag ([net_http.md](../guides/net_http.md)). Rendered when asked. |
+| `GET /status` | The build's surface digest, then one text line per partition: verdict, role, term, indexes, members, follower lag ([net_http.md](../guides/net_http.md)). Rendered when asked. `?from=<id>` starts at that partition. |
 | `POST /propose` | Synchronous write bridge; the response is deferred until apply acknowledges the assigned WAL index. |
-| `POST /admin/<op>` | Staged through rbac to the admin component and answered with the op's outcome (200 / 409 / 421 / 501 / 503, 504 past 5 s; 202 where `admin_applied` is not wired; see [errors.md](errors.md#http-status-behaviour)). Recognised ops (`modules/common/http_admin.rs`): `freeze`, `thaw`, `transfer-leader`, `durability-mode`, `snapshot`. |
+| `POST /admin/<op>` | Staged through rbac to the admin component and answered with the op's outcome (200 / 400 / 404 / 409 / 421 / 501 / 503, 504 past 5 s; 202 where `admin_applied` is not wired; see [errors.md](errors.md#http-status-behaviour)). Recognised ops (`modules/common/http_admin.rs`): `freeze`, `thaw`, `transfer-leader`, `durability-mode`, `snapshot`, the membership ops and the control-plane ops. `?partition=<id>` names the partition. |
 
 The first three are answered from what `consensus` says of each partition it
 hosts: one `MSG_PARTITION_STATE` every 250 ms, from

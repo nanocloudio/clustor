@@ -53,9 +53,11 @@ The first payload byte of an admin response is one of:
 | `ADMIN_STATUS_OK` | 0x00 | The op applied, or — for a controller-routed op — was accepted by the control-plane controller. |
 | `ADMIN_STATUS_DUPLICATE` | 0x01 | Idempotency collapse of a rapid retransmit — a command byte-identical to its immediate predecessor within the in-flight window. |
 | `ADMIN_STATUS_UNSUPPORTED` | 0x80 | The op code is outside the supported set, or it is a controller-routed op (migration, placement, tenant quota, shard map) on a graph with no controller wired or whose controller channel is full. |
-| `ADMIN_STATUS_REJECTED` | 0x81 | The command is malformed or names something it cannot act on: too large to stage in the admin envelope buffer, a short body, a transfer target that is this node or not a current voter, a durability mode outside strict / group_fsync / relaxed, a `FREEZE` or `THAW` while another change to the configuration is uncommitted (send it again), or a membership change the group cannot make (see [lifecycle.md](lifecycle.md#membership-changes-and-joint-consensus)). |
-| `ADMIN_STATUS_NOT_LEADER` | 0x82 | A leader-only op (transfer-leader, membership) on a follower that knows no leader to forward it to, or forwarded to a node that no longer leads the term. |
-| `ADMIN_STATUS_FALLBACK` | 0x83 | A replicated admin op refused on a frozen or strict-fallback leader before reaching the log. Under strict fallback only `THAW`, `REMOVE_VOTER` and `TRANSFER_LEADER` pass; under freeze alone every admin op passes. Retry once the node recovers. |
+| `ADMIN_STATUS_REJECTED` | 0x81 | The command is malformed or names something it cannot act on: too large to stage in the admin envelope buffer, a short body, a transfer target that is this node or not a current voter, a durability mode outside strict / group_fsync / relaxed, a `FREEZE` or `THAW` while another change to the configuration is uncommitted or another replicated op is waiting to be appended (send it again), or a membership change the group cannot make (see [lifecycle.md](lifecycle.md#membership-changes-and-joint-consensus)). |
+| `ADMIN_STATUS_NOT_LEADER` | 0x82 | A leader's op (every one but `SNAPSHOT`) on a follower that knows no leader to forward it to, or forwarded to a node that no longer leads the term. |
+| `ADMIN_STATUS_FALLBACK` | 0x83 | `FREEZE` or `DURABILITY_MODE` refused by a leader in strict fallback, before reaching the log. Every other op passes, and a frozen group takes them all. Retry once the node recovers. |
+| `ADMIN_STATUS_PARTITION_UNNAMED` | 0x84 | The command names no partition, and the node hosts several or has heard from none yet. Nothing was done: name one. |
+| `ADMIN_STATUS_PARTITION_UNKNOWN` | 0x85 | The command names a partition the node does not host, or names one for a control-plane op, which belongs to none. Nothing was done. |
 
 ## WAL continuity rejection (`MSG_WAL_REJECT`)
 
@@ -103,13 +105,16 @@ listener.
   graph wires consensus' `admin_applied` back to operations: 200 `ok`
   (or `duplicate of the previous command`), 409 `rejected`, 501
   `unsupported`, 421 `not leader` (no leader hint: the admin status
-  vocabulary carries none), 503 `refused: frozen or strict fallback`.
+  vocabulary carries none), 503 `refused: strict fallback`, 400 `name a
+  partition: the node hosts several, or has heard from none`, 404 `no such
+  partition for this op`. The partition is named in the query,
+  `?partition=<id>`; any other query is 400 `query takes partition=<id>`.
   An outcome that does not arrive within 5 s (`ADMIN_TIMEOUT_MS`) is
   answered 504 `admin outcome unknown`: the op may still apply. Where
   `admin_applied` is not wired the request is answered 202
   `accepted; outcome not routed back` at admission. 403 `forbidden`
   when authorisation fails, which is the default: HTTP admin evaluates
   as `default_role`, observer unless the graph sets operator; 413 `admin body too large` when the body
-  is past the admin envelope's `ADMIN_BODY_MAX` (1021 bytes), as every size refusal; 503 `admin busy`, before the command is routed,
+  is past the admin envelope's `ADMIN_BODY_MAX` (1019 bytes), as every size refusal; 503 `admin busy`, before the command is routed,
   when all 8 admin exchanges (`ADMIN_INFLIGHT`) are waiting on
   outcomes.

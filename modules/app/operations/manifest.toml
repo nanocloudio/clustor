@@ -59,6 +59,8 @@ name = "admin_applied"
 direction = "input"
 content_type = "OctetStream"
 
+# Pre-authorized commands from the graph's own modules:
+# `MSG_ADMIN_COMMAND [conn_id:u16 LE][partition:u16 LE][op_code][body]`.
 [[ports]]
 name = "admin_requests"
 direction = "input"
@@ -108,8 +110,8 @@ name = "responses"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 8192
-# Envelope (3) + `[conn_id][status]` (2).
-max_record = 5
+# Envelope (3) + `[conn_id][status]` (3).
+max_record = 6
 rate_class_max = "transaction"
 
 [[ports]]
@@ -122,15 +124,19 @@ name = "audit_events"
 direction = "output"
 content_type = "OctetStream"
 
+# Every command for a partition's group, under that partition's envelope:
+# to `consensus.admin_proposals`.
 [[ports]]
 name = "raft_commands"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 8192
-# Envelope (3) + fixed admin command buffer (1024).
-max_record = 1027
+# Partitioned envelope (5) + fixed admin command buffer (1024).
+max_record = 1029
 rate_class_max = "transaction"
 
+# Client data sent as `ADMIN_OP_PROPOSE`. The port names no partition, so
+# only a node that hosts one sends on it.
 [[ports]]
 name = "raft_proposal"
 direction = "output"
@@ -167,7 +173,7 @@ buffer_size = 8192
 max_record = 1027
 rate_class_max = "transaction"
 # Optional tee of admission decisions that passed: the same
-# `MSG_ADMIN_COMMAND` `[conn_id][op_code][body]` bytes delivered to
+# `MSG_ADMIN_COMMAND` `[conn_id][partition][op_code][body]` bytes delivered to
 # the admin component, for consumers that observe or mirror the
 # authorized stream. Best-effort — dropped on backpressure, never
 # gating the in-module delivery. `denied` is its negative counterpart.
@@ -222,5 +228,5 @@ name = "admin_answers"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 4096
-max_record = 5
+max_record = 6
 rate_class_max = "transaction"

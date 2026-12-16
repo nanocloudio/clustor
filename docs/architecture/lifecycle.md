@@ -177,7 +177,7 @@ acknowledged durable; `1` enables group-fsync batching.
 
 <a id="3-monotone-epoch-enforcement"></a>
 Mode changes ride `ADMIN_OP_DURABILITY_MODE`, which is replicated
-through raft as an admin-magic proposal. The log records the request and
+through the partition's log. The log records the request and
 nothing more: the mode a group runs under, and the WAL's `fsync_mode`, are
 module parameters fixed at composition time. There is no durability-mode
 epoch, no mode-conflict RPC, and no io_uring writer-state machinery.
@@ -233,10 +233,10 @@ Its effects while set:
 - Raft takes no client writes. A response-owed (tagged) write is
   refused `CLIENT_REJECT_FALLBACK`; an untagged write, which has no
   answer channel, is dropped and counted separately from freeze-driven
-  drops so operators can tell the two gates apart. A replicated admin
-  op that recovers the node (`THAW`, `REMOVE_VOTER`,
-  `TRANSFER_LEADER`) still reaches the log; any other is refused
-  `ADMIN_STATUS_FALLBACK`.
+  drops so operators can tell the two gates apart. `FREEZE` and
+  `DURABILITY_MODE` are refused `ADMIN_STATUS_FALLBACK`. `THAW`, a
+  leadership transfer and the membership ops are taken: they are how an
+  operator recovers the group.
 
 The flag clears when a fresh control-plane proof returns the cache to
 Fresh or Cached. There are no named fallback sub-states, no demotion
@@ -260,8 +260,8 @@ Two flags modify a node's participation:
   vote requests like any replica; the candidate counts the vote only if
   the configuration it holds names the node.
 - **Frozen** — set by `ADMIN_OP_FREEZE`. Client proposals are dropped;
-  admin-magic envelopes are exempt so the `THAW` that lifts the freeze
-  can itself commit. The freeze is part of the group's configuration,
+  admin ops are still taken, so the `THAW` that lifts the freeze can
+  itself commit. The freeze is part of the group's configuration,
   kept in raft's metadata and in every snapshot, so neither a restart nor
   compaction lifts it. A second `FREEZE` or `THAW` is refused (409) while
   a change to the configuration is still uncommitted.
@@ -281,25 +281,41 @@ commit index alone.
 Admin commands enter through the operations module
 (`modules/app/operations/admin.rs`): HTTP `POST /admin/<op>` is
 admitted by the rbac component and handed to the admin component as
-`[conn_id][op_code][op_body]`. A command byte-identical to its
-immediate predecessor within a 2 s window is collapsed as
-`ADMIN_STATUS_DUPLICATE`; that in-memory retransmit dedup is the only
-idempotency window, and the supported op set is double-apply-safe by
-construction.
+`[conn_id][partition][op_code][op_body]`. A command byte-identical to its
+immediate predecessor, for the same partition, within a 2 s window is
+collapsed as `ADMIN_STATUS_DUPLICATE`; that in-memory retransmit dedup is
+the only idempotency window, and the supported op set is
+double-apply-safe by construction.
+
+A command acts on one partition, because each is its own raft group with
+its own leader, members and log. A node that hosts one partition takes a
+command that names none; a node that hosts several answers it
+`ADMIN_STATUS_PARTITION_UNNAMED`, as does one whose partitions have not
+reported yet, and does nothing. A partition the node does not host is
+`ADMIN_STATUS_PARTITION_UNKNOWN`. The node knows its partitions from
+`consensus.partition_state`, so a graph that leaves that edge out must
+name the partition in every command.
+
+No command covers several partitions: one could take it and the next
+refuse. `clustor <verb> --partition all` sends one to each and reports each
+outcome. Inside a graph, a sender that waits for no answer
+(`ADMIN_CONN_NONE`) may name `ADMIN_PARTITION_ALL`, as `peer_router` does
+to have a new learner added to every group.
 
 Supported ops and their routes:
 
 | Op | Route | Effect |
 |---|---|---|
-| `FREEZE` / `THAW` | Replicated (admin-magic proposal, applied at commit) | Sets / clears the proposal-drop flag on every replica |
-| `DURABILITY_MODE` | Replicated | Records the requested mode in the log and changes nothing (see [Durability modes](#durability-modes)); a byte other than strict / group_fsync / relaxed is `REJECTED` |
-| `TRANSFER_LEADER` | Local-only envelope to consensus | The leader holds new writes, waits until the target has its whole log, then sends it `MSG_TIMEOUT_NOW`; the target campaigns at once, without a pre-vote. The leader leads until the target's term deposes it. If that has not happened within `election_timeout_ms` it gives up and takes writes again, so `OK` means the transfer began: read `/status` to see who leads. The target must be a current voter other than the leader (replica 0 included), at most `catchup_lag_max` entries behind, else `REJECTED`. A follower forwards the op to the leader |
-| `SNAPSHOT` | Local-only; consensus sends `MSG_SNAPSHOT_TRIGGER` on the replicator's `snapshot_request` port | Durability captures this node's snapshot at its WAL high-water, as a rotation does. `OK` means the trigger is owed to durability, not that the snapshot has landed (one already in flight defers it). `UNSUPPORTED` where the graph does not wire `snapshot_request` |
-| `ADD_VOTER` / `REMOVE_VOTER` | Local-only envelope to consensus | Leader-only; queues a `CONFIG_CHANGE_OP_JOINT` entry so the transition itself travels through the log. A promotion must name an existing, caught-up learner, and only one transition may be in flight (see [membership](#membership-changes-and-joint-consensus)) |
-| `ADD_LEARNER` / `REMOVE_LEARNER` | Local-only envelope to consensus | Adds or drops a non-voting replica that receives the log but counts toward no quorum |
+| `FREEZE` / `THAW` | `consensus`, replicated and applied at commit | Sets / clears the proposal-drop flag on every replica. A follower forwards the op to the leader. `OK` means the asked node has applied it |
+| `DURABILITY_MODE` | `consensus`, replicated as above | Records the requested mode in the log and changes nothing (see [Durability modes](#durability-modes)); a byte other than strict / group_fsync / relaxed is `REJECTED` |
+| `TRANSFER_LEADER` | `consensus`, on the leader | The leader holds new writes, waits until the target has its whole log, then sends it `MSG_TIMEOUT_NOW`; the target campaigns at once, without a pre-vote. The leader leads until the target's term deposes it. If that has not happened within `election_timeout_ms` it gives up and takes writes again, so `OK` means the transfer began: read `/status` to see who leads. The target must be a current voter other than the leader (replica 0 included), at most `catchup_lag_max` entries behind, else `REJECTED`. A follower forwards the op to the leader |
+| `SNAPSHOT` | `consensus`, on the asked node; it sends `MSG_SNAPSHOT_TRIGGER` on the replicator's `snapshot_request` port | Durability captures this node's snapshot at its WAL high-water, as a rotation does. `OK` means the trigger is owed to durability, not that the snapshot has landed (one already in flight defers it). `UNSUPPORTED` where the graph does not wire `snapshot_request` |
+| `ADD_VOTER` / `REMOVE_VOTER` | `consensus`, on the leader | A follower forwards the op to the leader, which queues a `CONFIG_CHANGE_OP_JOINT` entry so the transition itself travels through the log. A promotion must name an existing, caught-up learner, and only one transition may be in flight (see [membership](#membership-changes-and-joint-consensus)) |
+| `ADD_LEARNER` / `REMOVE_LEARNER` | `consensus`, on the leader | Adds or drops a non-voting replica that receives the log but counts toward no quorum |
 | Migration / placement / tenant-quota / shard-map ops | Controller envelope on `admin.out_migration` | Handed to the control-plane controller, which owns the durable migration state machine; refused when no controller is wired |
 
-Application replies ride `MSG_ADMIN_APPLIED` back through the admin
+A leader holds one replicated op at a time while it waits to append it,
+and refuses a second (`REJECTED`). Outcomes ride `MSG_ADMIN_APPLIED` back through the admin
 component, which answers the originating connection with
 `MSG_ADMIN_RESPONSE`, or, for an HTTP-origin command, the waiting
 `POST /admin/<op>` exchange (see
@@ -343,8 +359,16 @@ trigger.
 requests a state export (`MSG_APP_SNAPSHOT_REQUEST`) and accumulates
 the body chunks strictly in order; the body's own `(term, index)` is
 authoritative, since the application may have applied past the
-trigger. A silent application is bounded by a capture timeout so a
-wedged consumer costs one rotation's snapshot, not all of them.
+trigger. Each request carries an id that the chunks echo, so the tail of a
+capture given up on is never taken for the next. A silent application is
+bounded by a capture timeout (two seconds without a chunk), so a wedged
+consumer costs one rotation's snapshot, not all of them. Partitions hosted
+together take turns, one capture at a time
+([consumer_facade.md](consumer_facade.md#several-partitions)).
+
+A snapshot without state, in a graph that feeds an application from
+`committed_entries`, trims nothing: the log is then the only copy of that
+application's state.
 
 **Persist.** The snapshot file carries a magic header, `(term, index)`
 metadata, the `dek_epoch`, the body, a body CRC32C, and an end magic —

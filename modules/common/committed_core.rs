@@ -12,16 +12,18 @@
 //!
 //! - [`Next::Apply`]: the next entry. Apply it, then call
 //!   [`CommittedCore::applied`].
-//! - [`Next::Duplicate`]: at or below the cursor (an install already
-//!   covered it). Discard it.
+//! - [`Next::Duplicate`]: at or below the cursor, or part of the image
+//!   being installed. Discard it.
 //! - [`Next::Gap`]: above the next index. **Leave it in the channel.** An
 //!   image whose base covers the gap may still be on its way: once its
 //!   [`Install::Reset`] lands, the same frame reads as `Apply` or
 //!   `Duplicate`. A gap no image ever covers is a stream that lost
 //!   entries, which `committed_entries` does not do under load (a slow
 //!   consumer stalls its producer); count it and surface it.
-//! - [`Next::Hold`]: an install of this partition is under way, or was
-//!   abandoned. Leave the frame; it is judged again after the install.
+//! - [`Next::Hold`]: past the image being installed, or abandoned. Leave
+//!   the frame; it is judged again after the install. The producer sends
+//!   none until that image is acknowledged, so an install keeps no other
+//!   partition's entries waiting behind its own.
 //!
 //! The core never consumes anything. The caller peeks a frame, asks
 //! [`CommittedCore::next`], and discards the frame only once it is
@@ -33,13 +35,19 @@
 //! `done = 1`. [`CommittedCore::install`] turns each into an [`Install`]:
 //! `Begin` (discard state), `Chunk` (feed it), `Reset` (the last chunk: the
 //! cursor is now the image's base) or `Abandoned` (a chunk out of order:
-//! the partition holds until an image starts again). An image of a
+//! the partition holds until an image starts again). The state goes when an
+//! image begins, and the entries it covers are discarded while it is fed. So
+//! if it fails, only an image that covers every entry applied or discarded by
+//! then will do: one that does not is `Abandoned` as well, and, never
+//! acknowledged, makes way for a later one. An image of a
 //! position the partition has already passed is [`Install::Held`] instead,
 //! and changes nothing: a leader's image can arrive after the entries that
 //! follow it, and one that replaced the state would lose every entry
 //! applied since, which the stream does not send twice. Capture requests
 //! share that channel: [`capture_request`] names one, and
-//! [`encode_capture_chunk`] frames the answer. A chunk at offset 0
+//! [`encode_capture_chunk`] frames the answer. Every frame on it, and every
+//! answer, travels in the partitioned envelope, which alone says whose it
+//! is. A chunk at offset 0
 //! starts an image whether or not a reset preceded it, so a sender that
 //! restarts its transfer is not refused for it.
 //!
@@ -52,7 +60,8 @@ use crate::replica_facade::CommittedEntry;
 pub enum Next<'a> {
     /// The partition's next entry: apply it, then [`CommittedCore::applied`].
     Apply(CommittedEntry<'a>),
-    /// At or below the partition's cursor: discard it.
+    /// At or below the partition's cursor, or covered by the image it is
+    /// installing: discard it.
     Duplicate { partition_id: u16, index: u64 },
     /// Past the next index: leave it (see the module docs).
     Gap {
@@ -60,7 +69,7 @@ pub enum Next<'a> {
         expected: u64,
         got: u64,
     },
-    /// The partition is installing an image (or abandoned one): leave it.
+    /// Past the image the partition is installing (or abandoned): leave it.
     Hold { partition_id: u16 },
 }
 
@@ -95,7 +104,8 @@ pub enum Install<'a> {
     /// holds all of it already. Keep the state and acknowledge
     /// `base_index`, as for [`Install::Reset`]; durability waits for it.
     Held { partition_id: u16, base_index: u64 },
-    /// A chunk out of order (or for another image): the install is
+    /// A chunk out of order (or for another image), or an image that lacks
+    /// entries an earlier one that failed cost the state: the install is
     /// dropped and the partition holds until an image starts again.
     Abandoned { partition_id: u16 },
 }
@@ -125,30 +135,34 @@ pub enum CoreError {
 /// A request to capture the state, from the same channel as images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Capture {
-    /// `MSG_APP_SNAPSHOT_REQUEST`: a snapshot of this node's own. The
-    /// answer is `MSG_APP_SNAPSHOT_CHUNK`s.
-    Local,
+    /// `MSG_APP_SNAPSHOT_REQUEST`: a snapshot of this node's own, answered
+    /// with `MSG_APP_SNAPSHOT_CHUNK`s carrying `capture_id`.
+    Local { capture_id: u32 },
     /// `MSG_APP_SNAPSHOT_EXPORT_REQUEST`: a portable copy for a peer's
     /// install, answered with `MSG_APP_SNAPSHOT_EXPORT_CHUNK`s carrying
     /// `xfer_id`.
     Portable { xfer_id: u32 },
 }
 
-/// The capture a snapshot-control frame asks for, if it asks for one.
-/// The request's position is a hint: the answer is labelled with the
-/// position the state machine has applied through, which is
-/// authoritative.
+/// The capture a snapshot-control frame asks for, if it asks for one, of
+/// the partition the frame's envelope names. The answer goes out under the
+/// same partition. The request's position is a hint: the answer is
+/// labelled with the position the state machine has applied that partition
+/// through, which is authoritative.
 pub fn capture_request(msg_type: u8, payload: &[u8]) -> Option<Capture> {
-    match msg_type {
-        crate::wire::MSG_APP_SNAPSHOT_REQUEST => Some(Capture::Local),
-        crate::wire::MSG_APP_SNAPSHOT_EXPORT_REQUEST => {
-            let b = payload.get(16..20)?;
-            Some(Capture::Portable {
-                xfer_id: u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0x00FF_FFFF,
-            })
-        }
-        _ => None,
+    use crate::wire;
+    if msg_type != wire::MSG_APP_SNAPSHOT_REQUEST
+        && msg_type != wire::MSG_APP_SNAPSHOT_EXPORT_REQUEST
+    {
+        return None;
     }
+    let b = payload.get(16..wire::APP_CAPTURE_REQUEST_LEN)?;
+    let id = u32::from_le_bytes([b[0], b[1], b[2], 0]);
+    Some(if msg_type == wire::MSG_APP_SNAPSHOT_REQUEST {
+        Capture::Local { capture_id: id }
+    } else {
+        Capture::Portable { xfer_id: id }
+    })
 }
 
 /// Encode one chunk answering `capture`, labelled `(term, index)` (the
@@ -165,35 +179,27 @@ pub fn encode_capture_chunk(
     body: &[u8],
 ) -> Option<(u8, usize)> {
     use crate::wire;
-    let msg_type = match capture {
-        Capture::Local => wire::MSG_APP_SNAPSHOT_CHUNK,
-        Capture::Portable { .. } => {
+    let (msg_type, id) = match capture {
+        Capture::Local { capture_id } => (wire::MSG_APP_SNAPSHOT_CHUNK, capture_id),
+        Capture::Portable { xfer_id } => {
             if body.len() > wire::XFER_CHUNK_BODY {
                 return None;
             }
-            wire::MSG_APP_SNAPSHOT_EXPORT_CHUNK
+            (wire::MSG_APP_SNAPSHOT_EXPORT_CHUNK, xfer_id)
         }
     };
-    let n = wire::encode_app_snapshot_chunk(buf, term, index, offset, done, body);
-    if n == 0 {
-        return None;
-    }
-    if let Capture::Portable { xfer_id } = capture {
-        buf[25..28].copy_from_slice(&xfer_id.to_le_bytes()[..3]);
-    }
-    Some((msg_type, n))
+    let n = wire::encode_app_snapshot_chunk(buf, term, index, offset, done, id, body);
+    (n != 0).then_some((msg_type, n))
 }
 
-/// `MSG_APP_SNAPSHOT_INSTALLED` payload: `[partition_id:u16][index:u64]`.
-pub const INSTALL_ACK_LEN: usize = 10;
+/// `MSG_APP_SNAPSHOT_INSTALLED` payload: `[index:u64]`.
+pub const INSTALL_ACK_LEN: usize = 8;
 
 /// The acknowledgement a consumer owes durability once an installed
-/// image's state is resident (`MSG_APP_SNAPSHOT_INSTALLED`).
-pub fn encode_install_ack(partition_id: u16, index: u64) -> [u8; INSTALL_ACK_LEN] {
-    let mut b = [0u8; INSTALL_ACK_LEN];
-    b[..2].copy_from_slice(&partition_id.to_le_bytes());
-    b[2..].copy_from_slice(&index.to_le_bytes());
-    b
+/// image's state is resident (`MSG_APP_SNAPSHOT_INSTALLED`), sent under
+/// the partition the image came under.
+pub fn encode_install_ack(index: u64) -> [u8; INSTALL_ACK_LEN] {
+    index.to_le_bytes()
 }
 
 #[derive(Clone, Copy)]
@@ -208,6 +214,10 @@ struct Part {
     image_term: u64,
     image_index: u64,
     next_offset: u64,
+    /// The highest entry the stream will not bring again though the state
+    /// lacks it: applied to a state an image has since replaced, or
+    /// discarded because an image held it. The next image to land must.
+    gone: u64,
 }
 
 impl Part {
@@ -227,6 +237,7 @@ const NO_PART: Part = Part {
     image_term: 0,
     image_index: 0,
     next_offset: 0,
+    gone: 0,
 };
 
 /// Per-partition cursors and installs for up to `P` partitions.
@@ -299,16 +310,24 @@ impl<const P: usize> CommittedCore<P> {
         self.applied
     }
 
-    /// Judge a `MSG_COMMITTED_ENTRY` payload. Changes nothing.
-    pub fn next<'a>(&self, payload: &'a [u8]) -> Result<Next<'a>, CoreError> {
+    /// Judge a `MSG_COMMITTED_ENTRY` payload. No cursor moves; an entry given
+    /// up to an image under way is remembered as gone.
+    pub fn next<'a>(&mut self, payload: &'a [u8]) -> Result<Next<'a>, CoreError> {
         let Some(e) = CommittedEntry::decode(payload) else {
             return Err(CoreError::Malformed { len: payload.len() });
         };
         let pid = e.partition_id;
         let (cursor, term) = match self.find(pid) {
             Some(i) => {
-                let p = &self.parts[i];
+                let p = &mut self.parts[i];
                 if p.installing || p.held {
+                    if e.index <= p.image_index {
+                        p.gone = p.gone.max(e.index);
+                        return Ok(Next::Duplicate {
+                            partition_id: pid,
+                            index: e.index,
+                        });
+                    }
                     return Ok(Next::Hold { partition_id: pid });
                 }
                 (p.cursor, p.term)
@@ -396,6 +415,9 @@ impl<const P: usize> CommittedCore<P> {
                 if self.parts[i].passed(index) {
                     return Ok(None);
                 }
+                if index < self.parts[i].gone {
+                    return Ok(Some(self.abandon(i)));
+                }
                 self.begin(i, term, index);
                 Ok(Some(Install::Begin {
                     partition_id,
@@ -416,6 +438,9 @@ impl<const P: usize> CommittedCore<P> {
                         base_index: index,
                     }));
                 }
+                if index < self.parts[i].gone {
+                    return Ok(Some(self.abandon(i)));
+                }
                 let begins = offset == 0;
                 if begins {
                     self.begin(i, term, index);
@@ -426,9 +451,7 @@ impl<const P: usize> CommittedCore<P> {
                     || p.image_index != index
                     || p.next_offset != offset
                 {
-                    p.installing = false;
-                    p.held = true;
-                    return Ok(Some(Install::Abandoned { partition_id }));
+                    return Ok(Some(self.abandon(i)));
                 }
                 let body = &payload[hdr..];
                 p.next_offset = offset.saturating_add(body.len() as u64);
@@ -457,8 +480,19 @@ impl<const P: usize> CommittedCore<P> {
         }
     }
 
+    fn abandon<'a>(&mut self, i: usize) -> Install<'a> {
+        let p = &mut self.parts[i];
+        p.gone = p.gone.max(p.cursor);
+        p.installing = false;
+        p.held = true;
+        Install::Abandoned {
+            partition_id: p.partition_id,
+        }
+    }
+
     fn begin(&mut self, i: usize, term: u64, index: u64) {
         let p = &mut self.parts[i];
+        p.gone = p.gone.max(p.cursor);
         p.installing = true;
         p.held = false;
         p.image_term = term;

@@ -52,6 +52,7 @@ use election::*;
 use forward::*;
 use log_tail::*;
 pub use meta::*;
+pub use propose::append_entry;
 use propose::*;
 use reads::*;
 
@@ -297,6 +298,35 @@ const NO_TRANSFER: u8 = 0xFF;
 /// answer from, newest first.
 const LED_TERMS: usize = 4;
 
+/// Longest admin op `[op_code][op_body]` a partition takes: the largest is
+/// two bytes.
+const ADMIN_OP_LEN: usize = 64;
+/// An admin entry's bytes before its op code: the magic and the command id.
+const ADMIN_ENTRY_HDR: usize = 12;
+
+/// A replicated admin op this leader has accepted and not yet appended: the
+/// WAL channel was full, or the log too far ahead of its commit.
+#[derive(Clone, Copy)]
+struct StagedAdmin {
+    /// Length of `op`; 0 = none.
+    len: u8,
+    /// The replica that was asked, which is answered.
+    origin: u8,
+    command_id: u32,
+    op: [u8; ADMIN_OP_LEN],
+}
+
+impl StagedAdmin {
+    const fn empty() -> Self {
+        Self {
+            len: 0,
+            origin: 0,
+            command_id: 0,
+            op: [0; ADMIN_OP_LEN],
+        }
+    }
+}
+
 /// Leader-only admin ops a follower may have forwarded to its leader and
 /// not yet heard back about. A full table answers the next one
 /// `ADMIN_STATUS_NOT_LEADER` (retryable) rather than queueing it.
@@ -315,6 +345,9 @@ const CAUGHT_UP_EVERY_MS: u64 = 100;
 struct ForwardedAdmin {
     /// 0 = empty; the operations command id it answers.
     command_id: u32,
+    /// The op replicates: once the leader has it in the log, the answer
+    /// comes from applying it here.
+    replicated: bool,
     deadline_ms: u64,
     /// The status owed on `admin_applied`, once known (`answered`).
     status: u8,
@@ -325,6 +358,7 @@ impl ForwardedAdmin {
     const fn empty() -> Self {
         Self {
             command_id: 0,
+            replicated: false,
             deadline_ms: 0,
             status: 0,
             answered: false,
@@ -738,6 +772,12 @@ pub struct Raft {
     compact_before_pending: u64,
     /// The highest floor asked for while that one waits.
     compact_before_next: u64,
+    /// A state machine is fed committed entries (`committed_entries` is
+    /// wired): the log is trimmed only behind a snapshot that carries its
+    /// state, since nothing else could rebuild it.
+    pub feeds_app: bool,
+    /// Trims refused for that reason.
+    pub trims_refused: u32,
     /// A committed admin op whose `MSG_ADMIN_APPLIED` status the channel
     /// has not taken yet. The op is already applied by the time the ack
     /// is written, so this is not re-applied — it is re-ANNOUNCED, and
@@ -1065,6 +1105,7 @@ pub struct Raft {
     pub fwd_writes_unknown: u32,
     /// Leader-only admin ops forwarded to the leader (follower side).
     admin_fwd: [ForwardedAdmin; ADMIN_FWD_SLOTS],
+    staged_admin: StagedAdmin,
     /// Index of the last config entry this leader queued (0 none).
     config_fence: Index,
     /// Apply's applied index, handed in by the dispatch table before each
@@ -1236,6 +1277,7 @@ pub fn init(s: &mut Raft) {
     s.fwd_writes_refused = 0;
     s.fwd_writes_unknown = 0;
     s.admin_fwd = [ForwardedAdmin::empty(); ADMIN_FWD_SLOTS];
+    s.staged_admin = StagedAdmin::empty();
     s.config_fence = 0;
     s.apply_index_hint = 0;
     s.admin_seam_empty = true;
@@ -1289,6 +1331,8 @@ pub fn init(s: &mut Raft) {
     s.truncate_emit_pending = false;
     s.compact_before_pending = 0;
     s.compact_before_next = 0;
+    s.feeds_app = false;
+    s.trims_refused = 0;
     s.admin_ack_pending = false;
     s.snapshot_owed = false;
     s.snapshot_port_wired = false;
@@ -2254,4 +2298,4 @@ pub fn on_fallback(s: &mut Raft, msg: &[u8], plen: u16) {
 // ── Metrics ─────────────────────────────────────────────────
 
 /// Readings in [`samples`].
-pub const METRICS: usize = 40;
+pub const METRICS: usize = 41;

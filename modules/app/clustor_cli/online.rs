@@ -10,6 +10,12 @@
 //! follows its status: 0 for a 2xx, 1 for any other answer, 3 for no
 //! answer. `admit` and `retire` alternate `/status` with the commands
 //! `steer.rs` picks from it until the goal holds, printing each one taken.
+//!
+//! A command acts on one partition, `--partition <id>`; a node that hosts
+//! one need not be told which. `--partition all` is one command per
+//! partition ([`walk`]): the groups are independent, so one may take it and
+//! the next refuse. Each line of output then says whose it is, the rest are
+//! still asked after one fails, and the exit code is the worst of them.
 
 use super::abi::contracts::exchange::{
     self as x, flag, parse_response, write_request_head, ExchangeId, MetaWriter, Record,
@@ -34,6 +40,56 @@ const ANSWER_MS: u64 = 15_000;
 /// How often `admit` and `retire` read the status, or retry a command the
 /// group would not take yet. Modules report once a second.
 const STEER_MS: u64 = 1_000;
+
+/// What `--partition` says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum On {
+    /// The node's only partition.
+    Only,
+    Id(u16),
+    All,
+    /// None of these.
+    Bad,
+}
+
+impl On {
+    pub fn parse(text: &[u8]) -> Self {
+        match text {
+            b"" | b"only" => Self::Only,
+            b"all" => Self::All,
+            _ => steer::number(text)
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|n| *n < super::wire::ADMIN_PARTITION_ALL)
+                .map_or(Self::Bad, Self::Id),
+        }
+    }
+}
+
+/// Which partition the verb is on, for the verbs that must first learn it.
+#[derive(Clone, Copy)]
+pub struct Walk {
+    /// The partition, once known.
+    at: Option<u16>,
+    /// The next one has this id or a higher one.
+    from: u32,
+    /// Partitions asked so far, and the worst exit code of them.
+    done: u32,
+    worst: i32,
+}
+
+impl Walk {
+    pub const fn new() -> Self {
+        Self {
+            at: None,
+            from: 0,
+            done: 0,
+            worst: EXIT_CLEAN,
+        }
+    }
+}
+
+/// Longest request target: `/admin/remove-learner?partition=65533` is 37.
+const TARGET_MAX: usize = 48;
 
 /// One verb's exchanges with the node, one at a time.
 #[derive(Clone, Copy)]
@@ -116,24 +172,22 @@ enum Got {
     Late,
 }
 
-/// The admin op a verb posts to `/admin/<op>`, or `None` for `status`, and
-/// whether it names a replica.
-fn op_of(command: u8) -> Option<(&'static [u8], bool)> {
+/// The admin op a verb posts, or `None` for `status`.
+fn op_of(command: u8) -> Option<&'static [u8]> {
     Some(match command {
-        super::CMD_SNAPSHOT => (b"/admin/snapshot", false),
-        super::CMD_FREEZE => (b"/admin/freeze", false),
-        super::CMD_THAW => (b"/admin/thaw", false),
-        super::CMD_TRANSFER_LEADER => (b"/admin/transfer-leader", true),
-        super::CMD_ADD_LEARNER => (b"/admin/add-learner", true),
-        super::CMD_REMOVE_LEARNER => (b"/admin/remove-learner", true),
-        super::CMD_ADD_VOTER => (b"/admin/add-voter", true),
-        super::CMD_REMOVE_VOTER => (b"/admin/remove-voter", true),
+        super::CMD_SNAPSHOT => b"/admin/snapshot",
+        super::CMD_FREEZE => b"/admin/freeze",
+        super::CMD_THAW => b"/admin/thaw",
+        super::CMD_TRANSFER_LEADER => b"/admin/transfer-leader",
+        super::CMD_ADD_LEARNER => b"/admin/add-learner",
+        super::CMD_REMOVE_LEARNER => b"/admin/remove-learner",
+        super::CMD_ADD_VOTER => b"/admin/add-voter",
+        super::CMD_REMOVE_VOTER => b"/admin/remove-voter",
         _ => return None,
     })
 }
 
-/// One step of the verb: ask once the client can take the request, then
-/// collect the answer.
+/// One step of the verb.
 ///
 /// # Safety
 /// `sys` is the kernel's syscall table.
@@ -141,13 +195,168 @@ pub unsafe fn step(s: &mut State, sys: &SyscallTable) -> Run {
     let now = dev_millis(sys);
     let requests = SysChan::new(sys, s.request_chan);
     let answers = SysChan::new(sys, s.response_chan);
-    if let Some(goal) = goal_of(s.command) {
-        return drive(s, &requests, &answers, now, goal);
+    run(s, &requests, &answers, now)
+}
+
+fn run(s: &mut State, requests: &impl Chan, answers: &impl Chan, now: u64) -> Run {
+    if s.command == super::CMD_STATUS {
+        return exchange(s, requests, answers, now, None);
+    }
+    match s.on {
+        On::Bad => {
+            s.out_len = append(
+                &mut s.out,
+                0,
+                b"error: --partition takes a partition id, or all\n",
+            );
+            Run::Exit(EXIT_USAGE)
+        }
+        On::All => walk(s, requests, answers, now),
+        On::Id(id) => on_partition(s, requests, answers, now, Some(id)),
+        // The node knows whether it has only one, and says so.
+        On::Only if goal_of(s.command).is_none() => exchange(s, requests, answers, now, None),
+        On::Only => match s.walk.at {
+            Some(at) => on_partition(s, requests, answers, now, Some(at)),
+            None => locate(s, requests, answers, now),
+        },
+    }
+}
+
+/// The verb, on one partition.
+fn on_partition(
+    s: &mut State,
+    requests: &impl Chan,
+    answers: &impl Chan,
+    now: u64,
+    partition: Option<u16>,
+) -> Run {
+    match (goal_of(s.command), partition) {
+        (Some(goal), Some(at)) => drive(s, requests, answers, now, goal, at),
+        _ => exchange(s, requests, answers, now, partition),
+    }
+}
+
+/// `--partition all`: the verb on each partition the node lists, in id order.
+fn walk(s: &mut State, requests: &impl Chan, answers: &impl Chan, now: u64) -> Run {
+    let Some(at) = s.walk.at else {
+        return locate(s, requests, answers, now);
+    };
+    let run = on_partition(s, requests, answers, now, Some(at));
+    if s.out_len > 0 {
+        label(s, at);
+    }
+    let Run::Exit(code) = run else {
+        return run;
+    };
+    s.walk = Walk {
+        from: u32::from(at) + 1,
+        done: s.walk.done + 1,
+        worst: s.walk.worst.max(code),
+        ..Walk::new()
+    };
+    s.drive = Drive::new();
+    next_call(s);
+    Run::More
+}
+
+/// Learn which partition comes next from `/status`: the first it lists with
+/// an id of `walk.from` or more. Where the node's only one is meant, it must
+/// be that.
+fn locate(s: &mut State, requests: &impl Chan, answers: &impl Chan, now: u64) -> Run {
+    if s.walk.from >= u32::from(super::wire::ADMIN_PARTITION_ALL) {
+        return Run::Exit(s.walk.worst);
     }
     if !s.call.asked {
-        return ask(s, &requests, now, s.command, s.replica);
+        return ask(s, requests, now, super::CMD_STATUS, 0, Some(s.walk.from));
     }
-    match collect(s, &answers, now) {
+    let got = collect(s, answers, now);
+    if matches!(got, Got::Pending) {
+        return Run::More;
+    }
+    let Call {
+        status,
+        raised,
+        len,
+        ..
+    } = s.call;
+    next_call(s);
+    if !matches!(got, Got::Answer) || raised || status != 200 {
+        return fail(
+            s,
+            if s.walk.done == 0 {
+                b"error: the node cannot be reached\n"
+            } else {
+                b"error: the node cannot be reached; the partitions after these were not asked\n"
+            },
+        );
+    }
+    let listed = steer::first(&s.out[..len]);
+    let unlisted = steer::unlisted(&s.out[..len]);
+    match listed {
+        Some((_, true)) if s.on == On::Only => {
+            s.out_len = append(
+                &mut s.out,
+                0,
+                b"error: the node hosts several partitions: --partition takes one, or all\n",
+            );
+            Run::Exit(EXIT_USAGE)
+        }
+        Some((at, _)) => {
+            s.walk.at = Some(at);
+            Run::More
+        }
+        None if s.walk.done == 0 => {
+            s.out_len = append(&mut s.out, 0, b"error: no partition has reported yet\n");
+            Run::Exit(EXIT_TAINTED)
+        }
+        None if unlisted => {
+            s.out_len = append(
+                &mut s.out,
+                0,
+                b"error: the node hosts partitions it does not list; those were not asked\n",
+            );
+            Run::Exit(s.walk.worst.max(EXIT_TAINTED))
+        }
+        None => Run::Exit(s.walk.worst),
+    }
+}
+
+/// Ready the next exchange. A late answer to the last one has another id.
+fn next_call(s: &mut State) {
+    s.call = Call {
+        id: s.call.id + 1,
+        ..Call::new()
+    };
+}
+
+/// Say whose each line of the pending output is.
+fn label(s: &mut State, partition: u16) {
+    let len = s.out_len;
+    s.bin[..len].copy_from_slice(&s.out[..len]);
+    let mut p = 0;
+    for line in s.bin[..len].split_inclusive(|&c| c == b'\n') {
+        p = append(&mut s.out, p, b"partition ");
+        p = append_u64(&mut s.out, p, u64::from(partition));
+        p = append(&mut s.out, p, b": ");
+        p = append(&mut s.out, p, line);
+    }
+    s.out_len = p;
+}
+
+/// A verb that is one exchange: ask once the client can take the request,
+/// then collect the answer.
+fn exchange(
+    s: &mut State,
+    requests: &impl Chan,
+    answers: &impl Chan,
+    now: u64,
+    partition: Option<u16>,
+) -> Run {
+    if !s.call.asked {
+        let named = partition.map(u32::from);
+        return ask(s, requests, now, s.command, s.replica, named);
+    }
+    match collect(s, answers, now) {
         Got::Pending => Run::More,
         Got::Answer => finish(s),
         Got::Broken => fail(s, b"error: the node broke off the exchange\n"),
@@ -176,8 +385,15 @@ fn collect(s: &mut State, ch: &impl Chan, now: u64) -> Got {
     Got::Pending
 }
 
-/// One step of `admit` or `retire`.
-fn drive(s: &mut State, requests: &impl Chan, answers: &impl Chan, now: u64, goal: Goal) -> Run {
+/// One step of `admit` or `retire` on partition `at`.
+fn drive(
+    s: &mut State,
+    requests: &impl Chan,
+    answers: &impl Chan,
+    now: u64,
+    goal: Goal,
+    at: u16,
+) -> Run {
     if s.drive.started_ms == 0 {
         s.drive.started_ms = now.max(1);
     }
@@ -198,7 +414,7 @@ fn drive(s: &mut State, requests: &impl Chan, answers: &impl Chan, now: u64, goa
             0 => (super::CMD_STATUS, 0),
             c => (c, s.drive.named),
         };
-        return ask(s, requests, now, command, named);
+        return ask(s, requests, now, command, named, Some(u32::from(at)));
     }
     let got = collect(s, answers, now);
     if matches!(got, Got::Pending) {
@@ -208,13 +424,9 @@ fn drive(s: &mut State, requests: &impl Chan, answers: &impl Chan, now: u64, goa
         status,
         raised,
         len,
-        id,
         ..
     } = s.call;
-    s.call = Call {
-        id: id + 1,
-        ..Call::new()
-    };
+    next_call(s);
     let asked = s.drive.command;
     s.drive.command = 0;
     s.drive.next_ms = now + STEER_MS;
@@ -232,7 +444,7 @@ fn drive(s: &mut State, requests: &impl Chan, answers: &impl Chan, now: u64, goa
         s.drive.acted_ms = now;
         return commanded(s, asked, status, len);
     }
-    let Some(view) = steer::view(&s.framed[..len], 0).filter(|_| status == 200) else {
+    let Some(view) = steer::view(&s.out[..len], at).filter(|_| status == 200) else {
         return Run::More;
     };
     if s.drive.acted_ms != 0 && now.saturating_sub(view.age_ms) <= s.drive.acted_ms {
@@ -278,7 +490,7 @@ fn commanded(s: &mut State, command: u8, status: u16, len: usize) -> Run {
     if status == 200 {
         if s.drive.printed != command {
             s.drive.printed = command;
-            let path = op_of(command).map_or(&b""[..], |(path, _)| path);
+            let path = op_of(command).unwrap_or(b"");
             let name = path.strip_prefix(b"/admin/").unwrap_or(path);
             let mut p = append(&mut s.out, 0, name);
             p = append(&mut s.out, p, b" ");
@@ -292,8 +504,7 @@ fn commanded(s: &mut State, command: u8, status: u16, len: usize) -> Run {
     if matches!(status, 409 | 421 | 503 | 504) {
         return Run::More;
     }
-    let kept = len.min(s.framed.len());
-    let mut p = append(&mut s.out, 0, &s.framed[..kept]);
+    let mut p = len;
     if p > 0 && s.out[p - 1] != b'\n' {
         p = append(&mut s.out, p, b"\n");
     }
@@ -312,7 +523,16 @@ fn settled(s: &mut State, goal: Goal) -> Run {
     Run::Exit(EXIT_CLEAN)
 }
 
-fn ask(s: &mut State, ch: &impl Chan, now: u64, command: u8, replica: u8) -> Run {
+/// Ask `command` of `partition`, or of the node's only one; for a status,
+/// the partitions from that id on.
+fn ask(
+    s: &mut State,
+    ch: &impl Chan,
+    now: u64,
+    command: u8,
+    replica: u8,
+    partition: Option<u32>,
+) -> Run {
     let node = &s.node[..s.node_len];
     if node.is_empty() || !node.iter().all(|c| (0x21..0x7f).contains(c)) {
         s.out_len = append(&mut s.out, 0, b"error: --node takes <host:port>\n");
@@ -321,10 +541,23 @@ fn ask(s: &mut State, ch: &impl Chan, now: u64, command: u8, replica: u8) -> Run
     if s.request_chan < 0 || s.response_chan < 0 {
         return fail(s, b"error: this graph wires no HTTP client\n");
     }
-    let (verb, target, named) = match op_of(command) {
-        Some((path, named)) => (eh::method::POST, path, named),
-        None => (eh::method::GET, &b"/status"[..], false),
+    let (path, query, posts) = match op_of(command) {
+        Some(path) => (path, &b"?partition="[..], true),
+        None => (&b"/status"[..], &b"?from="[..], false),
     };
+    let verb = if posts {
+        eh::method::POST
+    } else {
+        eh::method::GET
+    };
+    let mut target = [0u8; TARGET_MAX];
+    let mut target_len = append(&mut target, 0, path);
+    if let Some(partition) = partition {
+        target_len = append(&mut target, target_len, query);
+        target_len = append_u64(&mut target, target_len, u64::from(partition));
+    }
+    // Sent with every op, though some read no replica: the client declares no
+    // length for a request without a body, and a server refuses such a POST.
     let body = [replica];
     let mut meta = [0u8; x::meta_field_len(4, NODE_MAX)];
     let mut w = MetaWriter::new(&mut meta);
@@ -337,11 +570,11 @@ fn ask(s: &mut State, ch: &impl Chan, now: u64, command: u8, replica: u8) -> Run
         flags: 0,
         op: x::op::CALL,
         verb,
-        target,
+        target: &target[..target_len],
         meta: &meta[..meta_len],
         peer: &[],
         resp_credit: ANSWER_MAX as u32,
-        body: if named { &body } else { &[] },
+        body: if posts { &body } else { &[] },
     };
     let Some(n) = write_request_head::<Http>(&head, &mut s.bin) else {
         return fail(s, b"error: the request does not fit a record\n");
@@ -354,17 +587,10 @@ fn ask(s: &mut State, ch: &impl Chan, now: u64, command: u8, replica: u8) -> Run
 }
 
 /// Take one record of the client's, `n` bytes at the front of `bin`. The
-/// answer gathers in `out`, or in `framed` for the verbs that read it.
+/// answer gathers in `out`, empty while an exchange is under way.
 fn take(s: &mut State, n: usize) -> Got {
-    let read = goal_of(s.command).is_some();
-    let State {
-        bin,
-        call,
-        out,
-        framed,
-        ..
-    } = s;
-    let out: &mut [u8] = if read { framed } else { &mut out[..ANSWER_MAX] };
+    let State { bin, call, out, .. } = s;
+    let out = &mut out[..ANSWER_MAX];
     let id = ExchangeId::from_u64(call.id);
     let Ok(record) = parse_response::<Http>(&bin[..n]) else {
         return Got::Pending;

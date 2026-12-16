@@ -15,9 +15,9 @@ pub(super) fn export_start(s: &mut ModuleState, capture: committed_core::Capture
     // applies being held until it is out. An installer re-applying from
     // the hint would apply the entries between twice.
     s.export_active = true;
-    (s.export_portable, s.export_xfer) = match capture {
+    (s.export_portable, s.export_id) = match capture {
         committed_core::Capture::Portable { xfer_id } => (true, xfer_id),
-        committed_core::Capture::Local => (false, 0),
+        committed_core::Capture::Local { capture_id } => (false, capture_id),
     };
     s.export_crc = collections::Crc32c::new();
     s.export_section = SNAP_SECTION_SR;
@@ -255,6 +255,20 @@ pub(super) fn export_stage(s: &mut ModuleState) {
     }
 }
 
+/// The next snapshot-control frame, `(partition, type, length)`.
+///
+/// # Safety
+/// The module ABI: `sys` is the live syscall table.
+unsafe fn next_ctl(sys: &SyscallTable, chan: i32, buf: &mut [u8]) -> Option<(u16, u8, u16)> {
+    if !wire_channels::readable(sys, chan) {
+        return None;
+    }
+    match wire_channels::read_partitioned(sys, chan, buf) {
+        wire_channels::Read::Frame((pid, mt), n) => Some((pid, mt, n)),
+        _ => None,
+    }
+}
+
 /// Snapshot control (durability's `app_snapshot_ctl`): images to
 /// install (catch-up, or this node's own at boot), fed section by
 /// section with nothing buffered whole, and requests to capture.
@@ -267,12 +281,15 @@ pub(super) unsafe fn take_snapshot_ctl(s: &mut ModuleState, sys: &SyscallTable) 
     let mut worked = false;
     if s.in_snapshot_ctl >= 0 && !s.export_active {
         for _ in 0..4 {
-            let Some((msg_type, plen)) =
-                wire_channels::next_msg(sys, s.in_snapshot_ctl, &mut s.msg_buf)
+            let Some((pid, msg_type, plen)) = next_ctl(sys, s.in_snapshot_ctl, &mut s.msg_buf)
             else {
                 break;
             };
             worked = true;
+            // Another partition's, on a port several directories share.
+            if pid != s.partition_id {
+                continue;
+            }
             let pl = plen as usize;
             if let Some(capture) = committed_core::capture_request(msg_type, &s.msg_buf[..pl]) {
                 if export_start(s, capture) {
@@ -345,10 +362,11 @@ pub(super) unsafe fn take_snapshot_ctl(s: &mut ModuleState, sys: &SyscallTable) 
     // peer install landed only once this names its index.
     if s.ack_owed != 0 && s.out_install_ack >= 0 && wire_channels::writable(sys, s.out_install_ack)
     {
-        let ack = committed_core::encode_install_ack(s.partition_id, s.ack_owed);
-        if wire_channels::channel_write_msg(
+        let ack = committed_core::encode_install_ack(s.ack_owed);
+        if wire_channels::channel_write_partitioned(
             sys,
             s.out_install_ack,
+            s.partition_id,
             wire::MSG_APP_SNAPSHOT_INSTALLED,
             &ack,
         ) > 0
@@ -386,10 +404,12 @@ pub(super) unsafe fn export_image(s: &mut ModuleState, sys: &SyscallTable) -> bo
             let mut out = [0u8; wire::APP_SNAPSHOT_HDR + SNAP_CHUNK];
             let capture = if s.export_portable {
                 committed_core::Capture::Portable {
-                    xfer_id: s.export_xfer,
+                    xfer_id: s.export_id,
                 }
             } else {
-                committed_core::Capture::Local
+                committed_core::Capture::Local {
+                    capture_id: s.export_id,
+                }
             };
             let Some((msg, en)) = committed_core::encode_capture_chunk(
                 &mut out,
@@ -403,7 +423,14 @@ pub(super) unsafe fn export_image(s: &mut ModuleState, sys: &SyscallTable) -> bo
                 s.export_active = false;
                 break;
             };
-            if wire_channels::channel_write_msg(sys, s.out_snapshot_export, msg, &out[..en]) <= 0 {
+            if wire_channels::channel_write_partitioned(
+                sys,
+                s.out_snapshot_export,
+                s.partition_id,
+                msg,
+                &out[..en],
+            ) <= 0
+            {
                 // The channel took nothing; the chunk stays staged.
                 break;
             }

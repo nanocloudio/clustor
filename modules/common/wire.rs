@@ -148,17 +148,19 @@ pub const MSG_READ_INDEX_REQ: u8 = 0x1F;
 /// read retryably. A grant is honoured only while the follower is
 /// still in `term` under the same leader.
 pub const MSG_READ_INDEX_RESP: u8 = 0x26;
-/// A leader-only admin op (`TRANSFER_LEADER`, `ADD_VOTER`,
-/// `REMOVE_VOTER`, `ADD_LEARNER`, `REMOVE_LEARNER`) a follower's
-/// `admin_proposals` received, forwarded to the leader of its term:
-/// `[origin:u8][command_id:u32 LE][term:u64 LE][op_code:u8][op_body]`.
+/// An admin op only the leader can run (leadership transfer, membership,
+/// and the replicated `FREEZE`, `THAW` and `DURABILITY_MODE`) that a
+/// follower's `admin_proposals` received, forwarded to the leader of its
+/// term: `[origin:u8][command_id:u32 LE][term:u64 LE][op_code:u8][op_body]`.
 /// The leader runs it exactly as a local one and answers
 /// `MSG_ADMIN_FORWARD_RESP`; a node that does not lead `term` answers
 /// `ADMIN_STATUS_NOT_LEADER` and runs nothing.
 pub const MSG_ADMIN_FORWARD: u8 = 0x28;
 /// The answer to `MSG_ADMIN_FORWARD`, to the origin:
 /// `[command_id:u32 LE][status:u8]` — the `ADMIN_STATUS_*` the op
-/// returned on the leader, which the origin reports on `admin_applied`.
+/// returned on the leader, which the origin reports on `admin_applied`. For
+/// a replicated op `ADMIN_STATUS_OK` says it is in the leader's log, and the
+/// origin reports the status it has when it applies there.
 pub const MSG_ADMIN_FORWARD_RESP: u8 = 0x34;
 /// `MSG_ADMIN_FORWARD` header before the op code.
 pub const ADMIN_FORWARD_HDR: usize = 13;
@@ -261,7 +263,28 @@ pub fn decode_read_probe_reply(buf: &[u8]) -> Option<(u64, u64, bool)> {
 // Client
 pub const MSG_CLIENT_PROPOSAL: u8 = 0x10;
 pub const MSG_CLIENT_RESPONSE: u8 = 0x11;
+/// An admin command. On the wire a client sends
+/// `[partition:u16 LE][op_code:u8][op_body...]`; the gateway, and a module
+/// writing `operations.admin_requests`, put the `[conn_id:u16 LE]` the
+/// answer comes back on before it ([`ADMIN_COMMAND_HDR`]).
+///
+/// `partition` is the hosted partition the op acts on, or
+/// [`ADMIN_PARTITION_UNNAMED`]. The ops that belong to no partition
+/// (migration, placement, tenant quota, shard map) are sent unnamed.
+/// `consensus.admin_proposals` takes a different payload under this type:
+/// `[command_id:u32 LE][op_code:u8][op_body...]`, the partition in its
+/// envelope.
 pub const MSG_ADMIN_COMMAND: u8 = 0x12;
+/// `[conn_id:u16 LE]`, partition, op code: the least a command is.
+pub const ADMIN_COMMAND_HDR: usize = 5;
+/// No partition named. It stands for the only partition of a node that
+/// hosts one; a node that hosts several refuses the command.
+pub const ADMIN_PARTITION_UNNAMED: u16 = 0xFFFF;
+/// Every partition the node hosts, each sent its own command. Only for a
+/// command nobody waits on ([`ADMIN_CONN_NONE`]): it has no single outcome.
+pub const ADMIN_PARTITION_ALL: u16 = 0xFFFE;
+/// The conn id of a command whose answer nobody waits for.
+pub const ADMIN_CONN_NONE: u16 = 0xFFFF;
 pub const MSG_ADMIN_RESPONSE: u8 = 0x13;
 /// Structured client rejection on the wire (after gateway stamps
 /// `conn_id`). Wire payload (12 bytes):
@@ -304,17 +327,23 @@ pub const ADMIN_STATUS_DUPLICATE: u8 = 0x01;
 pub const ADMIN_STATUS_UNSUPPORTED: u8 = 0x80;
 pub const ADMIN_STATUS_REJECTED: u8 = 0x81;
 pub const ADMIN_STATUS_NOT_LEADER: u8 = 0x82;
-/// The node is frozen or in strict fallback and the op is not one that
-/// recovers from it (`THAW`, `REMOVE_VOTER`, `TRANSFER_LEADER`). Refused
-/// before it reached the log; retry once the node recovers.
+/// The leader is in strict fallback and the op is `FREEZE` or
+/// `DURABILITY_MODE`. Refused before it reached the log; retry once the node
+/// recovers.
 pub const ADMIN_STATUS_FALLBACK: u8 = 0x83;
+/// The command named no partition, and the node hosts several or does not
+/// know yet which it hosts. Nothing was done.
+pub const ADMIN_STATUS_PARTITION_UNNAMED: u8 = 0x84;
+/// The command named a partition this node does not host, or one for an op
+/// that belongs to none. Nothing was done.
+pub const ADMIN_STATUS_PARTITION_UNKNOWN: u8 = 0x85;
 
-/// Admin op codes (first body byte of an admin command). FREEZE / THAW /
-/// DURABILITY_MODE replicate through the log; TRANSFER_LEADER / SNAPSHOT
-/// and the membership ops reach `consensus` directly, which turns a
-/// membership change into the `CONFIG_CHANGE` entry that carries the
-/// joint-consensus transition. The migration, placement, tenant-quota and
-/// shard-map ops go to the control-plane controller instead.
+/// Admin op codes (first body byte of an admin command). FREEZE, THAW and
+/// DURABILITY_MODE replicate through the partition's log, which
+/// `consensus` writes them to; TRANSFER_LEADER and SNAPSHOT act where they
+/// land, and a membership change becomes the `CONFIG_CHANGE` entry that
+/// carries the joint-consensus transition. The migration, placement,
+/// tenant-quota and shard-map ops go to the control-plane controller.
 pub const ADMIN_OP_FREEZE: u8 = 0x01;
 pub const ADMIN_OP_THAW: u8 = 0x02;
 pub const ADMIN_OP_TRANSFER_LEADER: u8 = 0x03;
@@ -437,6 +466,23 @@ pub const MIGRATE_BEGIN_BODY_LEN: usize = 8 + 2 + 2 + 2 + 4;
 /// application entries nothing: only clustor's own admin/config
 /// entries carry a magic.
 pub const ADMIN_MAGIC: [u8; 8] = [0xAD, 0x4D, 0x4E, 0x21, 0x9E, 0x1F, 0x5C, 0xA7];
+
+/// An admin entry's `command_id` carries the replica that was asked in its
+/// top byte, so only that replica answers when the entry applies. An id
+/// `operations` gives out stays below this.
+pub const ADMIN_COMMAND_IDS: u32 = 1 << 24;
+
+/// The id in the log of `command_id`, asked of `replica`.
+#[inline]
+pub const fn admin_entry_id(replica: u8, command_id: u32) -> u32 {
+    (replica as u32) << 24 | command_id & (ADMIN_COMMAND_IDS - 1)
+}
+
+/// The replica that was asked, and its own `command_id`.
+#[inline]
+pub const fn split_admin_entry_id(id: u32) -> (u8, u32) {
+    ((id >> 24) as u8, id & (ADMIN_COMMAND_IDS - 1))
+}
 
 /// True when `buf` begins with [`ADMIN_MAGIC`].
 #[inline]
@@ -1200,14 +1246,22 @@ pub fn encode_peer_identity(
 /// `durability` (export path) or from `durability` to the
 /// downstream consumer (install path). Payload (28+ bytes):
 /// `[term:u64 LE][last_included_index:u64 LE][offset:u64 LE]
-///  [done:u8][reserved:u8;3][body...]`. The body is opaque — only
-/// the producing consumer knows how to interpret it.
+///  [done:u8][stream_id:u24 LE][body...]`. The body is opaque — only
+/// the producing consumer knows how to interpret it. On the export path
+/// `stream_id` echoes the request's `capture_id`; on the install path it
+/// is 0.
+///
+/// Every frame between `durability` and a consumer (`MSG_APP_SNAPSHOT_*`,
+/// both directions) travels in the 5-byte partitioned envelope, whatever
+/// the number of partitions, and the envelope alone names the partition.
 pub const MSG_APP_SNAPSHOT_CHUNK: u8 = 0x57;
 /// Snapshot-export trigger from `durability` to a downstream
-/// consumer. Payload (16 bytes):
-/// `[term:u64 LE][last_included_index:u64 LE]`. The consumer
+/// consumer. Payload (20 bytes):
+/// `[term:u64 LE][last_included_index:u64 LE][capture_id:u32 LE]`, the id
+/// 24 bits wide. The consumer
 /// responds by emitting one or more `MSG_APP_SNAPSHOT_CHUNK` messages
-/// back on its `snapshot_export_out` port, terminated by `done = 1`.
+/// back on its `snapshot_export` port, each carrying the id, the last with
+/// `done = 1`. A chunk under any other id is a capture given up on.
 pub const MSG_APP_SNAPSHOT_REQUEST: u8 = 0x58;
 /// "Discard current state, replay from incoming chunks" signal from
 /// `durability` to a downstream consumer after `MSG_APP_SNAPSHOT_CHUNK`
@@ -1233,7 +1287,7 @@ pub const MSG_APP_SNAPSHOT_DURABLE: u8 = 0x5B;
 
 /// app → durability: an install of a PORTABLE body completed and the state
 /// is resident (lattice-defined; mirrored, not renumbered). Payload:
-/// `[partition_id:u16 LE][applied_index:u64 LE]`. A follower's durability
+/// `[applied_index:u64 LE]`. A follower's durability
 /// tells raft a peer install landed only once this names its index.
 pub const MSG_APP_SNAPSHOT_INSTALLED: u8 = 0x5C;
 
@@ -1245,14 +1299,21 @@ pub const MSG_APP_SNAPSHOT_INSTALLED: u8 = 0x5C;
 pub const MSG_APP_SNAPSHOT_EXPORT_REQUEST: u8 = 0x5D;
 
 /// app → durability: one chunk of a portable export — the
-/// `APP_SNAPSHOT_HDR` header (`[term][index][offset][done]`, the reserved
-/// bytes carrying the request's `xfer_id`, low 24 bits) then at most
+/// `APP_SNAPSHOT_HDR` header (`[term][index][offset][done][stream_id]`, the
+/// id being the request's `xfer_id`, low 24 bits) then at most
 /// `XFER_CHUNK_BODY` bytes. `(term, index)` labels the copy: the position
 /// the app had applied when it began, committed by construction.
 pub const MSG_APP_SNAPSHOT_EXPORT_CHUNK: u8 = 0x5E;
 
 /// `MSG_APP_SNAPSHOT_CHUNK` fixed header size (28 bytes); body follows.
 pub const APP_SNAPSHOT_HDR: usize = 28;
+/// The most body one chunk of a local capture or of an image carries. A
+/// consumer is sent images in pieces this long, whatever length it
+/// exported them in.
+pub const APP_SNAPSHOT_CHUNK_BODY: usize = 4096;
+/// The longest payload on the app snapshot ports: what a consumer's
+/// receive buffer holds.
+pub const APP_SNAPSHOT_FRAME_MAX: usize = APP_SNAPSHOT_HDR + APP_SNAPSHOT_CHUNK_BODY;
 
 #[inline]
 pub fn encode_app_snapshot_chunk(
@@ -1261,6 +1322,7 @@ pub fn encode_app_snapshot_chunk(
     last_included_index: u64,
     offset: u64,
     done: bool,
+    stream_id: u32,
     body: &[u8],
 ) -> usize {
     let total = APP_SNAPSHOT_HDR + body.len();
@@ -1272,9 +1334,7 @@ pub fn encode_app_snapshot_chunk(
         .u64(last_included_index)
         .u64(offset)
         .u8(done as u8)
-        .u8(0)
-        .u8(0)
-        .u8(0);
+        .bytes(&stream_id.to_le_bytes()[..3]);
     if !body.is_empty() {
         buf[APP_SNAPSHOT_HDR..total].copy_from_slice(body);
     }
@@ -1289,6 +1349,31 @@ pub fn decode_app_snapshot_chunk(buf: &[u8]) -> Option<(u64, u64, u64, bool, usi
     let offset = r.u64();
     let done = r.bool();
     Some((term, idx, offset, done, APP_SNAPSHOT_HDR))
+}
+
+/// The capture or transfer an export-path chunk answers: the id its
+/// request carried, 24 bits.
+#[inline]
+pub fn app_snapshot_stream_id(buf: &[u8]) -> Option<u32> {
+    let b = buf.get(25..APP_SNAPSHOT_HDR)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], 0]))
+}
+
+/// `MSG_APP_SNAPSHOT_REQUEST` and `MSG_APP_SNAPSHOT_EXPORT_REQUEST`
+/// payload: `[term:u64 LE][index:u64 LE][stream_id:u32 LE]`.
+pub const APP_CAPTURE_REQUEST_LEN: usize = 20;
+
+#[inline]
+pub fn encode_app_capture_request(
+    term: u64,
+    index: u64,
+    stream_id: u32,
+) -> [u8; APP_CAPTURE_REQUEST_LEN] {
+    let mut b = [0u8; APP_CAPTURE_REQUEST_LEN];
+    b[..8].copy_from_slice(&term.to_le_bytes());
+    b[8..16].copy_from_slice(&index.to_le_bytes());
+    b[16..].copy_from_slice(&stream_id.to_le_bytes());
+    b
 }
 
 /// `[term:u64][last_included_index:u64][last_included_term:u64]

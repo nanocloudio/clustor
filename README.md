@@ -109,8 +109,11 @@ fluxor exec clustor -- remove-voter 1 --node 10.0.0.1:18180    # retire replica 
 fluxor exec clustor -- transfer-leader 2 --node 10.0.0.1:18180 # also: remove-learner, snapshot, freeze, thaw
 ```
 
-Membership commands go to the leader, which `status` names. The node must
-grant HTTP admin (`default_role`,
+Any node takes a command and passes it to the leader where it is the
+leader's. On a node that hosts several partitions, `--partition <id>` says
+which one a command is for, and `--partition all` sends it to each in turn
+([operating.md](docs/guides/operating.md#nodes-with-several-partitions)).
+The node must grant HTTP admin (`default_role`,
 [net_http.md](docs/guides/net_http.md#endpoints-and-method-handling)).
 
 The verbs are declared in the applet's `workload.toml`, and fluxor parses
@@ -200,7 +203,7 @@ snapshot capture, export and install. The normative contract is
 | `durability` (snapshot) | Manifest handling, chunked install/export, follower catch-up: working. |
 | `admission` | Fresh→Cached→Stale proof ladder, strict-fallback transitions, read permits: working. |
 | `operations` (admin) | `FREEZE`, `THAW`, `TRANSFER_LEADER`, `DURABILITY_MODE` and `SNAPSHOT_TRIGGER` route through. `ADD/REMOVE_VOTER` and `ADD/REMOVE_LEARNER` run joint consensus with union quorum enforced during the joint phase. See [`docs/architecture/lifecycle.md`](docs/architecture/lifecycle.md#membership-changes-and-joint-consensus). |
-| `partition_router` | FNV-1a partition routing; 2-partition graphs working. N-partition and per-partition admin are in flight. |
+| `partition_router` | FNV-1a partition routing; 2-partition graphs working. Every admin command names its partition. |
 | `control_plane` | Emits a synthetic proof on a fixed schedule; a production control-plane feed is the next milestone. |
 | Telemetry | Every module reports on the fluxor telemetry ring, read with `fluxor-collect`; `/readyz`, `/why` and `/status` served per node by `operations`. |
 

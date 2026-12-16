@@ -25,7 +25,7 @@ pub(super) unsafe fn restore_begin(
     s.rs_reset_sent = false;
     s.rs_last_done = false;
     s.rs_held = 0;
-    s.rs_ticks = 0;
+    s.rs_wait_ms = 0;
     s.rs_file = -1;
     s.rs_seeked = false;
     s.rs_got = 0;
@@ -53,8 +53,7 @@ pub(super) unsafe fn restore_close(s: &mut Snapshot, sys: &SyscallTable) {
 /// wait for it. Leaves `rs_phase` at `RS_DONE` or `RS_FAILED` when over.
 pub(super) unsafe fn restore_step(s: &mut Snapshot, sys: &SyscallTable) {
     if s.rs_phase == RS_AWAIT_ACK {
-        s.rs_ticks = s.rs_ticks.saturating_add(1);
-        if s.rs_ticks > RS_ACK_TICKS {
+        if dev_millis(sys).saturating_sub(s.rs_wait_ms) > RS_ACK_MS {
             s.rs_phase = RS_FAILED;
         }
         return;
@@ -70,9 +69,7 @@ pub(super) unsafe fn restore_step(s: &mut Snapshot, sys: &SyscallTable) {
         let mut hdr = [0u8; 16];
         hdr[..8].copy_from_slice(&s.rs_term.to_le_bytes());
         hdr[8..].copy_from_slice(&s.rs_index.to_le_bytes());
-        if wire_channels::channel_write_msg(sys, s.out_app_ctl, wire::MSG_APP_SNAPSHOT_RESET, &hdr)
-            <= 0
-        {
+        if write_app_ctl(s, sys, wire::MSG_APP_SNAPSHOT_RESET, &hdr) <= 0 {
             return;
         }
         s.rs_reset_sent = true;
@@ -96,22 +93,13 @@ pub(super) unsafe fn restore_step(s: &mut Snapshot, sys: &SyscallTable) {
     for _ in 0..8 {
         if s.rs_held > 0 {
             let n = s.rs_held as usize;
-            let w = if s.rs_held_sealed {
+            let chunk = if s.rs_held_sealed {
                 let start = sealed::SNAP_HDR_LEN - wire::APP_SNAPSHOT_HDR;
-                wire_channels::channel_write_msg(
-                    sys,
-                    s.out_app_ctl,
-                    wire::MSG_APP_SNAPSHOT_CHUNK,
-                    &s.seal_buf[start..start + n],
-                )
+                &s.seal_buf[start..start + n]
             } else {
-                wire_channels::channel_write_msg(
-                    sys,
-                    s.out_app_ctl,
-                    wire::MSG_APP_SNAPSHOT_CHUNK,
-                    &s.rs_buf[..n],
-                )
+                &s.rs_buf[..n]
             };
+            let w = write_app_ctl(s, sys, wire::MSG_APP_SNAPSHOT_CHUNK, chunk);
             if w <= 0 {
                 return; // the channel is full: the same chunk next step
             }
@@ -123,7 +111,7 @@ pub(super) unsafe fn restore_step(s: &mut Snapshot, sys: &SyscallTable) {
                 } else {
                     RS_DONE
                 };
-                s.rs_ticks = 0;
+                s.rs_wait_ms = dev_millis(sys);
                 return;
             }
         }

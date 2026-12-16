@@ -2,22 +2,25 @@
 //! state machine on a Clustor replica group with
 //! `modules/common/committed_core.rs`.
 //!
-//! What it does:
+//! One instance serves every partition the group hosts: state, cursor,
+//! captures and installs are kept per partition, and each snapshot frame
+//! is for the partition its envelope names. What it does:
 //!
 //! - Applies each `MSG_COMMITTED_ENTRY` from `consensus.committed_entries`
 //!   in index order. Each frame is peeked, judged by the core and
 //!   discarded only once applied (or a duplicate), so a frame the
 //!   state machine has not taken stays in the channel: no retain buffer.
-//! - Keeps a xor-accumulator over every committed body: deterministic,
-//!   so every replica reaches the same value at the same index.
+//! - Keeps, per partition, a xor-accumulator over every committed body:
+//!   deterministic, so every replica reaches the same value at the same
+//!   index.
 //! - Installs images durability sends on `snapshot_ctl` (a follower's
 //!   catch-up, or the node's own snapshot at boot) through the core,
 //!   which owns the cursor jump, and acknowledges each on `install_ack`.
 //! - Answers durability's capture requests on `snapshot_export` with its
 //!   state, stamped with its own applied position (authoritative: the
 //!   request's position is a hint).
-//! - Logs `[example] acc=<hex8> idx=<n>` each second, which the e2e
-//!   compares across replicas, and emits a heartbeat metric.
+//! - Logs `[example] p=<n> acc=<hex8> idx=<n>` for each partition each
+//!   second, which the e2e compares across replicas.
 //!
 //! Wire shape:
 //!
@@ -60,20 +63,39 @@ use wire_channels::Read;
 // The facade's command limit is the WAL's entry body limit by definition.
 const _: () = assert!(replica_facade::MAX_COMMAND_BYTES == wal_frame::MAX_ENTRY_BODY);
 
-/// The partition this example follows. Its graphs host one, and the
-/// image stream it installs from names none, so an image is this
-/// partition's.
-const PARTITION: u16 = 0;
+/// The most partitions one instance serves: as many as one `consensus`
+/// and `durability` pair hosts.
+const MAX_PARTITIONS: usize = 64;
 
 const HEARTBEAT_INTERVAL_MS: u64 = 1000;
 /// Entries applied per step at most.
 const APPLY_PER_STEP: usize = 16;
-/// Frame staging: the larger of a committed entry (`MAX_ENTRY_LEN` plus
-/// its 18-byte header) and an image chunk (durability's
-/// `app_snapshot_ctl` `max_record`, 4124).
-const SCRATCH_BUF_BYTES: usize = 4128;
+/// Frame staging: the longer of a committed entry and an image chunk.
+const SCRATCH_BUF_BYTES: usize = wire::APP_SNAPSHOT_FRAME_MAX;
 const _: () =
     assert!(SCRATCH_BUF_BYTES >= replica_facade::COMMITTED_ENTRY_HDR + wal_frame::MAX_ENTRY_LEN);
+
+/// One partition's state, and what it owes durability.
+#[derive(Clone, Copy)]
+struct Part {
+    partition_id: u16,
+    /// The state: a xor over every applied body. Same entries, same
+    /// value, on every replica.
+    accumulator: u32,
+    /// An installed image's index whose acknowledgement is still owed
+    /// (0: none).
+    ack_owed: u64,
+    /// A capture request not yet answered (its channel was full, or an
+    /// image was half-fed).
+    export_owed: Option<Capture>,
+}
+
+const NO_PART: Part = Part {
+    partition_id: 0,
+    accumulator: 0,
+    ack_owed: 0,
+    export_owed: None,
+};
 
 #[repr(C)]
 struct ModuleState {
@@ -84,16 +106,11 @@ struct ModuleState {
     out_install_ack: i32,     // out[1]: MSG_APP_SNAPSHOT_INSTALLED
 
     /// Cursors and installs: what each frame is to this state machine.
-    core: CommittedCore,
+    core: CommittedCore<MAX_PARTITIONS>,
 
-    /// The state: a xor over every applied body. Same entries, same
-    /// value, on every replica.
-    accumulator: u32,
-    /// An installed image's index whose acknowledgement is still owed.
-    ack_owed: u64,
-    /// A capture request not yet answered (its channel was full, or an
-    /// image was half-fed).
-    export_owed: Option<Capture>,
+    /// The partitions seen so far, `parts[..used]`.
+    parts: [Part; MAX_PARTITIONS],
+    used: usize,
 
     applied_count: u32,
     /// Steps a gap held the stream (an image may still close it).
@@ -138,9 +155,8 @@ pub extern "C" fn module_new(
         s.out_snapshot_export = out_chan;
         s.out_install_ack = dev_channel_port(sys, 1, 1);
         s.core = CommittedCore::new();
-        s.accumulator = 0;
-        s.ack_owed = 0;
-        s.export_owed = None;
+        s.parts = [NO_PART; MAX_PARTITIONS];
+        s.used = 0;
         s.applied_count = 0;
         s.gap_steps = 0;
         s.installs = 0;
@@ -149,6 +165,25 @@ pub extern "C" fn module_new(
         dev_log(sys, 3, b"[example] init".as_ptr(), 14);
         0
     }
+}
+
+/// The state of `partition_id`, made empty on first sight. `None` past
+/// `MAX_PARTITIONS`.
+fn part(s: &mut ModuleState, partition_id: u16) -> Option<usize> {
+    if let Some(i) = s.parts[..s.used]
+        .iter()
+        .position(|p| p.partition_id == partition_id)
+    {
+        return Some(i);
+    }
+    let i = s.used;
+    let slot = s.parts.get_mut(i)?;
+    *slot = Part {
+        partition_id,
+        ..NO_PART
+    };
+    s.used += 1;
+    Some(i)
 }
 
 /// Fold `bytes` into the accumulator.
@@ -173,21 +208,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // 1) Images and capture requests first: an image that closes a
         //    gap lets the held entry apply in this same step.
         worked |= drain_snapshot_ctl(s, sys);
-        if let Some(capture) = s.export_owed {
-            export(s, sys, capture);
-        }
-        if s.ack_owed != 0 && s.out_install_ack >= 0 {
-            let ack = committed_core::encode_install_ack(PARTITION, s.ack_owed);
-            if wire_channels::channel_write_msg(
-                sys,
-                s.out_install_ack,
-                wire::MSG_APP_SNAPSHOT_INSTALLED,
-                &ack,
-            ) > 0
-            {
-                s.ack_owed = 0;
-            }
-        }
+        answer(s, sys);
 
         // 2) Committed entries: peek, judge, apply, then take the frame.
         for _ in 0..APPLY_PER_STEP {
@@ -203,16 +224,19 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 s.core.next(&s.msg_buf[..plen as usize])
             } else {
                 Ok(Next::Duplicate {
-                    partition_id: PARTITION,
+                    partition_id: 0,
                     index: 0,
                 })
             };
             match judged {
                 Ok(Next::Apply(entry)) => {
-                    let mut acc = s.accumulator;
-                    fold(&mut acc, entry.command);
-                    s.accumulator = acc;
+                    let pid = entry.partition_id;
+                    let mut bits = 0;
+                    fold(&mut bits, entry.command);
                     let _ = s.core.applied(&entry);
+                    if let Some(i) = part(s, pid) {
+                        s.parts[i].accumulator ^= bits;
+                    }
                     s.applied_count = s.applied_count.saturating_add(1);
                 }
                 Ok(Next::Duplicate { .. }) => {}
@@ -250,31 +274,39 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 unsafe fn drain_snapshot_ctl(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     let mut worked = false;
     for _ in 0..4 {
-        // The state must not change under an owed capture, so images
-        // wait for it, unless one is half-fed: the capture waits for
-        // that instead (`export`), and the image must be let finish.
-        if s.export_owed.is_some() && !s.core.holding(PARTITION) {
+        // A partition's state must not change under a capture it owes, so
+        // the next frame waits for that, unless its image is half-fed: the
+        // capture waits for that instead (`answer`), and the image must be
+        // let finish.
+        answer(s, sys);
+        if s.parts[..s.used]
+            .iter()
+            .any(|p| p.export_owed.is_some() && !s.core.holding(p.partition_id))
+        {
             break;
         }
-        let Some((msg_type, plen)) =
-            wire_channels::next_msg(sys, s.in_snapshot_ctl, &mut s.msg_buf)
-        else {
+        if !wire_channels::readable(sys, s.in_snapshot_ctl) {
             break;
-        };
+        }
+        let (pid, msg_type, plen) =
+            match wire_channels::read_partitioned(sys, s.in_snapshot_ctl, &mut s.msg_buf) {
+                Read::Frame((pid, mt), n) => (pid, mt, n as usize),
+                Read::Empty => break,
+                Read::Oversize(_) => continue,
+            };
         worked = true;
-        if let Some(capture) =
-            committed_core::capture_request(msg_type, &s.msg_buf[..plen as usize])
-        {
-            s.export_owed = Some(capture);
+        let Some(i) = part(s, pid) else {
+            dev_log(sys, 1, b"[example] too many partitions".as_ptr(), 29);
+            continue;
+        };
+        if let Some(capture) = committed_core::capture_request(msg_type, &s.msg_buf[..plen]) {
+            s.parts[i].export_owed = Some(capture);
             continue;
         }
-        match s
-            .core
-            .install(PARTITION, msg_type, &s.msg_buf[..plen as usize])
-        {
-            Ok(Some(Install::Begin { .. })) => s.accumulator = 0,
+        match s.core.install(pid, msg_type, &s.msg_buf[..plen]) {
+            Ok(Some(Install::Begin { .. })) => s.parts[i].accumulator = 0,
             // The image is the accumulator, 4 bytes LE, in one chunk
-            // (`export`): a chunk short of the end is no image of ours.
+            // (`answer`): a chunk short of the end is no image of ours.
             Ok(Some(Install::Chunk { .. })) => {
                 dev_log(sys, 1, b"[example] bad image".as_ptr(), 19);
             }
@@ -285,12 +317,15 @@ unsafe fn drain_snapshot_ctl(s: &mut ModuleState, sys: &SyscallTable) -> bool {
                     dev_log(sys, 1, b"[example] bad image".as_ptr(), 19);
                     continue;
                 };
-                s.accumulator = u32::from_le_bytes(acc);
-                s.ack_owed = base_index;
+                s.parts[i].accumulator = u32::from_le_bytes(acc);
+                s.parts[i].ack_owed = base_index;
                 s.installs = s.installs.saturating_add(1);
-                dev_log(sys, 3, b"[example] installed".as_ptr(), 19);
+                let mut line = [0u8; 32];
+                let mut n = put(&mut line, 0, b"[example] installed p=");
+                n = put_decimal(&mut line, n, u64::from(pid));
+                dev_log(sys, 3, line.as_ptr(), n);
             }
-            Ok(Some(Install::Held { base_index, .. })) => s.ack_owed = base_index,
+            Ok(Some(Install::Held { base_index, .. })) => s.parts[i].ack_owed = base_index,
             Ok(Some(Install::Abandoned { .. })) => {
                 dev_log(sys, 2, b"[example] install abandoned".as_ptr(), 27);
             }
@@ -301,43 +336,81 @@ unsafe fn drain_snapshot_ctl(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     worked
 }
 
-/// Answer a capture request: the whole state in one chunk, labelled
-/// with this replica's applied position.
+/// Send what each partition owes durability: a capture, the whole state in
+/// one chunk labelled with that partition's applied position, and an
+/// installed image's acknowledgement. What does not fit stays owed.
 ///
 /// # Safety
 /// `sys` must reach live kernel routines.
-unsafe fn export(s: &mut ModuleState, sys: &SyscallTable, capture: Capture) {
-    if s.out_snapshot_export < 0 {
-        s.export_owed = None;
-        return;
-    }
-    // An image half-fed is no state to capture.
-    if s.core.holding(PARTITION) {
-        return;
-    }
-    let body = s.accumulator.to_le_bytes();
-    let mut out = [0u8; wire::APP_SNAPSHOT_HDR + 4];
-    let Some((msg_type, n)) = committed_core::encode_capture_chunk(
-        &mut out,
-        capture,
-        s.core.last_term(PARTITION),
-        s.core.cursor(PARTITION),
-        0,
-        true,
-        &body,
-    ) else {
-        s.export_owed = None;
-        return;
-    };
-    if wire_channels::channel_write_msg(sys, s.out_snapshot_export, msg_type, &out[..n]) > 0 {
-        s.export_owed = None;
-        s.snapshot_chunks_out = s.snapshot_chunks_out.saturating_add(1);
+unsafe fn answer(s: &mut ModuleState, sys: &SyscallTable) {
+    for i in 0..s.used {
+        let p = s.parts[i];
+        // An image half-fed is no state to capture.
+        if let (Some(capture), false) = (p.export_owed, s.core.holding(p.partition_id)) {
+            let mut out = [0u8; wire::APP_SNAPSHOT_HDR + 4];
+            let framed = committed_core::encode_capture_chunk(
+                &mut out,
+                capture,
+                s.core.last_term(p.partition_id),
+                s.core.cursor(p.partition_id),
+                0,
+                true,
+                &p.accumulator.to_le_bytes(),
+            );
+            let sent = framed.is_some_and(|(msg_type, n)| {
+                wire_channels::channel_write_partitioned(
+                    sys,
+                    s.out_snapshot_export,
+                    p.partition_id,
+                    msg_type,
+                    &out[..n],
+                ) > 0
+            });
+            if sent {
+                s.snapshot_chunks_out = s.snapshot_chunks_out.saturating_add(1);
+            }
+            if sent || s.out_snapshot_export < 0 {
+                s.parts[i].export_owed = None;
+            }
+        }
+        if p.ack_owed != 0
+            && s.out_install_ack >= 0
+            && wire_channels::channel_write_partitioned(
+                sys,
+                s.out_install_ack,
+                p.partition_id,
+                wire::MSG_APP_SNAPSHOT_INSTALLED,
+                &committed_core::encode_install_ack(p.ack_owed),
+            ) > 0
+        {
+            s.parts[i].ack_owed = 0;
+        }
     }
 }
 
-/// Once a second: the state as `[example] acc=<hex8> idx=<n>`, and the
-/// heartbeat metric `(cursor:u64, applied:u32, acc:u32, gap_steps:u32,
-/// installs:u32)`.
+/// Copy `bytes` into `line` at `n`; the new length.
+fn put(line: &mut [u8], n: usize, bytes: &[u8]) -> usize {
+    line[n..n + bytes.len()].copy_from_slice(bytes);
+    n + bytes.len()
+}
+
+/// Write `v` in decimal into `line` at `n`; the new length.
+fn put_decimal(line: &mut [u8], n: usize, mut v: u64) -> usize {
+    let mut digits = [0u8; 20];
+    let mut d = digits.len();
+    loop {
+        d -= 1;
+        digits[d] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    put(line, n, &digits[d..])
+}
+
+/// Once a second, each partition's state as
+/// `[example] p=<n> acc=<hex8> idx=<n>`.
 ///
 /// # Safety
 /// `sys` must reach live kernel routines.
@@ -347,34 +420,17 @@ unsafe fn heartbeat(s: &mut ModuleState, sys: &SyscallTable) {
         return;
     }
     s.last_heartbeat_ms = now;
-    let cursor = s.core.cursor(PARTITION);
-    let mut line = [0u8; 48];
-    let head = b"[example] acc=";
-    line[..head.len()].copy_from_slice(head);
-    let mut n = head.len();
-    for k in (0..8).rev() {
-        line[n] = b"0123456789abcdef"[((s.accumulator >> (k * 4)) & 0xf) as usize];
-        n += 1;
-    }
-    for &b in b" idx=" {
-        line[n] = b;
-        n += 1;
-    }
-    let mut digits = [0u8; 20];
-    let mut d = 0;
-    let mut v = cursor;
-    loop {
-        digits[d] = b'0' + (v % 10) as u8;
-        d += 1;
-        v /= 10;
-        if v == 0 {
-            break;
+    for p in &s.parts[..s.used] {
+        let mut line = [0u8; 64];
+        let mut n = put(&mut line, 0, b"[example] p=");
+        n = put_decimal(&mut line, n, u64::from(p.partition_id));
+        n = put(&mut line, n, b" acc=");
+        for k in (0..8).rev() {
+            line[n] = b"0123456789abcdef"[((p.accumulator >> (k * 4)) & 0xf) as usize];
+            n += 1;
         }
+        n = put(&mut line, n, b" idx=");
+        n = put_decimal(&mut line, n, s.core.cursor(p.partition_id));
+        dev_log(sys, 3, line.as_ptr(), n);
     }
-    while d > 0 {
-        d -= 1;
-        line[n] = digits[d];
-        n += 1;
-    }
-    dev_log(sys, 3, line.as_ptr(), n);
 }

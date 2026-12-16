@@ -37,6 +37,7 @@ pub(super) unsafe fn ingest_install_chunk(s: &mut Snapshot, sys: &SyscallTable, 
         s.in_progress_offset = 0;
         s.body_len = 0;
         s.install_start_ms = dev_millis(sys);
+        s.in_progress_seen_ms = s.install_start_ms;
         // Open the target file now and stream every chunk into it. The
         // body is never accumulated in module state, so an installed
         // snapshot is bounded by the filesystem rather than by a 16 KiB
@@ -107,6 +108,7 @@ pub(super) unsafe fn ingest_install_chunk(s: &mut Snapshot, sys: &SyscallTable, 
                 s.rs_index,
                 offset,
                 done,
+                0,
                 body,
             );
             s.rs_held = n as u16;
@@ -117,6 +119,7 @@ pub(super) unsafe fn ingest_install_chunk(s: &mut Snapshot, sys: &SyscallTable, 
         s.body_len += body_len as u32;
     }
     s.in_progress_offset = offset + body_len as u64;
+    s.in_progress_seen_ms = dev_millis(sys);
     s.chunks_imported += 1;
 
     if done {
@@ -205,9 +208,9 @@ pub(super) unsafe fn install_done(s: &mut Snapshot, sys: &SyscallTable, durable:
     s.in_progress_offset = 0;
 }
 
-/// Ask the app for a portable copy for `target` (one transfer at a time;
-/// a request for the transfer under way, or for another peer meanwhile,
-/// is answered by the hold re-raising it).
+/// Note a peer's request for a portable copy, for this partition's turn
+/// (one transfer at a time; a request for the transfer under way, or for
+/// another peer meanwhile, is answered by the hold re-raising it).
 pub(super) unsafe fn xfer_ask(
     s: &mut Snapshot,
     sys: &SyscallTable,
@@ -215,54 +218,59 @@ pub(super) unsafe fn xfer_ask(
     commit: Index,
     leader_term: Term,
 ) {
-    if s.xfer_phase != XFER_IDLE {
+    if export_active(s) {
         return;
     }
     if target == s.xfer_sent_target && dev_millis(sys) < s.xfer_sent_until_ms {
         return;
     }
+    s.xfer_wanted = true;
+    s.xfer_want = (target, commit, leader_term);
+}
+
+/// A peer's copy is waiting for this partition's turn. Nothing can be
+/// exported while an image is being handed to the app.
+pub fn wants_export(s: &Snapshot) -> bool {
+    s.xfer_wanted && s.rs_phase == RS_IDLE
+}
+
+/// A transfer holds its turn: streaming, or its last frame unsent.
+pub fn export_active(s: &Snapshot) -> bool {
+    s.xfer_phase != XFER_IDLE || s.xfer_held_len > 0
+}
+
+/// Ask the app for the copy [`xfer_ask`] noted. False, with the request
+/// still noted, when the control port has no room.
+///
+/// # Safety
+/// Exclusive `&mut Snapshot`; `sys` must reach live kernel routines.
+pub unsafe fn start_export(s: &mut Snapshot, sys: &SyscallTable) -> bool {
+    let (target, commit, leader_term) = s.xfer_want;
     let id = s.xfer_id.wrapping_add(1) & 0x00FF_FFFF;
-    let mut buf = [0u8; 20];
-    buf[..8].copy_from_slice(&leader_term.to_le_bytes());
-    buf[8..16].copy_from_slice(&commit.to_le_bytes());
-    buf[16..20].copy_from_slice(&id.to_le_bytes());
-    if wire_channels::channel_write_msg(
-        sys,
-        s.out_app_ctl,
-        wire::MSG_APP_SNAPSHOT_EXPORT_REQUEST,
-        &buf,
-    ) <= 0
-    {
-        return;
+    let req = wire::encode_app_capture_request(leader_term, commit, id);
+    if write_app_ctl(s, sys, wire::MSG_APP_SNAPSHOT_EXPORT_REQUEST, &req) <= 0 {
+        return false;
     }
+    s.xfer_wanted = false;
     s.xfer_id = id;
     s.xfer_phase = XFER_ASKED;
     s.xfer_target = target;
     s.xfer_leader_term = leader_term;
-    s.xfer_ticks = 0;
+    s.xfer_seen_ms = dev_millis(sys);
     s.xfer_expect_off = 0;
     s.xfers_started = s.xfers_started.saturating_add(1);
     dev_log(sys, 3, b"[snap] xfer asked".as_ptr(), 17);
+    true
 }
 
-/// Relay one export chunk (in `msg_buf`, `pl` bytes) to the transfer's
-/// peer as an install frame, under the leader's term.
-pub(super) unsafe fn xfer_relay(s: &mut Snapshot, sys: &SyscallTable, pl: usize) {
-    if s.xfer_phase == XFER_IDLE || pl < wire::APP_SNAPSHOT_HDR {
-        return;
-    }
-    let Some((term, index)) = wire::decode_term_index(&s.msg_buf[..pl]) else {
+/// Relay one export chunk, whose id is the transfer's, to its peer as an
+/// install frame, under the leader's term.
+pub(super) unsafe fn xfer_relay(s: &mut Snapshot, sys: &SyscallTable, p: &[u8]) {
+    let Some((term, index, offset, done, hl)) = wire::decode_app_snapshot_chunk(p) else {
         return;
     };
-    let mut o = [0u8; 8];
-    o.copy_from_slice(&s.msg_buf[16..24]);
-    let offset = u64::from_le_bytes(o);
-    let done = s.msg_buf[24] != 0;
-    let id = u32::from_le_bytes([s.msg_buf[25], s.msg_buf[26], s.msg_buf[27], 0]);
-    if id != s.xfer_id {
-        return; // a superseded export's tail
-    }
-    let body_len = pl - wire::APP_SNAPSHOT_HDR;
+    let body = &p[hl..];
+    let body_len = body.len();
     if offset != s.xfer_expect_off || body_len > wire::XFER_CHUNK_BODY {
         xfer_abandon(s, sys);
         return;
@@ -286,17 +294,13 @@ pub(super) unsafe fn xfer_relay(s: &mut Snapshot, sys: &SyscallTable, pl: usize)
     s.xfer_frame[0] = s.xfer_target;
     s.xfer_frame[1..1 + wire::INSTALL_SNAPSHOT_HDR].copy_from_slice(&hdr);
     let at = 1 + wire::INSTALL_SNAPSHOT_HDR;
-    let mut i = 0usize;
-    while i < body_len {
-        s.xfer_frame[at + i] = s.msg_buf[wire::APP_SNAPSHOT_HDR + i];
-        i += 1;
-    }
+    s.xfer_frame[at..at + body_len].copy_from_slice(body);
     s.xfer_held_len = (at + body_len) as u16;
     s.xfer_phase = XFER_RELAYING;
     s.xfer_floor_index = index;
     s.xfer_floor_until_ms = dev_millis(sys).saturating_add(XFER_HOLD_MS);
     s.xfer_expect_off = offset + body_len as u64;
-    s.xfer_ticks = 0;
+    s.xfer_seen_ms = dev_millis(sys);
     if done {
         // The stream is whole once this frame goes; the floor holds on.
         s.xfer_phase = XFER_IDLE;
@@ -315,22 +319,26 @@ pub(super) unsafe fn xfer_flush(s: &mut Snapshot, sys: &SyscallTable) {
         s.xfer_held_len = 0;
         return;
     }
-    if wire_channels::channel_write_msg(
+    if wire_channels::channel_write_partitioned(
         sys,
         s.out_export,
+        s.partition_id,
         wire::MSG_INSTALL_SNAPSHOT_TO,
         &s.xfer_frame[..n],
     ) > 0
     {
         s.xfer_held_len = 0;
-        s.xfer_ticks = 0;
+        s.xfer_seen_ms = dev_millis(sys);
     }
 }
 
 /// Give the transfer up: its peer's hold re-raises the request and a new
 /// copy is asked for. The app's export, still running, is superseded by
 /// that next ask (or ends on its own idle bound).
-pub(super) unsafe fn xfer_abandon(s: &mut Snapshot, sys: &SyscallTable) {
+///
+/// # Safety
+/// Exclusive `&mut Snapshot`; `sys` must reach live kernel routines.
+pub unsafe fn xfer_abandon(s: &mut Snapshot, sys: &SyscallTable) {
     s.xfer_phase = XFER_IDLE;
     s.xfer_sent_until_ms = 0;
     s.xfer_held_len = 0;
@@ -349,28 +357,20 @@ pub(super) unsafe fn relay_flush(s: &mut Snapshot, sys: &SyscallTable) -> bool {
         let mut hdr = [0u8; 16];
         hdr[..8].copy_from_slice(&s.rs_term.to_le_bytes());
         hdr[8..].copy_from_slice(&s.rs_index.to_le_bytes());
-        if wire_channels::channel_write_msg(sys, s.out_app_ctl, wire::MSG_APP_SNAPSHOT_RESET, &hdr)
-            <= 0
-        {
+        if write_app_ctl(s, sys, wire::MSG_APP_SNAPSHOT_RESET, &hdr) <= 0 {
             return false;
         }
         s.rs_reset_sent = true;
     }
     if s.rs_held > 0 {
         let n = s.rs_held as usize;
-        if wire_channels::channel_write_msg(
-            sys,
-            s.out_app_ctl,
-            wire::MSG_APP_SNAPSHOT_CHUNK,
-            &s.rs_buf[..n],
-        ) <= 0
-        {
+        if write_app_ctl(s, sys, wire::MSG_APP_SNAPSHOT_CHUNK, &s.rs_buf[..n]) <= 0 {
             return false;
         }
         s.rs_held = 0;
         if s.rs_last_done {
             s.rs_relay = false;
-            s.rs_ticks = 0;
+            s.rs_wait_ms = dev_millis(sys);
             s.rs_phase = if s.in_app_ack >= 0 {
                 RS_AWAIT_ACK
             } else {
@@ -381,30 +381,11 @@ pub(super) unsafe fn relay_flush(s: &mut Snapshot, sys: &SyscallTable) -> bool {
     true
 }
 
-/// The app's install acknowledgements: the one naming the restore's index
-/// completes it.
-pub(super) unsafe fn drain_app_acks(s: &mut Snapshot, sys: &SyscallTable) {
-    if s.in_app_ack < 0 {
-        return;
-    }
-    for _ in 0..4 {
-        if !wire_channels::readable(sys, s.in_app_ack) {
-            return;
-        }
-        let mut buf = [0u8; 32];
-        let (msg_type, plen) = wire_channels::channel_read_msg(sys, s.in_app_ack, &mut buf);
-        if msg_type != wire::MSG_APP_SNAPSHOT_INSTALLED || (plen as usize) < 10 {
-            continue;
-        }
-        if u16::from_le_bytes([buf[0], buf[1]]) != s.partition_id {
-            continue;
-        }
-        let mut b = [0u8; 8];
-        b.copy_from_slice(&buf[2..10]);
-        let index = u64::from_le_bytes(b);
-        if s.rs_phase == RS_AWAIT_ACK && s.rs_install && index == s.rs_index {
-            s.rs_phase = RS_DONE;
-        }
+/// The app's acknowledgement that it holds the image at `index`: the one
+/// naming the restore's index completes it.
+pub fn on_app_ack(s: &mut Snapshot, index: Index) {
+    if s.rs_phase == RS_AWAIT_ACK && s.rs_install && index == s.rs_index {
+        s.rs_phase = RS_DONE;
     }
 }
 
@@ -434,6 +415,10 @@ pub(super) unsafe fn signal_peer_install(s: &mut Snapshot, sys: &SyscallTable) {
         return;
     }
     s.pi_signal_owed = false;
+    // The install is the last snapshot now; nothing is owed about the one
+    // before it.
+    s.installed_owed = false;
+    s.durable_owed = false;
     let prev_index = s.last_snapshot_index;
     s.last_snapshot_term = s.pi_last_term;
     s.last_snapshot_index = s.pi_index;
@@ -449,35 +434,6 @@ pub(super) unsafe fn signal_peer_install(s: &mut Snapshot, sys: &SyscallTable) {
     if s.pi_durable {
         unlink_prev_snapshot(s, sys, prev_index, s.pi_index);
     }
-}
-
-/// Ask the app state machine to capture its state now. `(term, index)`
-/// is a hint about the position we'd like; the app answers with its
-/// own applied position, which is authoritative.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut Snapshot` and supply a valid
-/// `&SyscallTable` whose function pointers reach live kernel routines.
-pub(super) unsafe fn request_app_capture(
-    s: &mut Snapshot,
-    sys: &SyscallTable,
-    term: Term,
-    index: Index,
-) -> bool {
-    if s.out_app_ctl < 0 {
-        return false;
-    }
-    if !wire_channels::writable(sys, s.out_app_ctl) {
-        s.app_captures_unwritable = s.app_captures_unwritable.saturating_add(1);
-        return false;
-    }
-    let mut buf = [0u8; 16];
-    buf[..8].copy_from_slice(&term.to_le_bytes());
-    buf[8..].copy_from_slice(&index.to_le_bytes());
-    wire_channels::channel_write_msg(sys, s.out_app_ctl, wire::MSG_APP_SNAPSHOT_REQUEST, &buf);
-    s.app_captures_requested = s.app_captures_requested.saturating_add(1);
-    true
 }
 
 /// Answer an install request with the configuration and log position at
@@ -511,7 +467,13 @@ pub(super) unsafe fn emit_install(
         &[],
     );
     if n > 0 {
-        wire_channels::channel_write_msg(sys, s.out_export, wire::MSG_INSTALL_SNAPSHOT, &buf[..n]);
+        wire_channels::channel_write_partitioned(
+            sys,
+            s.out_export,
+            s.partition_id,
+            wire::MSG_INSTALL_SNAPSHOT,
+            &buf[..n],
+        );
     }
 }
 

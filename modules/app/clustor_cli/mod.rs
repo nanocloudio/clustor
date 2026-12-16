@@ -37,6 +37,10 @@
 //!   clustor admit <replica>   learner, caught up, voter: all of it, waiting
 //!   clustor retire <replica>  no member any more, handing off leadership first
 //!
+//! All but `status` take `--partition <id>`, needed where the node hosts
+//! several, or `--partition all`, which asks each in turn and says how each
+//! went.
+//!
 //! `wal-frame` and `wal-scan` run the same Crc32c core the durability
 //! module runs, and `wal-scan` decides through `common/wal_walk.rs`, the
 //! verdict functions WAL replay itself calls: a zero-length terminator or
@@ -235,8 +239,11 @@ struct State {
     replica: u8,
     /// `--wait`: how long `admit` and `retire` go on, in seconds.
     wait_s: u16,
+    /// `--partition` of the online verbs.
+    on: online::On,
     call: online::Call,
     drive: online::Drive,
+    walk: online::Walk,
 }
 
 fluxor_rt::define_params! {
@@ -310,6 +317,14 @@ fluxor_rt::define_params! {
     // `force-group`: without it the verb changes nothing.
     12, lost_majority, u8, 0, enum { no=0, yes=1 }
         => |s, d, len| { s.lost_majority = p_u8(d, len, 0, 0); };
+    // The partition an online verb acts on: an id, `all`, or `only`, the
+    // node's only one.
+    13, target_partition, str, 0
+        => |s, d, len| {
+            // SAFETY: as above.
+            let raw = if len == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(d, len) } };
+            s.on = online::On::parse(raw);
+        };
 }
 
 fn append(dst: &mut [u8], at: usize, src: &[u8]) -> usize {
@@ -656,6 +671,8 @@ pub unsafe extern "C" fn module_new(
         s.node_len = 0;
         s.call = online::Call::new();
         s.drive = online::Drive::new();
+        s.walk = online::Walk::new();
+        s.on = online::On::Only;
         set_defaults(s);
         if !params.is_null() && params_len >= 4 {
             parse_tlv(s, params, params_len);

@@ -42,7 +42,9 @@ absent so that "absent here is a bug" stays a checkable claim:
   send is never cut),
   `SNAP_PTR_CANDIDATES` from `SNAP_PTR_SLOTS`, `WAL_PATH_MAX`,
   `SNAP_PATH_MAX` and `META_PATH_MAX` from `STORE_DIR_MAX`, `FWD_FRAME_MAX` (one
-  routed install frame the replicator holds) from `XFER_CHUNK_BODY`, and `EXPORT_TAIL_RECORDS`
+  routed install frame the replicator holds) from `XFER_CHUNK_BODY`,
+  `MAX_CHUNK_BODY` and `APP_SNAPSHOT_FRAME_MAX` from
+  `APP_SNAPSHOT_CHUNK_BODY`, and `EXPORT_TAIL_RECORDS`
   and `COMP_STEP_BUCKETS` from histogram bucket counts.
 - **Striping and resolution factors.** `DEDUP_SHARDS` picks which of 16
   high-water slots an index consults. Nothing is exhausted at 16; a
@@ -54,7 +56,7 @@ absent so that "absent here is a bug" stays a checkable claim:
   timeout or retry cadence measured in milliseconds. A timeout changes
   *when* something happens, not what the deployment can hold; where one
   changes a guarantee it is registered as semantic instead
-  (`TRUNCATE_HOLD_TIMEOUTS`, `APP_CAPTURE_TIMEOUT_TICKS`).
+  (`TRUNCATE_HOLD_TIMEOUTS`, `APP_CAPTURE_IDLE_MS`).
 
 Modules outside the replicated substrate — the `consensus_bench` and
 `nvme_bench` drivers, `clustor_cli`, `example_consumer` — are also out of
@@ -64,7 +66,7 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 
 | Cap | Symbol | Source | Value | Reason |
 |---|---|---|---|---|
-| Snapshot chunk per channel frame | `MAX_CHUNK_BODY` | modules/app/durability/snapshot.rs | 4096 | Wire pacing: one install-transfer chunk per frame; totals are unbounded because the stream is chunked. |
+| Snapshot chunk per channel frame | `APP_SNAPSHOT_CHUNK_BODY` | modules/common/wire.rs | 4096 | One chunk of a state machine image per frame on the app snapshot ports; totals are unbounded because the stream is chunked. |
 | Retention-floor table (distinct kpg ids) | `RETENTION_FLOOR_SLOTS` | modules/app/durability/wal.rs | 64 | Fail-closed: the compile-time ceiling of the table; the `floor_slots` param (default `FLOOR_SLOTS_DEFAULT` = 32) picks how many are used. A floor arriving for a kpg the table cannot hold sets the overflow latch, and while it is set the lowest floor answers 0, so compaction retires nothing. Evicting a slot instead would widen the compaction window past a live floor. The latch clears itself once a whole `floor_republish_ms` passes with no floor going unrecorded; publishers release floors with `u64::MAX` (`FLOOR_RELEASE`). |
 | Floor republish period default | `FLOOR_REPUBLISH_MS_DEFAULT` | modules/app/durability/wal.rs | — | Semantic; typed value 5000 (`u16`, ms). Default of `floor_republish_ms`, the period within which every floor publisher re-sends its floor; an overflowed table settles after one such period with nothing unrecorded. |
 | Command body through the replica facade | `MAX_COMMAND_BYTES` | modules/common/replica_facade.rs | 2048 | Policy: clustor orders metadata, not bulk; larger bodies are refused with `ProposeError::CommandTooLarge`. It is `MAX_ENTRY_BODY` by definition, so the facade and raft refuse the same bodies (see interaction note below). |
@@ -121,8 +123,8 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | Reserve creation retry | `RETRY_MS` | modules/app/durability/wal_reserve.rs | — | Semantic; typed value 1000 (`u64`, ms). Pause after a failed reserve creation (`NO_SPACE` included). |
 | Disk-full signal re-send | `NO_SPACE_RESEND_MS` | modules/app/durability/wal.rs | — | Semantic; typed value 1000 (`u64`, ms). `MSG_WAL_NO_SPACE` is sent on every change and re-sent on this cadence while full, since one frame can be lost across the bridge. |
 | WAL replay segment-gap tolerance | `REPLAY_GAP_TOLERANCE` | modules/common/wal_walk.rs | — | Semantic; typed value 16. Consecutive missing segment sequence numbers replay probes before declaring the log ended, which bounds startup cost on an empty WAL. It covers INTERIOR gaps left by compaction. The leading-gap case — a long-lived log whose first surviving segment sits far past seq 1 — is not left to this budget: replay consults the persisted floor sidecar once per pass and starts from it, because exhausting the miss budget before reaching the survivors would orphan the whole durable log. |
-| App-snapshot capture wait | `APP_CAPTURE_TIMEOUT_TICKS` | modules/app/durability/snapshot.rs | — | Semantic; typed value 2000 (~2 s at the rig's 1 ms tick). On expiry the capture is abandoned and counted in `app_captures_timed_out`, so a wedged app costs one rotation's snapshot rather than stalling the snapshot engine. |
-| Admin envelope staging | `ENV_BUF` | modules/app/operations/admin.rs | 1024 | Shape: every envelope staging buffer in the admin component, matching the 1 KiB channel-message scratch. The longest command it can carry is `CMD_MAX = ENV_BUF - 12`, because the replicated form prepends `ADMIN_MAGIC` (8) and `command_id` (4) inside the same buffer. |
+| App-snapshot capture wait | `APP_CAPTURE_IDLE_MS` | modules/app/durability/snapshot.rs | — | Semantic; typed value 2000, in real time, counted from the last chunk. On expiry the capture is abandoned and counted in `app_captures_timed_out`, so a wedged app costs one rotation's snapshot rather than stalling the snapshot engine, and the next partition takes its turn. |
+| Admin envelope staging | `ENV_BUF` | modules/app/operations/admin.rs | 1024 | Shape: every envelope staging buffer in the admin component, matching the 1 KiB channel-message scratch. The longest op and body it can carry is `CMD_MAX = ENV_BUF - 4`, the `command_id` `consensus` is sent in front of them. |
 | HTTP request body accepted | `MAX_EXT_BODY` | modules/app/operations/http.rs | 1024 | The exchange `Collector`'s body bound: a larger body, inline or across BODY records, is answered 413, never truncated. Wire-side body/connection bounds are wave's (`max_body_kib`, per-target slot tables). |
 | HTTP request target accepted | `MAX_EXT_TARGET` | modules/app/operations/http.rs | 256 | Path and query. A longer target is answered 413 by the collector; every route this surface serves is far shorter. |
 | HTTP forwarded request meta | `MAX_EXT_META` | modules/app/operations/http.rs | 2048 | The exchange meta the server forwards is collected and read past; larger meta is answered 413. |
@@ -131,7 +133,7 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | HTTP admin exchanges waiting on outcomes | `ADMIN_INFLIGHT` | modules/app/operations/http.rs | 8 | Capacity: a `POST /admin/<op>` holds a slot until its outcome answers it. With none free the request is answered 503 `admin busy` before its command is routed, so no op runs with no one to tell. |
 | HTTP admin outcome wait | `ADMIN_TIMEOUT_MS` | modules/app/operations/http.rs | — | Semantic; typed value 5000 (`u64`, ms). an admin exchange with no outcome by then is answered 504 `admin outcome unknown` and its slot freed; the op may still apply, and a late outcome is dropped. |
 | HTTP-origin admin answers awaiting the surface | `HTTP_ANSWERS` | modules/app/operations/admin.rs | 16 | Backpressure, lossless: admin outcomes for HTTP-origin commands, handed to the http component each step. While full they stay in `OWED_ANSWERS`, which then holds the admin component's intake. Twice `ADMIN_INFLIGHT`, leaving room for outcomes that arrive after their exchange timed out (the surface drops those). |
-| Admin op body via HTTP | `ADMIN_BODY_MAX` | modules/common/http_admin.rs | 1021 | Capacity: the 1 KiB `admin_env` staging buffer less the 3-byte envelope header (`conn_id:u16 LE` + `op_code`). An oversize admin POST is answered 503 before any work is staged, and counted in `admin_dropped`. |
+| Admin op body via HTTP | `ADMIN_BODY_MAX` | modules/common/http_admin.rs | 1019 | Capacity: the 1 KiB `admin_env` staging buffer less the 5-byte envelope header (`conn_id:u16 LE`, `partition:u16 LE`, `op_code`). An oversize admin POST is answered 503 before any work is staged, and counted in `admin_dropped`. |
 | Volatile WAL retention window | `VOLATILE_RETENTION_SLOTS` | modules/app/durability/wal.rs | — | 256 on the `volatile` build, 64 on `volatile_64`, 1024 on `volatile_1024`. Lossy capacity: how far back a volatile replica can serve a random-access refetch. Sizes both WAL rings on that variant, so it is also the knob that sets its module-state cost (2064 B per slot). An index below the floor answers NOT_FOUND and escalates to snapshot install. |
 | Retained proposal bodies | `MEMORY_RING_SIZE` | modules/app/durability/wal.rs | — | Variant-dependent: `VOLATILE_RETENTION_SLOTS` on a volatile build, 1 on a disk build, which never populates the ring (`no_fs`, its only write gate, is never set there). |
 | WAL entry-location map | `ENTRY_LOC_RING_SIZE` | modules/app/durability/wal.rs | — | Variant-dependent lossy capacity: 8192 on a disk build, `VOLATILE_RETENTION_SLOTS` on a volatile one. On disk an index below the floor still resolves through a bounded segment scan, so the bound is not a recovery ceiling; on volatile there are no segments to scan and the floor is the retention edge. |
@@ -228,7 +230,7 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 ## Notes
 
 On snapshot bodies: there is no row for one, because there is no cap.
-Bodies stream to and from the snapshot file in `MAX_CHUNK_BODY` wire
+Bodies stream to and from the snapshot file in `APP_SNAPSHOT_CHUNK_BODY`
 chunks and `SNAP_VERIFY_CHUNK` read slices, and are never resident in
 module state, so capture, install, export and boot restore are bounded
 by the filesystem rather than by a constant here. For a disk state
@@ -332,7 +334,7 @@ the machine-checked list and the human one cannot become two registers.
 CATCHUP_WINDOW | modules/app/consensus/replicator.rs | 8
 CFG_LOG | modules/common/wire_config.rs | 16
 SHARD_MAP_MAX_ENTRIES | modules/common/wire_shards.rs | 256
-MAX_CHUNK_BODY | modules/app/durability/snapshot.rs | 4 * 1024
+APP_SNAPSHOT_CHUNK_BODY | modules/common/wire.rs | 4096
 RETENTION_FLOOR_SLOTS | modules/app/durability/wal.rs | 64
 FLOOR_SLOTS_DEFAULT | modules/app/durability/wal.rs | 32
 FLOOR_REPUBLISH_MS_DEFAULT | modules/app/durability/wal.rs | 5_000
@@ -392,13 +394,13 @@ REMAKE_AFTER_MS | modules/app/durability/wal_reserve.rs | 10_000
 TRIGGER_MS | modules/app/durability/wal_reserve.rs | 1_000
 RETRY_MS | modules/app/durability/wal_reserve.rs | 1000
 REPLAY_GAP_TOLERANCE | modules/common/wal_walk.rs | 16
-APP_CAPTURE_TIMEOUT_TICKS | modules/app/durability/snapshot.rs | 2000
+APP_CAPTURE_IDLE_MS | modules/app/durability/snapshot.rs | 2000
 ENV_BUF | modules/app/operations/admin.rs | 1024
 MAX_EXT_BODY | modules/app/operations/http.rs | 1024
 MAX_EXT_TARGET | modules/app/operations/http.rs | 256
 MAX_EXT_META | modules/app/operations/http.rs | 2048
 HTTP_INFLIGHT | modules/app/operations/http.rs | 64
-ADMIN_BODY_MAX | modules/common/http_admin.rs | 1021
+ADMIN_BODY_MAX | modules/common/http_admin.rs | 1019
 VOLATILE_RETENTION_SLOTS | modules/app/durability/wal.rs | if cfg!(feature = "retain-64") { 64 } else if cfg!(feature = "retain-1024") { 1024 } else { 256 }
 MEMORY_RING_SIZE | modules/app/durability/wal.rs | if VOLATILE { VOLATILE_RETENTION_SLOTS } else { 1 }
 ENTRY_LOC_RING_SIZE | modules/app/durability/wal.rs | if VOLATILE { VOLATILE_RETENTION_SLOTS } else { 8192 }
@@ -543,6 +545,8 @@ DEMUX_BUF | modules/app/durability/mod.rs | -
 FSYNC_DIM_MAX | modules/app/durability/mod.rs | -
 MEMORY_ENTRY_BODY_CAP | modules/app/durability/wal.rs | -
 SEALED_FRAME_MAX | modules/app/durability/wal.rs | -
+MAX_CHUNK_BODY | modules/app/durability/snapshot.rs | -
+APP_SNAPSHOT_FRAME_MAX | modules/common/wire.rs | -
 SEAL_CHUNK_PLAIN | modules/app/durability/snapshot.rs | -
 SEAL_BUF | modules/app/durability/snapshot.rs | -
 MAX_ENTRY_LEN | modules/common/wal_frame.rs | -
@@ -564,6 +568,10 @@ RS_MAX_CMD | modules/common/reservation_registry.rs | -
 META_PATH_MAX | modules/app/consensus/raft.rs | -
 WAL_PATH_MAX | modules/app/durability/wal.rs | -
 SNAP_PATH_MAX | modules/app/durability/snapshot.rs | -
+
+# How many components a module times apart: a count of what is compiled
+# in, and nothing is bounded by it.
+COMPONENTS | modules/app/durability/mod.rs | -
 
 # Status codes. The convention keys on the NAME, and a reply status that
 # reports exhaustion reads as a capacity — these are values on the wire,

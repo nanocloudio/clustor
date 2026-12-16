@@ -641,6 +641,13 @@ path = "tests/encrypted_root.rs"
 name = "sealed_records"
 path = "tests/sealed_records.rs"
 
+# Host-side coverage of the application snapshot ports shared by several
+# partitions (durability's snapshot.rs and app_ports.rs mounted over the
+# sealed mock kernel); always runs.
+[[test]]
+name = "app_snapshots"
+path = "tests/app_snapshots.rs"
+
 # Sealed-WAL behaviour: append and replay across key epochs,
 # torn-vs-tampered verdicts, crash
 # points around nonce reservation, byte-identical retry, truncation,

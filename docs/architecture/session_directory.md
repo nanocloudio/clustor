@@ -652,8 +652,8 @@ is refused. The format has one version: a layout change rewrites it in
 place, so a group's replicas run one build and are upgraded together
 (or re-imaged).
 
-The image travels on durability's app snapshot ports, and a graph wires
-all three edges or none:
+The image travels on durability's app snapshot ports, in the partitioned
+envelope, and a graph wires all three edges or none:
 
 - `durability.app_snapshot_ctl` → `snapshot_ctl` carries images to
   install (a lagging follower's catch-up, or this node's own snapshot at
@@ -661,7 +661,8 @@ all three edges or none:
   local snapshot; `MSG_APP_SNAPSHOT_EXPORT_REQUEST` asks for a portable
   copy that durability relays to a peer.
 - `snapshot_export` → `durability.app_snapshot_body` carries the
-  answering image, as `MSG_APP_SNAPSHOT_CHUNK`s or, for a portable copy,
+  answering image, as `MSG_APP_SNAPSHOT_CHUNK`s carrying the request's
+  capture id or, for a portable copy,
   `MSG_APP_SNAPSHOT_EXPORT_CHUNK`s carrying the request's transfer id.
 - `install_ack` → `durability.app_install_ack` carries
   `MSG_APP_SNAPSHOT_INSTALLED` once an installed image is resident. A
@@ -886,7 +887,8 @@ the group and is admitted as a learner when its principal binds.
 Exports: the directory's `requests` / `replies` / `checks`; `admin_in` /
 `admin_out`, the admin pair; `leader` (`MSG_LEADER_HINT` and `MSG_MEMBERSHIP_STATE`); and `net_in` /
 `net_out`, which fan to both `tls` instances. `admin_in` takes
-pre-authorized `MSG_ADMIN_COMMAND [conn_id][op_code][op_body]` — the
+pre-authorized `MSG_ADMIN_COMMAND [conn_id][partition][op_code][op_body]`,
+the partition unnamed (`0xFFFF`) since a member hosts one — the
 includer's admission sits in front of it, since whatever reaches it may
 change the membership — and `admin_out` answers each with
 `MSG_ADMIN_RESPONSE [conn_id][status]` (operations' `admin_answers`).

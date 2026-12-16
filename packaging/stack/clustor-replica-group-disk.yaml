@@ -38,9 +38,9 @@
 #
 # Reads. `reads` asks for a linearizable read and `applied` grants it.
 #
-# One log. The group hosts partition 0 and no other: the snapshot ports'
-# frames name no partition, so they cannot serve a state machine over
-# several logs in one `durability`.
+# One log. The group hosts partition 0 and no other. Several partitions
+# need a `partition_router` in front of `consensus` and a state machine that
+# keeps each apart: `configs/example-consumer-3node-2p.yaml` is that graph.
 #
 # Peers. `peer0`..`peer4` are the members' peer addresses (`host:port`) by
 # replica id; an id with no member keeps an empty address. Ids below

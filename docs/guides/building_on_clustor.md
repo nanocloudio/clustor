@@ -101,8 +101,16 @@ none. With none, such a member can never catch up with your state.
   duplicate-detection tables included. A member rebuilt without them
   diverges from the rest.
 
-Snapshot frames name no partition, so a group with a state machine hosts
-one log; `durability` refuses to start otherwise.
+- An image is never empty. If you keep your state durably yourself, answer
+  a capture with a marker of at least one byte.
+- Every snapshot frame comes and goes in the partitioned envelope
+  (`wire_channels::read_partitioned`, `channel_write_partitioned`). Answer
+  under the partition that asked.
+
+The stacks host one partition. For several, wire the modules yourself as
+`configs/example-consumer-3node-2p.yaml` does: the snapshot edges do not
+change, and one state machine keeps the state of each partition apart
+([consumer_facade.md](../architecture/consumer_facade.md#several-partitions)).
 
 ## 5. Propose commands
 
@@ -132,7 +140,7 @@ on followers. A `MSG_CLIENT_REJECT_INTERNAL` means ask again.
 the leader is killed, the other two carry on, and the dead member returns
 and agrees again. It runs on both stacks. To run it on your module:
 
-1. Log one line a second, `acc=<8 hex digits> idx=<n>`: a digest of your
+1. Log one line a second containing `acc=<8 hex digits> idx=<n>`: a digest of your
    state, and the index it is applied through.
 2. Copy the test, `tests/support/` and the two `configs/replica-group-*.yaml`,
    and put your module where `example_consumer` is.

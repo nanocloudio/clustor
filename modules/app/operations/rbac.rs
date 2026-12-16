@@ -240,7 +240,8 @@ pub unsafe fn next_wire_command(r: &mut Rbac, sys: &SyscallTable, out: &mut [u8;
     Pulled::Command(pl)
 }
 
-/// Evaluate one admin command envelope `[conn_id:u16 LE][op_code:u8][body]`.
+/// Evaluate one admin command envelope,
+/// `[conn_id:u16 LE][partition:u16 LE][op_code:u8][body]`.
 /// Returns whether the command is authorized; the dispatch table
 /// delivers authorized envelopes to `admin::on_command` — this component
 /// only judges.

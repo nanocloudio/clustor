@@ -16,6 +16,7 @@ platform:
 
 params:
   authority: {type: string, required: true, example: "127.0.0.1:18180", description: "The node's HTTP address, host:port."}
+  target_partition: {type: string, default: only, description: "The partition to act on, or all."}
   replica: {type: integer, required: true, example: 2, min: 0, max: 6, description: The replica id.}
   wait: {type: integer, default: 120, min: 1, max: 65535, description: "Seconds to go on before giving up."}
 
@@ -23,6 +24,7 @@ modules:
   - name: clustor_cli
     command: admit
     authority: ${param:authority}
+    target_partition: ${param:target_partition}
     replica: ${param:replica}
     wait_s: ${param:wait}
   - name: http

@@ -170,9 +170,9 @@ pub enum ReqOut {
     /// ([`admin_env`]); the dispatch table routes it through
     /// rbac → admin and completes the answer via [`finish_admin`].
     Admin { op_code: u8, len: u16 },
-    /// `GET /status`: the dispatch table renders it from telemetry and
-    /// answers through [`finish_status`].
-    Status,
+    /// `GET /status`, of the partitions from this id on: the dispatch table
+    /// renders it and answers through [`finish_status`].
+    Status { from: u16 },
 }
 
 /// One pull off a proposal-feedback channel: nothing readable, or
@@ -234,6 +234,8 @@ impl AdminSlot {
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct IndexSlot {
+    /// The partition whose log `index` is in: each has its own.
+    partition_id: u16,
     index: u64,
     /// The term the entry was appended in: the index names this
     /// proposal's entry only together with it.
@@ -245,6 +247,7 @@ struct IndexSlot {
 impl IndexSlot {
     const fn empty() -> Self {
         Self {
+            partition_id: 0,
             index: 0,
             term: 0,
             started_ms: 0,
@@ -694,7 +697,7 @@ unsafe fn drain_proposal_assignments(h: &mut Http, sys: &SyscallTable) {
         if msg_type != wire::MSG_PROPOSAL_ASSIGNED {
             continue;
         }
-        let Some((correlation_id, _partition_id, index, term)) =
+        let Some((correlation_id, partition_id, index, term)) =
             wire::decode_proposal_assigned(&h.msg_buf[..plen as usize])
         else {
             continue;
@@ -709,6 +712,7 @@ unsafe fn drain_proposal_assignments(h: &mut Http, sys: &SyscallTable) {
                 let corr = h.correlations[c];
                 h.correlations[c] = CorrSlot::empty();
                 h.indices[i] = IndexSlot {
+                    partition_id,
                     index,
                     term,
                     started_ms: corr.started_ms,
@@ -787,6 +791,7 @@ pub unsafe fn next_applied(h: &mut Http, sys: &SyscallTable) -> Feedback {
         return Feedback::Handled;
     }
     // `[partition:u16][term:u64][index:u64]` — term at 2, index at 10.
+    let partition_id = u16::from_le_bytes([h.msg_buf[0], h.msg_buf[1]]);
     let mut t = [0u8; 8];
     t.copy_from_slice(&h.msg_buf[2..10]);
     let term = u64::from_le_bytes(t);
@@ -801,7 +806,11 @@ pub unsafe fn next_applied(h: &mut Http, sys: &SyscallTable) -> Feedback {
         h.msg_buf[index_off + 6],
         h.msg_buf[index_off + 7],
     ]);
-    if let Some(pos) = h.indices.iter().position(|slot| slot.index == index) {
+    if let Some(pos) = h
+        .indices
+        .iter()
+        .position(|slot| slot.index == index && slot.partition_id == partition_id)
+    {
         let slot = h.indices[pos];
         h.indices[pos] = IndexSlot::empty();
         if slot.term != term {
@@ -960,7 +969,14 @@ pub unsafe fn on_request(
     // [`finish_admin`] with the verdict, and the command's outcome
     // answers the exchange later ([`on_admin_answer`]).
     if method == eh::method::POST && path.starts_with(b"/admin/") {
-        let op_name = &path[b"/admin/".len()..];
+        let (op_name, query) = http_admin::split_query(&path[b"/admin/".len()..]);
+        let Some(partition) = http_admin::partition_of(query) else {
+            finish(h, sys, id, 400, b"query takes partition=<id>");
+            h.requests_handled = h.requests_handled.saturating_add(1);
+            h.worked = 1;
+            dev_report_step_effect(sys, step_effect::WORK_DONE);
+            return ReqOut::Done;
+        };
         let out = match http_admin::admin_op_code(op_name) {
             Some(_) if !h.admin_slots.iter().any(|a| !a.live) => {
                 h.admin_dropped = h.admin_dropped.saturating_add(1);
@@ -973,18 +989,19 @@ pub unsafe fn on_request(
                     finish(h, sys, id, 413, b"admin body too large");
                     ReqOut::Done
                 } else {
-                    // The admin envelope keeps its wire form
-                    // (`[conn_id:u16 LE][op_code][body]`); for an
-                    // HTTP-origin command the conn id is this
-                    // surface's admin sequence, which the admin
-                    // component's answer comes back on.
+                    // The envelope is the wire's; for an HTTP-origin
+                    // command the conn id is this surface's admin
+                    // sequence, which the admin component's answer
+                    // comes back on.
+                    const HDR: usize = wire::ADMIN_COMMAND_HDR;
                     h.admin_seq = h.admin_seq.wrapping_add(1);
                     h.admin_env[..2].copy_from_slice(&h.admin_seq.to_le_bytes());
-                    h.admin_env[2] = op_code;
-                    h.admin_env[3..3 + body.len()].copy_from_slice(body);
+                    h.admin_env[2..4].copy_from_slice(&partition.to_le_bytes());
+                    h.admin_env[4] = op_code;
+                    h.admin_env[HDR..HDR + body.len()].copy_from_slice(body);
                     ReqOut::Admin {
                         op_code,
-                        len: (3 + body.len()) as u16,
+                        len: (HDR + body.len()) as u16,
                     }
                 }
             }
@@ -1000,11 +1017,22 @@ pub unsafe fn on_request(
         return out;
     }
 
-    if path == b"/status" {
+    let (page, query) = http_admin::split_query(path);
+    if page == b"/status" {
+        let from = match query {
+            None => Some(0),
+            Some(q) => http_admin::id_of(q, b"from="),
+        };
         h.requests_handled = h.requests_handled.saturating_add(1);
         h.worked = 1;
         dev_report_step_effect(sys, step_effect::WORK_DONE);
-        return ReqOut::Status;
+        return match from {
+            Some(from) => ReqOut::Status { from },
+            None => {
+                finish(h, sys, id, 400, b"query takes from=<id>");
+                ReqOut::Done
+            }
+        };
     }
     if path == b"/readyz" {
         let status = if health.ready { 200 } else { 503 };
@@ -1047,11 +1075,15 @@ pub struct AdminAdmission {
     /// The graph routes the admin component's outcomes back
     /// (`admin::outcomes_observable`).
     pub observable: bool,
+    /// The `ADMIN_STATUS_*` the admin component has already given: a
+    /// refusal, or a controller's answer.
+    pub answered: Option<u8>,
 }
 
 /// Continue a `POST /admin/<op>` request after the dispatch table has
 /// run the rbac → admin route. Unauthorized: 403. Authorized: the
-/// exchange waits for the command's outcome ([`on_admin_answer`]), or,
+/// exchange is answered at once if the command already was, or waits for
+/// its outcome ([`on_admin_answer`]), or,
 /// when the graph does not route outcomes back (`observable` false), is
 /// answered 202 at once.
 ///
@@ -1070,6 +1102,7 @@ pub unsafe fn finish_admin(
         op_code,
         authorized,
         observable,
+        answered,
     } = admission;
     if !authorized {
         h.admin_dropped = h.admin_dropped.saturating_add(1);
@@ -1081,6 +1114,11 @@ pub unsafe fn finish_admin(
     let mut log = [0u8; 48];
     let n = format_admin_route_log(&mut log, op_code, h.admin_seq);
     dev_log(sys, 3, log.as_ptr(), n);
+    if let Some(status) = answered {
+        let (code, body) = admin_http_status(status);
+        finish(h, sys, id, code, body);
+        return;
+    }
     if !observable {
         finish(h, sys, id, 202, b"accepted; outcome not routed back");
         return;
@@ -1128,7 +1166,12 @@ pub fn admin_http_status(status: u8) -> (u16, &'static [u8]) {
         wire::ADMIN_STATUS_REJECTED => (409, b"rejected"),
         wire::ADMIN_STATUS_UNSUPPORTED => (501, b"unsupported"),
         wire::ADMIN_STATUS_NOT_LEADER => (421, b"not leader"),
-        wire::ADMIN_STATUS_FALLBACK => (503, b"refused: frozen or strict fallback"),
+        wire::ADMIN_STATUS_FALLBACK => (503, b"refused: strict fallback"),
+        wire::ADMIN_STATUS_PARTITION_UNNAMED => (
+            400,
+            b"name a partition: the node hosts several, or has heard from none",
+        ),
+        wire::ADMIN_STATUS_PARTITION_UNKNOWN => (404, b"no such partition for this op"),
         _ => (500, b"unknown admin status"),
     }
 }

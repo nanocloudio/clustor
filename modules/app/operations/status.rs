@@ -1,4 +1,4 @@
-//! status — `GET /status`: this node's consensus state as text, one line
+//! status — `GET /status[?from=<id>]`: this node's consensus state as text, one line
 //! per partition it hosts, read from [`partitions`] when asked, after a line
 //! naming the build's surface digest (`surface.rs`): two nodes whose digests
 //! differ do not speak the same wire.
@@ -93,11 +93,12 @@ fn hex(nibble: u8) -> u8 {
     }
 }
 
-/// Write the status text into `out` and answer its length. A node hosting
-/// more partitions than fit ends with a `truncated=1` line, and one hosting
+/// Write the status text into `out` and answer its length: the partitions
+/// with ids from `from` on. One with more of them than fit ends with a
+/// `truncated=1` line (ask again from the last id and one), and one hosting
 /// more than it keeps readings for (so never ready) names one of those in an
 /// `untracked=` line.
-pub fn render(p: &Partitions, now: u64, out: &mut [u8]) -> usize {
+pub fn render(p: &Partitions, now: u64, from: u16, out: &mut [u8]) -> usize {
     let mut w = Text { out, len: 0 };
     w.put(b"surface=");
     for b in CLUSTOR_SURFACE_DIGEST {
@@ -109,7 +110,7 @@ pub fn render(p: &Partitions, now: u64, out: &mut [u8]) -> usize {
         w.put(b"\n");
     }
     let head = w.len;
-    let mut from = 0u32;
+    let mut from = u32::from(from);
     while let Some((row, s)) = partitions::next(p, from) {
         if w.out.len() - w.len < LINE_MAX + 16 {
             w.put(b"truncated=1\n");
@@ -157,7 +158,7 @@ pub fn render(p: &Partitions, now: u64, out: &mut [u8]) -> usize {
         w.field(b" age_ms=", row.age_ms(now));
         w.put(b"\n");
     }
-    if w.len == head {
+    if w.len == head && partitions::next(p, 0).is_none() {
         w.put(b"no partition has reported yet\n");
     }
     w.len

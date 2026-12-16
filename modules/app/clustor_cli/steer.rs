@@ -91,13 +91,32 @@ pub fn view(status: &[u8], partition: u16) -> Option<View> {
     })
 }
 
+/// Partitions with no line in a `/status` answer, which the node says it has.
+pub fn unlisted(status: &[u8]) -> bool {
+    status
+        .split(|&c| c == b'\n')
+        .any(|l| l.starts_with(b"untracked="))
+}
+
+/// The first partition a `/status` answer lists, and whether it lists
+/// another: the node's only one, if not.
+pub fn first(status: &[u8]) -> Option<(u16, bool)> {
+    let mut ids = status
+        .split(|&c| c == b'\n')
+        .filter_map(|l| field(l, b"partition").and_then(number))
+        .filter_map(|n| u16::try_from(n).ok());
+    let first = ids.next()?;
+    Some((first, ids.next().is_some()))
+}
+
 /// The value of `name=value` in a status line.
 fn field<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     line.split(|&c| c == b' ')
         .find_map(|f| f.strip_prefix(name)?.strip_prefix(b"="))
 }
 
-fn number(text: &[u8]) -> Option<u64> {
+/// Decimal digits and nothing else.
+pub fn number(text: &[u8]) -> Option<u64> {
     if text.is_empty() {
         return None;
     }

@@ -221,6 +221,8 @@ pub struct Repl {
     /// engine reads the shared `peer_rx` channel once and routes by the
     /// partitioned envelope's id.
     pub inbox_ack: inbox::Inbox,
+    /// Install frames for this group's peers, from durability.
+    pub inbox_snap_rx: inbox::Inbox,
     pub in_ack: i32,              // in: responses from peers via peer_router
     pub in_snapshot_rx: i32,      // in: export chunks from the snapshot side
     pub out_net: i32,             // out: RPC frames to peer_router
@@ -379,6 +381,7 @@ const FWD_FRAME_MAX: usize = wire::INSTALL_SNAPSHOT_HDR + wire::XFER_CHUNK_BODY;
 /// post-param boot logic.
 pub fn init(s: &mut Repl) {
     s.inbox_ack = inbox::Inbox::new();
+    s.inbox_snap_rx = inbox::Inbox::new();
     s.in_ack = -1;
     s.in_snapshot_rx = -1;
     s.out_net = -1;
@@ -1513,8 +1516,7 @@ unsafe fn forward_snapshots(s: &mut Repl, sys: &SyscallTable) {
         s.fwd_held = false;
     }
     for _ in 0..4 {
-        let Some((msg_type, plen)) = wire_channels::next_msg(sys, s.in_snapshot_rx, &mut s.msg_buf)
-        else {
+        let Some((msg_type, plen)) = s.inbox_snap_rx.next(sys, &mut s.msg_buf) else {
             break;
         };
         if plen == 0 {

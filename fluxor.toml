@@ -73,6 +73,7 @@ max_inline_lines = 80
 
 [[ci.hygiene.allow_crate_root]]
 files = [
+    "tests/app_snapshots.rs",
     "tests/fs_async.rs",
     "tests/gateway_namespaces.rs",
     "tests/name_fence.rs",
@@ -110,6 +111,7 @@ the test itself holds none."""
 
 [[ci.hygiene.allow_crate_root]]
 files = [
+    "tests/app_snapshots.rs",
     "tests/directory_front.rs",
     "tests/failover_registry.rs",
     "tests/flow_token.rs",
@@ -141,6 +143,7 @@ tests' to use."""
 
 [[ci.hygiene.allow_crate_root]]
 files = [
+    "tests/app_snapshots.rs",
     "tests/fs_async.rs",
     "tests/gateway_namespaces.rs",
     "tests/name_fence.rs",
@@ -163,6 +166,7 @@ opinion about them."""
 
 [[ci.hygiene.allow_crate_root]]
 files = [
+    "tests/app_snapshots.rs",
     "tests/fs_async.rs",
     "tests/name_fence.rs",
     "tests/raft_fault_matrix.rs",

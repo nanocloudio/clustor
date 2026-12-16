@@ -14,7 +14,8 @@ name = "committed_entries"
 direction = "input"
 content_type = "OctetStream"
 
-# Images and capture requests from durability.app_snapshot_ctl:
+# Images and capture requests from durability.app_snapshot_ctl, each in
+# the partitioned envelope that says whose it is:
 # `MSG_APP_SNAPSHOT_RESET` / `MSG_APP_SNAPSHOT_CHUNK` (an image to
 # install) and `MSG_APP_SNAPSHOT_REQUEST` (capture the state). Optional;
 # unwired, the example never installs or captures.
@@ -30,9 +31,10 @@ content_type = "OctetStream"
 name = "snapshot_export"
 direction = "output"
 content_type = "OctetStream"
-max_record = 35
+# Envelope (5) + chunk header (28) + state (4).
+max_record = 37
 
-# `MSG_APP_SNAPSHOT_INSTALLED` `[partition_id:u16][index:u64]` to
+# `MSG_APP_SNAPSHOT_INSTALLED` `[index:u64]`, partitioned, to
 # durability.app_install_ack once an installed image is resident: a
 # follower's durability tells raft the install landed only then.
 [[ports]]

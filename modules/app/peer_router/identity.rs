@@ -55,8 +55,8 @@ pub(super) unsafe fn drain_tls_identity(s: &mut ModuleState, sys: &SyscallTable,
     }
 }
 
-/// Ask `operations` to add every owed learner slot (ADD_LEARNER, local
-/// path: `[conn_id:u16 = 0xFFFF][op][replica]`). A command the channel cannot
+/// Ask `operations` to add every owed learner slot to each partition the
+/// node hosts (`ADD_LEARNER`; nobody waits for the answers). A command the channel cannot
 /// take stays owed for the next step; one sent is not sent again.
 ///
 /// # Safety
@@ -76,8 +76,11 @@ pub(super) unsafe fn send_owed_learners(s: &mut ModuleState, sys: &SyscallTable)
         if now < s.learner_ask_at[id as usize] {
             continue;
         }
-        // conn 0xFFFF: no slot is ever numbered so, so the answer reaches no one.
-        let cmd = [0xFF, 0xFF, wire::ADMIN_OP_ADD_LEARNER, id];
+        let mut cmd = [0u8; wire::ADMIN_COMMAND_HDR + 1];
+        cmd[..2].copy_from_slice(&wire::ADMIN_CONN_NONE.to_le_bytes());
+        cmd[2..4].copy_from_slice(&wire::ADMIN_PARTITION_ALL.to_le_bytes());
+        cmd[4] = wire::ADMIN_OP_ADD_LEARNER;
+        cmd[5] = id;
         if wire_channels::channel_write_msg(sys, s.learner_admin, wire::MSG_ADMIN_COMMAND, &cmd) > 0
         {
             s.learner_ask_at[id as usize] = now.saturating_add(LEARNER_REASK_MS);

@@ -3,7 +3,9 @@
 //!
 //! Triggers arrive from the [`wal`](super::wal) component (delivered
 //! in-module at segment rotation) and from the external `trigger`
-//! port (admin ops, downstream coordinators). The DEK epoch is owned
+//! port (admin ops, downstream coordinators). What is exchanged with the
+//! application goes through [`app_ports`](super::app_ports), which gives
+//! each partition its turn. The DEK epoch is owned
 //! by the [`keys`](super::keys) component and handed in each step.
 //! Everything else — durable formats, chunked install transfer, the
 //! app snapshot round-trip — is documented on the struct below.
@@ -14,6 +16,8 @@
 
 #[path = "snap_boot.rs"]
 mod boot;
+#[path = "snap_capture.rs"]
+mod capture;
 #[path = "snap_pointer.rs"]
 mod pointer;
 #[path = "snap_transfer.rs"]
@@ -22,8 +26,9 @@ mod transfer;
 mod writer;
 
 pub use boot::*;
+pub use capture::*;
 use pointer::*;
-use transfer::*;
+pub use transfer::*;
 use writer::*;
 
 use super::abi::SyscallTable;
@@ -135,13 +140,20 @@ const SNAP_PTR_CANDIDATES: usize = SNAP_PTR_SLOTS;
 /// Largest chunk we emit on the wire. Bounded so a single envelope
 /// fits inside MAX_PAYLOAD (64 KiB - 1) with room for the
 /// `MSG_INSTALL_SNAPSHOT` 33-byte header.
-const MAX_CHUNK_BODY: usize = 4 * 1024;
+const MAX_CHUNK_BODY: usize = wire::APP_SNAPSHOT_CHUNK_BODY;
 
-/// How many steps we'll wait for an app snapshot body before giving up
-/// on the capture. At the rig's 1 ms tick this is ~2 s — long enough
-/// for a worker busy draining a commit batch, short enough that a
-/// wedged app only costs one rotation's snapshot.
-const APP_CAPTURE_TIMEOUT_TICKS: u32 = 2000;
+/// How long a capture may go without a chunk landing before it is given
+/// up: long enough for a worker busy draining a commit batch, short
+/// enough that a wedged partition costs the others waiting their turn
+/// little. Time the disk takes over a chunk is not counted.
+const APP_CAPTURE_IDLE_MS: u64 = 2000;
+/// The fewest steps that idle time spans, so a host that stalled the
+/// whole process does not read as a silent app.
+const APP_CAPTURE_IDLE_STEPS: u32 = 64;
+/// How long an install may go without a chunk before its file is given
+/// up: the leader re-sends from the start, and until then the write
+/// stream would be closed to captures.
+const INSTALL_IDLE_MS: u64 = 30_000;
 
 /// Plaintext one sealed chunk carries: the transfer chunk size, so a
 /// sealed body reads back in exactly the pieces an unsealed one does.
@@ -167,7 +179,6 @@ pub struct Snapshot {
     pub inbox_import: super::inbox::Inbox,
     pub inbox_install_req: super::inbox::Inbox,
     pub in_import: i32, // in[4]: import chunks from replicator (InstallSnapshot RPC)
-    pub in_trigger: i32, // in[5]: external SnapshotTrigger (wal rotation arrives in-module)
     pub in_install_request: i32, // in[6]: MSG_SNAPSHOT_INSTALL_REQUEST from replicator
     pub out_export: i32, // out[5]: export chunks to replicator (peer transfer)
     pub out_manifest: i32, // out[6]: manifest auth to peer_router (deferred)
@@ -296,6 +307,8 @@ pub struct Snapshot {
     /// we discard the install attempt and wait for the leader to
     /// re-send from offset 0.
     in_progress_offset: u64,
+    /// When its last chunk was taken (`INSTALL_IDLE_MS`).
+    in_progress_seen_ms: u64,
     /// Body length of the snapshot most recently written or read. The
     /// BODY ITSELF is never held in module state — it streams to and
     /// from the snapshot file, so its size is bounded by the
@@ -347,13 +360,27 @@ pub struct Snapshot {
     /// manifest-only and this whole path is inert.
     pub out_app_ctl: i32,
     pub in_app_body: i32,
+    /// A trigger asks for a capture, which starts when this slot's turn
+    /// comes (`app_ports`): `(term, index)` is where the log stood.
+    capture_wanted: bool,
+    capture_hint: (Term, Index),
     /// A capture has been requested and we're waiting for the body.
     /// Triggers arriving meanwhile are dropped (the next rotation
     /// re-fires), so this never queues.
     app_capture_pending: bool,
-    /// Ticks since the request went out — bounds the wait so a wedged
-    /// or silent app can't block snapshotting forever.
-    app_capture_ticks: u32,
+    /// The id its request carried: a chunk under any other is dropped.
+    capture_id: u32,
+    /// When the capture last moved, and the steps since — bounds the wait
+    /// so a wedged or silent app can't block snapshotting forever.
+    capture_seen_ms: u64,
+    capture_idle_steps: u32,
+    /// Frames from the app that answer no capture or transfer under way.
+    app_frames_stale: u32,
+    /// The last local snapshot has still to be told to consensus, and to
+    /// the app (`MSG_APP_SNAPSHOT_DURABLE`): each port is shared by every
+    /// partition, so either may have had no room.
+    installed_owed: bool,
+    durable_owed: bool,
     app_bodies_received: u32,
     app_captures_timed_out: u32,
     /// The capture path, counted at each link so a snapshot that never
@@ -426,7 +453,12 @@ pub struct Snapshot {
     xfer_target: u8,
     xfer_id: u32,
     xfer_leader_term: u64,
-    xfer_ticks: u32,
+    /// When the transfer last moved (`XFER_STALL_MS`).
+    xfer_seen_ms: u64,
+    /// A peer's request waiting for this slot's turn (latest wins): whom
+    /// to answer, the leader's commit index and its term.
+    xfer_wanted: bool,
+    xfer_want: (u8, Index, Term),
     xfer_expect_off: u64,
     /// The log position the copy in flight is labelled with: the wal keeps
     /// what follows it (the peer replays from there) while the transfer
@@ -470,7 +502,8 @@ pub struct Snapshot {
     rs_total: u64,
     rs_off: u64,
     rs_file: i32,
-    rs_ticks: u32,
+    /// When the wait for the app's acknowledgement began.
+    rs_wait_ms: u64,
     rs_held: u16,
     rs_reader: ChunkReader,
     rs_buf: [u8; wire::APP_SNAPSHOT_HDR + MAX_CHUNK_BODY],
@@ -581,9 +614,9 @@ pub struct Snapshot {
 const XFER_IDLE: u8 = 0;
 const XFER_ASKED: u8 = 1;
 const XFER_RELAYING: u8 = 2;
-/// Steps a transfer may go without the app producing or the link taking
-/// a frame before it is abandoned (the peer re-raises its request).
-const XFER_STALL_TICKS: u32 = 30_000;
+/// How long a transfer may go without the app producing or the link
+/// taking a frame before it is abandoned (the peer re-raises its request).
+const XFER_STALL_MS: u64 = 30_000;
 /// How long after a transfer's last frame the wal still keeps the log the
 /// peer replays from the copy's position.
 const XFER_HOLD_MS: u64 = 120_000;
@@ -596,14 +629,13 @@ const RS_SENDING: u8 = 1;
 const RS_AWAIT_ACK: u8 = 2;
 const RS_DONE: u8 = 3;
 const RS_FAILED: u8 = 4;
-/// Steps a peer install waits for the app's acknowledgement.
-const RS_ACK_TICKS: u32 = 120_000;
+/// How long a peer install waits for the app's acknowledgement.
+const RS_ACK_MS: u64 = 120_000;
 
 pub unsafe fn init(s: &mut Snapshot) {
     s.inbox_import = super::inbox::Inbox::new();
     s.inbox_install_req = super::inbox::Inbox::new();
     s.in_import = -1;
-    s.in_trigger = -1;
     s.in_install_request = -1;
     s.out_export = -1;
     s.out_manifest = -1;
@@ -650,6 +682,7 @@ pub unsafe fn init(s: &mut Snapshot) {
     s.in_progress_last_term = 0;
     s.in_progress_active = false;
     s.in_progress_offset = 0;
+    s.in_progress_seen_ms = 0;
     s.body_len = 0;
     s.install_had_fs = false;
     s.capture_had_fs = false;
@@ -659,8 +692,15 @@ pub unsafe fn init(s: &mut Snapshot) {
     s.wterm = 0;
     s.windex = 0;
     s.wlast_term = 0;
+    s.capture_wanted = false;
+    s.capture_hint = (0, 0);
     s.app_capture_pending = false;
-    s.app_capture_ticks = 0;
+    s.capture_id = 0;
+    s.capture_seen_ms = 0;
+    s.capture_idle_steps = 0;
+    s.app_frames_stale = 0;
+    s.installed_owed = false;
+    s.durable_owed = false;
     s.app_bodies_received = 0;
     s.app_captures_timed_out = 0;
     s.triggers_seen = 0;
@@ -689,7 +729,9 @@ pub unsafe fn init(s: &mut Snapshot) {
     s.xfer_target = 0;
     s.xfer_id = 0;
     s.xfer_leader_term = 0;
-    s.xfer_ticks = 0;
+    s.xfer_seen_ms = 0;
+    s.xfer_wanted = false;
+    s.xfer_want = (0, 0, 0);
     s.xfer_expect_off = 0;
     s.xfer_floor_index = 0;
     s.xfer_floor_until_ms = 0;
@@ -703,6 +745,7 @@ pub unsafe fn init(s: &mut Snapshot) {
     s.rs_phase = RS_IDLE;
     s.rs_install = false;
     s.rs_relay = false;
+    s.rs_wait_ms = 0;
     s.rs_file = -1;
     s.rs_held = 0;
     s.rs_reader = ChunkReader::new(0, 0, wire::Membership::default());
@@ -1030,20 +1073,6 @@ pub fn on_wal_high_water(s: &mut Snapshot, term: Term, index: Index) {
 /// `&SyscallTable` per the module ABI.
 pub unsafe fn on_trigger(s: &mut Snapshot, sys: &SyscallTable, term: Term, index: Index) -> bool {
     s.triggers_seen = s.triggers_seen.saturating_add(1);
-    // A body being handed to the app (an install, a boot restore) owns the
-    // control channel and the sealing buffer until it lands; the next
-    // rotation re-fires this trigger.
-    if s.rs_phase != RS_IDLE || s.pi_signal_owed {
-        s.triggers_deferred = s.triggers_deferred.saturating_add(1);
-        return false;
-    }
-    // The single write stream is another snapshot's (an install landing,
-    // or a finish still being decided): the next rotation re-fires this
-    // trigger rather than finishing — or interleaving with — that stream.
-    if s.w_phase != W_IDLE && !(s.app_capture_pending && s.w_for == OWNER_CAPTURE) {
-        s.triggers_deferred = s.triggers_deferred.saturating_add(1);
-        return false;
-    }
     // No retention gate here. A snapshot is the STATE at `index` and
     // is always safe to take; what a retention floor protects is the
     // ENTRIES below it, and those are retired by the wal's segment
@@ -1052,28 +1081,34 @@ pub unsafe fn on_trigger(s: &mut Snapshot, sys: &SyscallTable, term: Term, index
     // compaction point back to the application's retention window —
     // days of log to replay at boot for a broker with a Kafka
     // retention policy.
-    // With an app state machine wired, the snapshot is only
-    // meaningful once we hold its state. Ask for a capture and stop
-    // here; the body's own (term, index) — which may have advanced
-    // past this trigger — drives finalisation in the app-body path.
-    // BOTH capture ports must be wired: with `out_app_ctl` alone the
-    // request can never be answered and `app_capture_pending` never
-    // clears (the timeout lives on the reply drain), deferring every
-    // future snapshot forever.
-    if s.out_app_ctl >= 0 && s.in_app_body < 0 {
-        dev_log(sys, 2, b"[snap] app body port unwired".as_ptr(), 28);
-    }
-    if s.out_app_ctl >= 0 && s.in_app_body >= 0 {
+    // With an app state machine wired, the snapshot is only meaningful
+    // once we hold its state. Want a capture and stop here: it starts when
+    // this partition's turn comes (`app_ports`), and the body's own
+    // (term, index) — which may have advanced past this trigger — drives
+    // finalisation in the app-body path.
+    if app_wired(s) {
         if s.app_capture_pending {
             // One capture in flight at a time; the next rotation
             // re-fires this trigger.
             s.triggers_deferred = s.triggers_deferred.saturating_add(1);
             return false;
         }
-        if request_app_capture(s, sys, term, index) {
-            s.app_capture_pending = true;
-            s.app_capture_ticks = 0;
-        }
+        s.capture_wanted = true;
+        s.capture_hint = (term, index);
+        return false;
+    }
+    if s.out_app_ctl >= 0 {
+        // The request could never be answered, and a manifest without the
+        // app's state must not stand in for it.
+        dev_log(sys, 2, b"[snap] app body port unwired".as_ptr(), 28);
+        return false;
+    }
+    // The write stream is another snapshot's (an install landing, or a
+    // finish still being decided), or an install is yet to be signalled:
+    // the next rotation re-fires this trigger rather than finishing — or
+    // interleaving with — that one.
+    if s.rs_phase != RS_IDLE || s.pi_signal_owed || s.w_phase != W_IDLE {
+        s.triggers_deferred = s.triggers_deferred.saturating_add(1);
         return false;
     }
     // No app provider on this graph — manifest-only snapshot.
@@ -1083,8 +1118,9 @@ pub unsafe fn on_trigger(s: &mut Snapshot, sys: &SyscallTable, term: Term, index
 }
 
 /// Per-step bound: ≤4 frames per input family (retention floors,
-/// external triggers, install requests, import chunks) + at most one
-/// app-body chunk + at most one demand-triggered capture. Returns
+/// triggers, install requests, import chunks) + at most one
+/// demand-triggered capture. The app's frames arrive through `app_ports`.
+/// Returns
 /// whether this step performed a synchronous disk op whose cold
 /// first-touch can exceed the step deadline (the module returns Burst
 /// for it — see the composite dispatch).
@@ -1120,6 +1156,7 @@ pub unsafe fn step(s: &mut Snapshot, sys: &SyscallTable) -> bool {
         p = log_field(&mut hb, p, b" pend=", s.app_capture_pending as u32);
         p = log_field(&mut hb, p, b" bodies=", s.app_bodies_received);
         p = log_field(&mut hb, p, b" tmo=", s.app_captures_timed_out);
+        p = log_field(&mut hb, p, b" stale=", s.app_frames_stale);
         p = log_field(&mut hb, p, b" def=", s.triggers_deferred);
         p = log_field(&mut hb, p, b" taken=", s.snapshots_taken);
         p = log_field(&mut hb, p, b" last=", s.last_snapshot_index as u32);
@@ -1136,31 +1173,16 @@ pub unsafe fn step(s: &mut Snapshot, sys: &SyscallTable) -> bool {
     drive_writer(s, sys);
     complete_writer(s, sys);
     unlink_step(s, sys);
+    flush_owed(s, sys);
+    if s.app_capture_pending && writer_holds_input(s) {
+        // The disk's time, not the app's.
+        capture_moved(s, now);
+    }
     if writer_holds_input(s) || s.boot_phase == BOOT_LOAD || s.boot_phase == BOOT_EMIT {
         return cold_fs;
     }
 
-    // 1. External snapshot triggers.
-    if s.in_trigger >= 0 {
-        for _ in 0..4 {
-            let Some((msg_type, plen)) = wire_channels::next_msg(sys, s.in_trigger, &mut s.msg_buf)
-            else {
-                break;
-            };
-            let trig = if msg_type == wire::MSG_SNAPSHOT_TRIGGER {
-                wire::decode_term_index(&s.msg_buf[..plen as usize])
-            } else {
-                None
-            };
-            if let Some((term, index)) = trig {
-                if on_trigger(s, sys, term, index) {
-                    cold_fs = true;
-                }
-            }
-        }
-    }
-
-    // 2b. On-demand install requests from replicator. When a
+    // 1. On-demand install requests from replicator. When a
     //     follower's next_index falls below our WAL retention floor,
     //     the replicator hits a NOT_FOUND WAL reply and asks us to
     //     re-broadcast the most recent snapshot.
@@ -1172,187 +1194,74 @@ pub unsafe fn step(s: &mut Snapshot, sys: &SyscallTable) -> bool {
     //     particular never rotates) leaves every install request
     //     unread and the lagging follower livelocks on NOT_FOUND
     //     refetches forever.
-    if s.in_install_request >= 0 {
-        let mut demand_trigger = false;
-        let mut admin_trigger = false;
-        for _ in 0..4 {
-            let Some((msg_type, plen)) = s.inbox_install_req.next(sys, &mut s.msg_buf) else {
-                break;
-            };
-            // An operator's `/admin/snapshot`, applied by raft and sent on
-            // the same port: a capture at the WAL high-water, as a
-            // rotation's is.
-            if msg_type == wire::MSG_SNAPSHOT_TRIGGER {
-                admin_trigger = true;
-                continue;
-            }
-            if msg_type != wire::MSG_SNAPSHOT_INSTALL_REQUEST {
-                continue;
-            }
-            let Some((target, commit, leader_term)) =
-                wire::decode_snapshot_install_request(&s.msg_buf[..plen as usize])
-            else {
-                continue;
-            };
-            // With an app state machine the install is its portable copy,
-            // asked for now; never this node's stored body (a disk store's
-            // is a marker only this node can adopt) nor a bare manifest
-            // (which a peer would adopt with no state behind it).
-            if s.out_app_ctl >= 0 && s.in_app_body >= 0 {
-                xfer_ask(s, sys, target, commit, leader_term);
-                continue;
-            }
-            if s.last_snapshot_index == 0 {
-                demand_trigger = true;
-            } else {
-                // Answered once the composite has the term of the entry
-                // there ([`resolve_install`]).
-                s.install_wanted = commit;
-                s.install_leader_term = leader_term;
-            }
+    let mut demand_trigger = false;
+    let mut admin_trigger = false;
+    for _ in 0..4 {
+        let Some((msg_type, plen)) = s.inbox_install_req.next(sys, &mut s.msg_buf) else {
+            break;
+        };
+        // An operator's `/admin/snapshot`, applied by raft and sent on
+        // the same port, or a frame on the `trigger` port: a capture
+        // at the WAL high-water, as a rotation's is.
+        if msg_type == wire::MSG_SNAPSHOT_TRIGGER {
+            admin_trigger = true;
+            continue;
         }
-        // At most one demand capture per step, and none while an app
-        // capture is already in flight (each lagging follower re-raises
-        // its request once per hold; funnelling them all into
-        // on_trigger would spam triggers_deferred without adding work).
-        if demand_trigger && !s.app_capture_pending && hw_index > 0 {
-            // Debug, not info: a blocked retention floor or a refused
-            // app capture leaves this branch re-entered on every
-            // re-raised request.
-            dev_log(sys, 4, b"[snap] demand trigger".as_ptr(), 21);
-            if on_trigger(s, sys, hw_term, hw_index) {
-                cold_fs = true;
-            }
-            // Manifest-only graphs finalise synchronously: the NEXT
-            // request (re-raised when the follower's hold expires) is
-            // served from `last_snapshot_index`. App-state graphs
-            // finalise via the app-body path above.
-        } else if admin_trigger && hw_index > 0 {
-            dev_log(sys, 2, b"[snap] admin trigger".as_ptr(), 20);
-            if on_trigger(s, sys, hw_term, hw_index) {
-                cold_fs = true;
-            }
+        if msg_type != wire::MSG_SNAPSHOT_INSTALL_REQUEST {
+            continue;
+        }
+        let Some((target, commit, leader_term)) =
+            wire::decode_snapshot_install_request(&s.msg_buf[..plen as usize])
+        else {
+            continue;
+        };
+        // With an app state machine the install is its portable copy,
+        // asked for now; never this node's stored body (a disk store's
+        // is a marker only this node can adopt) nor a bare manifest
+        // (which a peer would adopt with no state behind it).
+        if app_wired(s) {
+            xfer_ask(s, sys, target, commit, leader_term);
+            continue;
+        }
+        if s.last_snapshot_index == 0 {
+            demand_trigger = true;
+        } else {
+            // Answered once the composite has the term of the entry
+            // there ([`resolve_install`]).
+            s.install_wanted = commit;
+            s.install_leader_term = leader_term;
+        }
+    }
+    // At most one demand capture per step, and none while an app
+    // capture is already in flight (each lagging follower re-raises
+    // its request once per hold; funnelling them all into
+    // on_trigger would spam triggers_deferred without adding work).
+    if demand_trigger && !s.app_capture_pending && hw_index > 0 {
+        // Debug, not info: a blocked retention floor or a refused
+        // app capture leaves this branch re-entered on every
+        // re-raised request.
+        dev_log(sys, 4, b"[snap] demand trigger".as_ptr(), 21);
+        if on_trigger(s, sys, hw_term, hw_index) {
+            cold_fs = true;
+        }
+        // Manifest-only graphs finalise synchronously: the NEXT
+        // request (re-raised when the follower's hold expires) is
+        // served from `last_snapshot_index`. App-state graphs
+        // finalise via the app-body path above.
+    } else if admin_trigger && hw_index > 0 {
+        dev_log(sys, 2, b"[snap] admin trigger".as_ptr(), 20);
+        if on_trigger(s, sys, hw_term, hw_index) {
+            cold_fs = true;
         }
     }
 
-    // 2c. App state-machine snapshot bodies. The body's
-    //     own (term, index) is authoritative — the app may have
-    //     applied past the trigger that prompted the capture.
-    //     The same port carries a portable export's chunks, relayed to
-    //     the peer that asked; a frame the export port has not taken
-    //     holds everything behind it.
-    if s.in_app_body >= 0 && s.xfer_held_len > 0 {
+    // 2. A capture or a transfer whose stream stopped is given up.
+    capture_bound(s, sys, now);
+    if s.xfer_held_len > 0 {
         xfer_flush(s, sys);
     }
-    if s.in_app_body >= 0 && s.xfer_phase != XFER_IDLE {
-        s.xfer_ticks = s.xfer_ticks.saturating_add(1);
-        if s.xfer_ticks > XFER_STALL_TICKS {
-            xfer_abandon(s, sys);
-        }
-    }
-    if s.in_app_body >= 0
-        && (s.app_capture_pending || s.xfer_phase != XFER_IDLE)
-        && s.xfer_held_len == 0
-    {
-        if wire_channels::readable(sys, s.in_app_body) {
-            let (msg_type, plen) =
-                wire_channels::channel_read_msg(sys, s.in_app_body, &mut s.msg_buf);
-            let pl = plen as usize;
-            if msg_type == wire::MSG_APP_SNAPSHOT_EXPORT_CHUNK {
-                xfer_relay(s, sys, pl);
-            }
-            let chunk = if s.app_capture_pending
-                && msg_type == wire::MSG_APP_SNAPSHOT_CHUNK
-                && pl >= wire::APP_SNAPSHOT_HDR
-            {
-                wire::decode_term_index(&s.msg_buf[..pl])
-            } else {
-                None
-            };
-            if let Some((term, index)) = chunk {
-                let offset = u64::from_le_bytes([
-                    s.msg_buf[16],
-                    s.msg_buf[17],
-                    s.msg_buf[18],
-                    s.msg_buf[19],
-                    s.msg_buf[20],
-                    s.msg_buf[21],
-                    s.msg_buf[22],
-                    s.msg_buf[23],
-                ]) as usize;
-                let done = s.msg_buf[24] != 0;
-                let body_len = pl - wire::APP_SNAPSHOT_HDR;
-                // Strict in-order accumulation, streamed straight to
-                // the snapshot file: a captured body is bounded by the
-                // filesystem, not by module state. An install in flight
-                // owns the single write file, so a capture that collides
-                // with one is abandoned and the next rotation re-fires.
-                let expected = s.app_body_len as usize;
-                let start_ok = if offset == 0 {
-                    if s.in_progress_active {
-                        false
-                    } else {
-                        let m = s.cfg.at(index);
-                        let (started, had_fs) = snap_begin(s, sys, term, index, term, m);
-                        s.capture_had_fs = had_fs;
-                        if started {
-                            s.w_for = OWNER_CAPTURE;
-                        }
-                        started || !had_fs
-                    }
-                } else {
-                    // The stream must still be this capture's: an install
-                    // restarted meanwhile owns the write stream now.
-                    (s.w_phase != W_IDLE && s.w_for == OWNER_CAPTURE) || !s.capture_had_fs
-                };
-                if offset != expected || !start_ok {
-                    snap_abort(s, sys);
-                    s.app_body_len = 0;
-                    s.app_capture_pending = false;
-                    s.app_capture_ticks = 0;
-                    s.triggers_deferred = s.triggers_deferred.saturating_add(1);
-                } else {
-                    let mut ok = true;
-                    if body_len > 0 && s.capture_had_fs {
-                        ok = snap_append(s, sys, wire::APP_SNAPSHOT_HDR, body_len);
-                    }
-                    // A stream that failed after its last append was taken
-                    // has nothing to finish: never publish it as a fresh
-                    // (empty) snapshot.
-                    if ok && done && s.capture_had_fs && s.w_phase == W_IDLE {
-                        snap_abort(s, sys);
-                        ok = false;
-                    }
-                    if !ok {
-                        s.app_body_len = 0;
-                        s.app_capture_pending = false;
-                        s.app_capture_ticks = 0;
-                        s.triggers_deferred = s.triggers_deferred.saturating_add(1);
-                    } else {
-                        s.app_body_len = (offset + body_len) as u32;
-                        if done {
-                            s.app_bodies_received = s.app_bodies_received.saturating_add(1);
-                            s.app_capture_pending = false;
-                            s.app_capture_ticks = 0;
-                            cold_fs = true; // finalise persists the manifest
-                            finalize_local_snapshot(s, sys, term, index);
-                            s.app_body_len = 0;
-                        }
-                    }
-                }
-            }
-        } else if s.app_capture_pending {
-            // Bound the wait: a silent app (encode failed, or the
-            // state outgrew its export budget) must not wedge
-            // snapshotting for good.
-            s.app_capture_ticks = s.app_capture_ticks.saturating_add(1);
-            if s.app_capture_ticks > APP_CAPTURE_TIMEOUT_TICKS {
-                s.app_capture_pending = false;
-                s.app_capture_ticks = 0;
-                s.app_captures_timed_out = s.app_captures_timed_out.saturating_add(1);
-                dev_log(sys, 3, b"[snap] app timeout".as_ptr(), 18);
-            }
-        }
+    if export_active(s) && now.saturating_sub(s.xfer_seen_ms) > XFER_STALL_MS {
+        xfer_abandon(s, sys);
     }
 
     // 3. Drain incoming chunks (InstallSnapshot RPC from leader).
@@ -1375,11 +1284,19 @@ pub unsafe fn step(s: &mut Snapshot, sys: &SyscallTable) -> bool {
                 cold_fs = true; // chunk ingest persists to disk
             }
         }
+        if s.in_progress_active
+            && s.install_had_fs
+            && now.saturating_sub(s.in_progress_seen_ms) > INSTALL_IDLE_MS
+        {
+            if s.w_for == OWNER_INSTALL {
+                snap_abort(s, sys);
+            }
+            s.in_progress_active = false;
+            dev_log(sys, 2, b"[snap] install idle".as_ptr(), 19);
+        }
     }
 
-    // 3b. The app's acknowledgements of installs it holds, and the
-    //     hand-off of an installed body a step at a time.
-    drain_app_acks(s, sys);
+    // 3b. The hand-off of an installed body to the app, a step at a time.
     if s.rs_phase != RS_IDLE && s.rs_install {
         restore_step(s, sys);
         match s.rs_phase {
@@ -1442,7 +1359,7 @@ pub unsafe fn resolve_install<F: Fn(Index) -> Option<Term>>(
 }
 
 /// Readings in [`samples`].
-pub const METRICS: usize = 11;
+pub const METRICS: usize = 12;
 
 /// What this component reports, in the order the manifest lists it.
 #[must_use]
@@ -1469,6 +1386,9 @@ pub fn samples(s: &Snapshot) -> [ring_metrics::Sample; METRICS] {
             "snap_app_captures_timed_out",
             i64::from(s.app_captures_timed_out),
         ),
+        // Frames from the app dropped because they answer no capture or
+        // transfer under way: the tail of one given up on.
+        ring_metrics::counter("snap_app_frames_stale", i64::from(s.app_frames_stale)),
         // Snapshot names published or retired without a name fence. Non-zero
         // means a recovery root's discoverability rests on the provider's own
         // flushing policy; the strict posture refuses the publication instead
@@ -1574,19 +1494,8 @@ unsafe fn capture_done(s: &mut Snapshot, sys: &SyscallTable, durable: bool, ptr_
     // Tell raft the local snapshot is durable so it advances the WAL
     // compaction floor (the leader-local leg of
     // `drain_snapshot_installed` — without this signal a leader never
-    // retires segments). Same durable-or-no-FS gate as the import
-    // path; skipped when the port is unwired or briefly full (the next
-    // trigger re-signals).
-    if s.out_installed >= 0 && wire_channels::writable(sys, s.out_installed) {
-        let mut buf = [0u8; wire::SNAPSHOT_INSTALLED_LEN];
-        let state = if blen > 0 {
-            wire::SNAPSHOT_HAS_STATE
-        } else {
-            0
-        };
-        wire::encode_snapshot_installed(&mut buf, term, index, term, s.wmembership, state);
-        write_installed(s, sys, wire::MSG_SNAPSHOT_INSTALLED, &buf);
-    }
+    // retires segments). Same durable-or-no-FS gate as the import path.
+    //
     // Tell the app the snapshot at `index` is now DURABLE, on the same
     // control channel that carries REQUEST/RESET. An app worker gates its
     // GC floor on this: local export completion is NOT proof of durability,
@@ -1594,18 +1503,50 @@ unsafe fn capture_done(s: &mut Snapshot, sys: &SyscallTable, durable: bool, ptr_
     // force WAL replay to read compacted-away state. Gated on `had_fs` —
     // which here implies `durable` (the `!durable && had_fs` early-return
     // fired otherwise; `!had_fs` is an in-memory graph with nothing durable
-    // to acknowledge). Skipped when the port is unwired or briefly full;
-    // the next rotation re-signals, and the worker's floor simply lags.
-    if had_fs && s.out_app_ctl >= 0 && wire_channels::writable(sys, s.out_app_ctl) {
-        let mut buf = [0u8; 16];
-        buf[..8].copy_from_slice(&term.to_le_bytes());
-        buf[8..].copy_from_slice(&index.to_le_bytes());
-        wire_channels::channel_write_msg(sys, s.out_app_ctl, wire::MSG_APP_SNAPSHOT_DURABLE, &buf);
-    }
+    // to acknowledge).
+    s.installed_owed = s.out_installed >= 0;
+    s.durable_owed = had_fs && s.out_app_ctl >= 0;
+    flush_owed(s, sys);
     // Exactly-one-snapshot steady state: retire the previous manifest
     // only after the new one is durable.
     if durable {
         unlink_prev_snapshot(s, sys, prev_index, index);
     }
     s.snapshots_taken += 1;
+}
+
+/// Send what is owed about the last local snapshot: the signal to
+/// consensus and the notice to the app. Each stays owed until its port
+/// takes it.
+///
+/// # Safety
+/// Exclusive `&mut Snapshot`; `sys` must reach live kernel routines.
+unsafe fn flush_owed(s: &mut Snapshot, sys: &SyscallTable) {
+    let (term, index) = (s.last_snapshot_term, s.last_snapshot_index);
+    if s.installed_owed {
+        let mut buf = [0u8; wire::SNAPSHOT_INSTALLED_LEN];
+        let state = if s.last_snapshot_bytes > 0 {
+            wire::SNAPSHOT_HAS_STATE
+        } else {
+            0
+        };
+        wire::encode_snapshot_installed(
+            &mut buf,
+            term,
+            index,
+            term,
+            s.last_snapshot_membership,
+            state,
+        );
+        if write_installed(s, sys, wire::MSG_SNAPSHOT_INSTALLED, &buf) > 0 {
+            s.installed_owed = false;
+        }
+    }
+    if s.durable_owed {
+        let mut buf = [0u8; 16];
+        wire::encode_term_index(&mut buf, term, index);
+        if write_app_ctl(s, sys, wire::MSG_APP_SNAPSHOT_DURABLE, &buf) > 0 {
+            s.durable_owed = false;
+        }
+    }
 }

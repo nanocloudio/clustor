@@ -1,5 +1,6 @@
 //! partitions — the newest state of each partition this node hosts, which
-//! `/readyz`, `/why` and `/status` are answered from.
+//! `/readyz`, `/why` and `/status` are answered from, and which an admin
+//! command is checked against (`admin::on_command`).
 //!
 //! A row is never evicted. A partition past [`PARTITION_ROWS`] has none, and
 //! the node then answers not ready, for it cannot vouch for all it hosts.
@@ -117,8 +118,23 @@ pub fn raft_hold(p: &Partitions) -> u8 {
         .fold(0, u8::max)
 }
 
+/// The node's partition, if it hosts exactly one.
+pub fn only(p: &Partitions) -> Option<u16> {
+    let (_, first) = next(p, 0)?;
+    let alone = p.left_out.is_none() && next(p, u32::from(first.partition_id) + 1).is_none();
+    alone.then_some(first.partition_id)
+}
+
+/// Whether this node may host `partition_id`: it does, or it cannot be ruled
+/// out, no partition having reported yet or one having no row.
+pub fn may_host(p: &Partitions, partition_id: u16) -> bool {
+    let mut hosted = p.rows.iter().filter(|r| r.state.is_some()).peekable();
+    p.left_out.is_some()
+        || hosted.peek().is_none()
+        || hosted.any(|r| r.partition_id == partition_id)
+}
+
 /// The state, and its row, of the lowest partition id at or above `from`.
-#[cfg(feature = "http")]
 pub fn next(p: &Partitions, from: u32) -> Option<(&Row, &PartitionState)> {
     p.rows
         .iter()

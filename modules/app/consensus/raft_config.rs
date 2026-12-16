@@ -413,13 +413,15 @@ pub(super) fn queued_at(s: &Raft) -> Index {
 /// would be judged against a configuration about to change underneath
 /// it — two transitions open at once. The term's no-op committing
 /// settles every earlier term's entries; apply reaching our last config
-/// entry, with apply's admin seam drained, settles ours.
+/// entry, with apply's admin seam drained, settles ours. An admin op not
+/// yet appended may be a freeze, which is a config entry too.
 pub(super) fn config_settled(s: &Raft) -> bool {
     let through = s.term_first_index.max(s.config_fence);
     s.term_first_index != 0
         && s.commit_index >= s.term_first_index
         && s.apply_index_hint >= through
         && s.admin_seam_empty
+        && s.staged_admin.len == 0
 }
 
 /// Append the `CONFIG_CHANGE_OP_FORCE` entry: the configuration

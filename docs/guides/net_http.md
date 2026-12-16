@@ -91,6 +91,10 @@ surface=7107f9ae5522d14dd5d885d5f9afb8ba7910ed85725d1acc7419280294f9e2e0
 partition=0 ready=1 role=leader term=4 leader=0 last=812 commit=812 applied=812 durable=812 voters=0,1,2 learners=- joint=- hold=none lag=1:0,2:14 age_ms=120
 ```
 
+A node with more partitions than one answer holds ends the text with
+`truncated=1`. `GET /status?from=<id>` starts at that partition, so ask
+again from the one after the last you were given.
+
 Nodes whose digests differ do not speak the same wire, and `peer_router`
 keeps them apart. `ready` is the partition's part of `/readyz`, which is 200
 only when every partition's is 1. `-` is a value the node does not know or has none of. `lag` is each
@@ -104,7 +108,15 @@ byte; and the control-plane ops `migrate-begin`, `migrate-phase-done`,
 `migrate-abort`, `placement-topology`, `tenant-quota` and `shard-map`.
 Membership ops are the leader's: a follower passes them on and answers
 with the leader's outcome, or 421 when it knows no leader or hears nothing
-back. The `clustor` CLI's online verbs post them.
+back. So are `freeze`, `thaw` and `durability-mode`. The `clustor` CLI's
+online verbs post them.
+
+`?partition=<id>` names the partition the op is for, as in `POST
+/admin/snapshot?partition=1`. Only a node that hosts one partition takes
+a command without it; with several the answer is 400 and nothing is done.
+A partition the node does not host is 404, as is one named for a
+control-plane op. To act on every partition, send one request for each, or
+let `clustor --partition all` do it.
 
 `POST /admin/<op>` is admitted through the `rbac` component like
 every other admin command. HTTP carries no peer identity, so it
@@ -118,8 +130,7 @@ within 5 s (the op may still apply). A graph that does not wire
 consensus' `admin_applied` to operations has no outcome to wait for, and
 answers 202 at admission. Eight admin exchanges wait at once; a ninth
 is answered 503 `admin busy` before its command runs. An unknown op
-name answers 400; a body exceeding the 1 KiB admin envelope answers 503
-(or 413 past the request body bound below). See
+name answers 400; a body over 1019 bytes answers 413. See
 [errors.md](../architecture/errors.md#http-status-behaviour) for the
 full table.
 

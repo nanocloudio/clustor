@@ -29,6 +29,19 @@ Healthy is: one node with `role=leader`, the rest naming it in `leader=`,
 `commit`, and no entry in `lag` that keeps growing. `/readyz` gives the
 same answer per node as 200 or 503.
 
+## Nodes with several partitions
+
+`status` prints a line per partition. Each partition is its own group, with
+its own leader and members, so every command acts on one of them:
+`--partition <id>`. A node that hosts one partition needs no option; a node
+that hosts several refuses a command that does not say.
+
+`--partition all` sends the command once for each partition the node hosts
+and starts every line of output with the partition it is about. If one
+fails the rest are still asked, and the exit code is the worst of them. Run
+it again for those that failed: `admit` and `retire` pass over what is
+already done.
+
 ## Restarting nodes one at a time
 
 For an upgrade or a configuration change, followers first, leader last:
@@ -38,6 +51,8 @@ For an upgrade or a configuration change, followers first, leader last:
 2. For the leader, hand over first: `clustor transfer-leader <other>
    --node <host:port>`, then check `status`. `ok` means the transfer
    began. If the leader has not changed after a few seconds, ask again.
+   A node can lead some partitions and follow in others: hand over each one
+   it leads, with `--partition <id>`.
 3. Stop the node with SIGTERM and let it exit
    ([what it does](running.md#stopping-a-node)).
 4. Start it. Wait for `/readyz` 200 and for its `lag` on the leader to
@@ -58,6 +73,10 @@ clustor retire 2 --node <a working node>   # hands leadership off if needed
 # stop replica 2, empty its wal_dir and meta_dir, start it
 clustor admit 2 --node <a working node>    # learner, caught up, voter
 ```
+
+A node is wiped whole, so with several partitions retire and admit it in
+all of them: add `--partition all` to both commands, and stop the replica
+only when the first has exited 0.
 
 **Retire before wiping.** A voter that comes back empty has forgotten its
 votes and what it acknowledged, and the group still counts on both.
@@ -120,6 +139,7 @@ can be given out again. Whatever compares them must be told of the restore.
 
 Nodes snapshot on their own as segments close. `clustor snapshot --node
 <host:port>` asks one node for one now; its `ok` means asked, not written.
+Add `--partition <id>` or `--partition all` on a node with several.
 A snapshot stays in the node's own store. To keep a copy elsewhere, see
 [backups](#backups).
 
@@ -210,6 +230,10 @@ it does not, one of these is holding it up:
   else filled the disk. Free some space;
 - the graph lacks `consensus.log_maintenance → durability.compact_before`,
   and no segment is ever retired. Add the edge and restart;
+- the log says `[raft] log kept: snapshot has no app state`: the graph feeds
+  a state machine from the log and does not wire its snapshot ports, so the
+  log is the only copy of that state and is never trimmed. Wire the three
+  ports, or add disk;
 - the node runs on Linux without `fixed_segment: 1`. Fluxor's Linux file
   writes report a full disk as a plain failure, so the log says `[wal] FATAL
   group write failed` and the node does not start its own recovery. Free some

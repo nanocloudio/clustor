@@ -121,7 +121,8 @@ that wires one fails validation rather than degrading silently.
 snapshot round trip: the substrate asks the consumer for a payload
 on `app_snapshot_ctl` and takes the bytes back on
 `app_snapshot_body`. `app_install_ack` is where it says an installed
-payload is in place. `cold_read` / `cold_read_reply` read committed entries
+payload is in place. All three carry the partitioned envelope, so one
+state machine serves every partition the module hosts. `cold_read` / `cold_read_reply` read committed entries
 back from the log. Key epochs reach a consumer's certificate
 material on `cert_refresh`; the DEK epoch itself never leaves the
 module.
@@ -185,7 +186,10 @@ entirely; readiness still publishes on `readyz` and `why`.
 `admin_req` carries wire-side admin commands, evaluated against
 identity bindings supplied on `identity`. `admin_requests` accepts
 pre-authorized commands from a graph that runs its own admission
-upstream, answered on `admin_answers` when that is wired. There is no attach point *between* admission and the
+upstream, answered on `admin_answers` when that is wired. A command is
+`[conn_id:u16][partition:u16][op_code][op_body]`; name the partition, or
+`0xFFFF` on a node that hosts one. `raft_commands` carries every consensus
+op, so a graph that leaves it out answers none of them. There is no attach point *between* admission and the
 admin workflow — an authorized command is delivered inside the
 module, so no configuration can route around the role check. The
 *decision* is observable on both sides: `denied` carries the

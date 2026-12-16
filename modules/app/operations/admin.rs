@@ -1,35 +1,34 @@
 //! admin — idempotency-keyed admin workflows.
 //!
 //! Authorized admin commands arrive from the [`rbac`](super::rbac) component
-//! (or pre-authorized on the module's `admin_requests` port), with the
-//! convention `[conn_id:u16 LE][op_code:u8][op_body...]`. Each command is
-//! compared byte-for-byte against its immediate predecessor for idempotency.
+//! (or pre-authorized on the module's `admin_requests` port) as
+//! `[conn_id:u16 LE][partition:u16 LE][op_code:u8][op_body...]`. Each command
+//! is compared byte-for-byte against its immediate predecessor for
+//! idempotency.
 //!
-//! An accepted op takes one of three routes, and the choice is a
-//! property of the op rather than of the caller:
+//! A command for `consensus` acts on one partition, which it names. One that
+//! names none goes to the node's only partition; a node that hosts several,
+//! or has not heard from any, refuses it, so a command meant for the node is
+//! never run on just one of its partitions ([`resolve`]). It is sent as
+//! `[command_id:u32][op_code:u8][op_body...]` to `consensus.admin_proposals`,
+//! under the partition's envelope. What consensus does with it is the op's
+//! property: FREEZE, THAW and DURABILITY_MODE become an entry of the
+//! partition's log, so every replica applies the same change at the same
+//! place in it; a membership op becomes the `CONFIG_CHANGE` entry that
+//! carries the joint-consensus transition; TRANSFER_LEADER and SNAPSHOT act
+//! at once. It reports the outcome as `MSG_ADMIN_APPLIED`, which leaves as
+//! `MSG_ADMIN_RESPONSE([conn_id:u16 LE][status])` on the module's `responses`
+//! port.
 //!
-//! - **Replicated** — FREEZE, THAW, DURABILITY_MODE. Emitted to
-//!   `consensus.proposals` as a `MSG_CLIENT_PROPOSAL` whose body is
-//!   `[ADMIN_MAGIC:8][command_id:u32][op_code:u8][op_body...]`, so every
-//!   replica applies the same change at the same log position.
-//! - **Local** — TRANSFER_LEADER, SNAPSHOT, and the membership ops
-//!   ADD_VOTER / REMOVE_VOTER / ADD_LEARNER / REMOVE_LEARNER. Sent as a
-//!   tagged envelope `[command_id:u32][op_code:u8][op_body...]` to
-//!   `consensus.admin_proposals`. Membership travels this way because
-//!   `consensus` turns it into a `CONFIG_CHANGE` entry itself: the
-//!   joint-consensus transition is what must be replicated, not the
-//!   operator's request for it.
-//! - **Controller** — the migration, placement, tenant-quota and
-//!   shard-map ops, sent as `MSG_MIGRATION_COMMAND` on `out_migration`.
-//!   The state machine's own durable phase record is the source of
-//!   truth, so replicating the command as well would be a second
-//!   ordering of the same decision. A graph with no controller wired
-//!   refuses these rather than accepting a command nothing will run.
+//! The migration, placement, tenant-quota and shard-map ops belong to no
+//! partition: they go as `MSG_MIGRATION_COMMAND` on `out_migration` to the
+//! controller, whose own durable phase record is the source of truth, so
+//! replicating the command as well would be a second ordering of the same
+//! decision. A graph with no controller wired refuses these rather than
+//! accepting a command nothing will run.
 //!
-//! Either of the first two acks via `MSG_ADMIN_APPLIED`, after which the
-//! component emits `MSG_ADMIN_RESPONSE([conn_id:u16 LE][status])` on the
-//! module's `responses` port. An op outside the supported set is
-//! answered `ADMIN_STATUS_UNSUPPORTED` without being staged.
+//! An op outside the supported set is answered `ADMIN_STATUS_UNSUPPORTED`
+//! without being sent anywhere.
 //!
 //! Idempotency is in-memory and deliberately narrow: it collapses only a
 //! *rapid retransmit* — a command identical to the one immediately preceding
@@ -43,7 +42,8 @@
 //! worst re-applies an idempotent op.
 
 use super::abi::SyscallTable;
-use super::{dev_log, dev_report_step_effect, step_effect};
+use super::partitions::{self, Partitions};
+use super::{dev_log, dev_micros, dev_report_step_effect, step_effect};
 use super::{wire, wire_channels};
 
 const CMD_RING: usize = 16;
@@ -51,13 +51,9 @@ const CMD_RING: usize = 16;
 /// Size of every envelope staging buffer in this component (matches
 /// the 1 KiB channel-message scratch).
 const ENV_BUF: usize = 1024;
-/// Longest command (`[op_code][op_body...]`) an admin envelope can
-/// carry: the replicated form prepends `ADMIN_MAGIC` (8) +
-/// `command_id` (4) inside the same `ENV_BUF`-sized buffer, so the
-/// command must leave 12 bytes of header room. Commands past this
-/// bound are refused (`ADMIN_STATUS_REJECTED`) — staging one would
-/// overrun the envelope buffer.
-const CMD_MAX: usize = ENV_BUF - 12;
+/// Longest command (`[op_code][op_body...]`): what an envelope holds beside
+/// its conn id and partition, and beside the command id it leaves with.
+const CMD_MAX: usize = ENV_BUF - 4;
 
 /// Where a command came from, and so where its answer goes.
 /// A client envelope through rbac: answered on `responses`.
@@ -97,9 +93,9 @@ const HTTP_ANSWERS: usize = 16;
 pub struct Admin {
     pub in_applied: i32,    // in: MSG_ADMIN_APPLIED from consensus
     pub in_requests: i32,   // in: pre-authorized AdminCommand (direct inject)
-    pub out_raft: i32,      // out: admin envelopes to consensus.admin_proposals (local-only path)
+    pub out_raft: i32,      // out: commands to consensus.admin_proposals
     pub out_responses: i32, // out: MSG_ADMIN_RESPONSE
-    pub out_proposal: i32,  // out: ADMIN_MAGIC-prefixed MSG_CLIENT_PROPOSAL for replicable ops
+    pub out_proposal: i32,  // out: ADMIN_OP_PROPOSE bodies as MSG_CLIENT_PROPOSAL
     /// out: `MSG_MIGRATION_COMMAND` to the controller that owns the
     /// migration state machine. Optional — a graph without a
     /// controller leaves it unwired and migration ops are refused.
@@ -111,13 +107,6 @@ pub struct Admin {
     http_answers: [(u16, u8); HTTP_ANSWERS],
     http_answers_len: u8,
 
-    /// Raft group an admin command targets. One consensus engine hosts
-    /// K groups, and every interesting admin op (FREEZE,
-    /// TRANSFER_LEADER, the membership ops) is per-group, so the command
-    /// names its target. Defaults to 0 — a single-group graph behaves
-    /// exactly as before.
-    pub target_partition: u16,
-
     // Idempotency collapses only a *rapid retransmit* — a command
     // identical to the one immediately preceding it within the in-flight
     // window. The predecessor's bytes are retained and compared in
@@ -127,10 +116,12 @@ pub struct Admin {
     // alternating op is always a fresh command. See the component header.
     idemp_ttl_ms: u64,
     last_cmd_len: u16,
+    last_partition: u16,
     last_cmd: [u8; CMD_MAX],
     last_cmd_ms: u64,
     pub commands_processed: u32,
 
+    /// 0 until the first command (`next_id`).
     next_command_id: u32,
     cmd_ring: [CmdEntry; CMD_RING],
     cmd_head: u16,
@@ -142,7 +133,6 @@ pub unsafe fn init(a: &mut Admin) {
     a.in_applied = -1;
     a.in_requests = -1;
     a.out_raft = -1;
-    a.target_partition = 0;
     a.out_responses = -1;
     a.out_proposal = -1;
     a.out_migration = -1;
@@ -157,10 +147,11 @@ pub unsafe fn init(a: &mut Admin) {
     // own entry.
     a.idemp_ttl_ms = 2_000; // 2 s
     a.last_cmd_len = 0;
+    a.last_partition = 0;
     a.last_cmd = [0u8; CMD_MAX];
     a.last_cmd_ms = 0;
     a.commands_processed = 0;
-    a.next_command_id = 1;
+    a.next_command_id = 0;
     a.cmd_head = 0;
     for slot in a.cmd_ring.iter_mut() {
         *slot = CmdEntry {
@@ -180,10 +171,10 @@ pub unsafe fn init(a: &mut Admin) {
 ///
 /// Caller must hold an exclusive `&mut Admin` and supply a valid
 /// `&SyscallTable` per the module ABI.
-pub unsafe fn step(a: &mut Admin, sys: &SyscallTable, now: u64) {
+pub unsafe fn step(a: &mut Admin, sys: &SyscallTable, now: u64, hosted: &Partitions) {
     flush_owed(a, sys);
     drain_applied(a, sys);
-    drain_requests(a, sys, now);
+    drain_requests(a, sys, now, hosted);
 }
 
 /// # Safety
@@ -220,7 +211,7 @@ unsafe fn drain_applied(a: &mut Admin, sys: &SyscallTable) {
 ///
 /// Caller must hold an exclusive `&mut Admin` and supply a valid
 /// `&SyscallTable` per the module ABI.
-unsafe fn drain_requests(a: &mut Admin, sys: &SyscallTable, now: u64) {
+unsafe fn drain_requests(a: &mut Admin, sys: &SyscallTable, now: u64, hosted: &Partitions) {
     if a.in_requests < 0 {
         return;
     }
@@ -240,86 +231,109 @@ unsafe fn drain_requests(a: &mut Admin, sys: &SyscallTable, now: u64) {
         let pl = plen as usize;
         let mut local = [0u8; ENV_BUF];
         local[..pl].copy_from_slice(&a.msg_buf[..pl]);
-        on_command(a, sys, now, &local[..pl], ORIGIN_LOCAL);
+        on_command(a, sys, now, hosted, &local[..pl], ORIGIN_LOCAL);
     }
 }
 
+/// Where a command goes.
+enum Route {
+    /// `consensus`, under this partition.
+    Partition(u16),
+    /// Each partition the node hosts, with nobody waiting.
+    Every,
+    /// The controller on `out_migration`.
+    Controller,
+    /// Client data for `out_proposal`.
+    Proposal,
+    /// Answered with this status.
+    Refused(u8),
+}
+
+/// Where `op_code` goes when its command names `partition`, on the node
+/// whose partitions `hosted` lists.
+fn resolve(hosted: &Partitions, partition: u16, op_code: u8, conn_id: u16) -> Route {
+    let unnamed = partition == wire::ADMIN_PARTITION_UNNAMED;
+    match op_code {
+        wire::ADMIN_OP_MIGRATE_BEGIN
+        | wire::ADMIN_OP_MIGRATE_PHASE_DONE
+        | wire::ADMIN_OP_MIGRATE_ABORT
+        | wire::ADMIN_OP_PLACEMENT_TOPOLOGY
+        | wire::ADMIN_OP_TENANT_QUOTA
+        | wire::ADMIN_OP_SHARD_MAP => {
+            return if unnamed {
+                Route::Controller
+            } else {
+                Route::Refused(wire::ADMIN_STATUS_PARTITION_UNKNOWN)
+            };
+        }
+        wire::ADMIN_OP_FREEZE
+        | wire::ADMIN_OP_THAW
+        | wire::ADMIN_OP_TRANSFER_LEADER
+        | wire::ADMIN_OP_DURABILITY_MODE
+        | wire::ADMIN_OP_SNAPSHOT
+        | wire::ADMIN_OP_ADD_LEARNER
+        | wire::ADMIN_OP_REMOVE_LEARNER
+        | wire::ADMIN_OP_ADD_VOTER
+        | wire::ADMIN_OP_REMOVE_VOTER
+        | wire::ADMIN_OP_PROPOSE => {}
+        _ => return Route::Refused(wire::ADMIN_STATUS_UNSUPPORTED),
+    }
+    // `raft_proposal` names no partition, so data can go that way only to a
+    // node's only one.
+    let proposes = op_code == wire::ADMIN_OP_PROPOSE;
+    if partition == wire::ADMIN_PARTITION_ALL && conn_id == wire::ADMIN_CONN_NONE && !proposes {
+        return Route::Every;
+    }
+    if unnamed {
+        return match partitions::only(hosted) {
+            Some(_) if proposes => Route::Proposal,
+            Some(only) => Route::Partition(only),
+            None => Route::Refused(wire::ADMIN_STATUS_PARTITION_UNNAMED),
+        };
+    }
+    if proposes || !partitions::may_host(hosted, partition) {
+        return Route::Refused(wire::ADMIN_STATUS_PARTITION_UNKNOWN);
+    }
+    Route::Partition(partition)
+}
+
 /// Process one authorized admin command envelope
-/// `[conn_id:u16 LE][op_code:u8][op_body...]`. This is the single
-/// admission point regardless of how the command arrived (rbac
+/// `[conn_id:u16 LE][partition:u16 LE][op_code:u8][op_body...]`. This is the
+/// single admission point regardless of how the command arrived (rbac
 /// delivery, or the `admin_requests` port: `local`, answered on
-/// `admin_answers` when that is wired).
+/// `admin_answers` when that is wired). `hosted` is what the node's
+/// partitions have reported.
 ///
 /// # Safety
 ///
 /// Caller must hold an exclusive `&mut Admin` and supply a valid
 /// `&SyscallTable` per the module ABI.
-pub unsafe fn on_command(a: &mut Admin, sys: &SyscallTable, now: u64, payload: &[u8], origin: u8) {
-    let pl = payload.len();
-    if pl < 3 {
-        return; // need conn_id + op_code at minimum
-    }
-    let conn_id = u16::from_le_bytes([payload[0], payload[1]]);
-    let op_code = payload[2];
-    // Receipt signal — paired with `[http] admin op=N
-    // conn_id=M`, the only external proof the POST→admin path
-    // landed: admin ops reply 202 immediately (see the http
-    // component) and, unlike client proposals, have no async
-    // correlation-tracked reply to observe instead.
-    let mut log = [0u8; 64];
-    let n = format_recv_log(&mut log, op_code, conn_id);
-    dev_log(sys, 3, log.as_ptr(), n);
-    // Copy command bytes for the idempotency compare + forwarding.
-    let cmd_len = pl - 2;
-    let mut cmd = [0u8; ENV_BUF];
-    cmd[..cmd_len].copy_from_slice(&payload[2..pl]);
-
-    // Client-write bridge: ADMIN_OP_PROPOSE carries opaque application data,
-    // not an admin op. Emit it as a RAW (unmarked) MSG_CLIENT_PROPOSAL to
-    // raft and return — NO idempotency collapse (distinct client writes may
-    // legitimately repeat a body), no admin apply, no admin response. `cmd`
-    // is `[op_code][op_body]`, so the proposal body is `cmd[1..]`.
-    if op_code == wire::ADMIN_OP_PROPOSE {
-        if a.out_proposal >= 0 && cmd_len > 1 && wire_channels::writable(sys, a.out_proposal) {
-            let written = wire_channels::channel_write_msg(
-                sys,
-                a.out_proposal,
-                wire::MSG_CLIENT_PROPOSAL,
-                &cmd[1..cmd_len],
-            );
-            if written > 0 {
-                dev_report_step_effect(sys, step_effect::WORK_DONE);
-            }
-        }
+pub unsafe fn on_command(
+    a: &mut Admin,
+    sys: &SyscallTable,
+    now: u64,
+    hosted: &Partitions,
+    payload: &[u8],
+    origin: u8,
+) {
+    if payload.len() < 2 {
         return;
     }
-
-    // Envelope-size bound: the replicated envelope below prepends 12
-    // header bytes to the command inside the same fixed buffer, so a
-    // command past `CMD_MAX` cannot be staged — refuse it outright
-    // rather than overrun (a panic here kills the whole module).
-    if cmd_len > CMD_MAX {
+    let conn_id = u16::from_le_bytes([payload[0], payload[1]]);
+    if payload.len() < wire::ADMIN_COMMAND_HDR || payload.len() > ENV_BUF {
         emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_REJECTED, origin);
         return;
     }
+    let named = u16::from_le_bytes([payload[2], payload[3]]);
+    let cmd = &payload[4..];
+    let op_code = cmd[0];
+    // Receipt signal — paired with `[http] admin op=N
+    // conn_id=M`, the external proof the POST→admin path landed.
+    let mut log = [0u8; 64];
+    let n = format_recv_log(&mut log, op_code, conn_id);
+    dev_log(sys, 3, log.as_ptr(), n);
 
-    // Idempotency check — collapse only a rapid retransmit: a
-    // command identical (full byte compare, never hash equality) to
-    // its immediate predecessor within the in-flight window.
-    // Alternating or otherwise-distinct ops each get their own entry
-    // (the alternating freeze/thaw the wal_replay test drives must
-    // produce one entry per op).
-    let dup = a.last_cmd_len as usize == cmd_len
-        && a.last_cmd_len != 0
-        && a.last_cmd[..cmd_len] == cmd[..cmd_len]
-        && now.wrapping_sub(a.last_cmd_ms) < a.idemp_ttl_ms;
-    if dup {
-        emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_DUPLICATE, origin);
-        return;
-    }
-
-    // Membership ops are SUPPORTED as of the union-quorum + learner
-    // work. The safety argument, in the order the pieces land:
+    // Why the membership ops are safe to take:
     //
     // 1. UNION QUORUM. During joint consensus an entry counts only once
     //    a majority of BOTH configurations has it — enforced in
@@ -354,153 +368,146 @@ pub unsafe fn on_command(a: &mut Admin, sys: &SyscallTable, now: u64, payload: &
     // the gap is closed by snapshot install instead, which streams to
     // and from the snapshot file and so is bounded by the filesystem
     // rather than by module state.
-    let supported = matches!(
-        op_code,
-        wire::ADMIN_OP_FREEZE
-            | wire::ADMIN_OP_THAW
-            | wire::ADMIN_OP_TRANSFER_LEADER
-            | wire::ADMIN_OP_DURABILITY_MODE
-            | wire::ADMIN_OP_SNAPSHOT
-            | wire::ADMIN_OP_ADD_LEARNER
-            | wire::ADMIN_OP_REMOVE_LEARNER
-            | wire::ADMIN_OP_ADD_VOTER
-            | wire::ADMIN_OP_REMOVE_VOTER
-            | wire::ADMIN_OP_MIGRATE_BEGIN
-            | wire::ADMIN_OP_MIGRATE_PHASE_DONE
-            | wire::ADMIN_OP_MIGRATE_ABORT
-            | wire::ADMIN_OP_PLACEMENT_TOPOLOGY
-            | wire::ADMIN_OP_TENANT_QUOTA
-            | wire::ADMIN_OP_SHARD_MAP
-    );
-    if !supported {
-        emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_UNSUPPORTED, origin);
-        return;
-    }
-
-    // Record this command as the predecessor for the next request's
-    // retransmit check.
-    a.last_cmd_len = cmd_len as u16;
-    a.last_cmd[..cmd_len].copy_from_slice(&cmd[..cmd_len]);
-    a.last_cmd_ms = now;
-
-    // Allocate a command_id and remember the conn_id so we can route
-    // the eventual MSG_ADMIN_APPLIED back to the right client.
-    let command_id = a.next_command_id;
-    a.next_command_id = a.next_command_id.wrapping_add(1);
-    if a.next_command_id == 0 {
-        a.next_command_id = 1;
-    }
-    put_cmd(a, command_id, conn_id, origin);
-
-    // Two paths:
-    //   FREEZE / THAW / DURABILITY_MODE — replicate through Raft so
-    //     every replica's state stays consistent. Send as a
-    //     MSG_CLIENT_PROPOSAL with body
-    //     `[ADMIN_MAGIC:8][command_id:u32 LE][op_code:u8][op_body]`.
-    //   TRANSFER_LEADER / SNAPSHOT — keep the local-only path; both
-    //     have per-leader semantics and don't benefit from
-    //     replication.
-    // Migration ops go to the controller, not to Raft. The state
-    // machine's own phase RECORD is the durable source of truth
-    // (MIG-DURABLE), so replicating the COMMAND as well would create a
-    // second, redundant ordering of the same decision — and a command
-    // that outlived its migration could restart one on replay. This is
-    // the same local-only shape TRANSFER_LEADER and SNAPSHOT already
-    // use for per-controller semantics.
-    if matches!(
-        op_code,
-        wire::ADMIN_OP_MIGRATE_BEGIN
-            | wire::ADMIN_OP_MIGRATE_PHASE_DONE
-            | wire::ADMIN_OP_MIGRATE_ABORT
-            | wire::ADMIN_OP_PLACEMENT_TOPOLOGY
-            | wire::ADMIN_OP_TENANT_QUOTA
-            | wire::ADMIN_OP_SHARD_MAP
-    ) {
-        if a.out_migration < 0 {
-            // No controller wired: nothing can own the migration, so
-            // refusing is the honest answer rather than accepting a
-            // command that will never run.
-            emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_UNSUPPORTED, origin);
+    let partition = match resolve(hosted, named, op_code, conn_id) {
+        Route::Refused(status) => {
+            emit_admin_response(a, sys, conn_id, status, origin);
             return;
         }
-        if wire_channels::writable(sys, a.out_migration) {
-            wire_channels::channel_write_msg(
+        Route::Proposal => {
+            // Opaque application data, not an admin op: no idempotency
+            // collapse (distinct client writes may repeat a body), no
+            // admin apply and no admin response.
+            if a.out_proposal >= 0
+                && cmd.len() > 1
+                && wire_channels::writable(sys, a.out_proposal)
+                && wire_channels::channel_write_msg(
+                    sys,
+                    a.out_proposal,
+                    wire::MSG_CLIENT_PROPOSAL,
+                    &cmd[1..],
+                ) > 0
+            {
+                dev_report_step_effect(sys, step_effect::WORK_DONE);
+            }
+            return;
+        }
+        Route::Every => {
+            // One refused by a full channel is asked again by its sender,
+            // which waits for no answer and so repeats itself.
+            let mut from = 0u32;
+            while let Some((_, state)) = partitions::next(hosted, from) {
+                from = u32::from(state.partition_id) + 1;
+                let id = next_id(a, sys);
+                let _ = send_to_consensus(a, sys, state.partition_id, id, cmd);
+            }
+            a.commands_processed += 1;
+            return;
+        }
+        Route::Partition(p) => p,
+        Route::Controller => wire::ADMIN_PARTITION_UNNAMED,
+    };
+
+    // Idempotency check — collapse only a rapid retransmit: a command
+    // identical (full byte compare, never hash equality) to its immediate
+    // predecessor, on the same partition, within the in-flight window.
+    // Alternating or otherwise-distinct ops each get their own entry.
+    if a.last_cmd_len as usize == cmd.len()
+        && a.last_partition == partition
+        && a.last_cmd[..cmd.len()] == *cmd
+        && now.wrapping_sub(a.last_cmd_ms) < a.idemp_ttl_ms
+    {
+        emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_DUPLICATE, origin);
+        return;
+    }
+    a.last_cmd_len = cmd.len() as u16;
+    a.last_partition = partition;
+    a.last_cmd[..cmd.len()].copy_from_slice(cmd);
+    a.last_cmd_ms = now;
+    a.commands_processed += 1;
+
+    if partition == wire::ADMIN_PARTITION_UNNAMED {
+        // The controller decides migrations one at a time. With none wired,
+        // or no room to tell it, the operator hears so rather than
+        // believing a migration started.
+        let sent = a.out_migration >= 0
+            && wire_channels::channel_write_msg(
                 sys,
                 a.out_migration,
                 wire::MSG_MIGRATION_COMMAND,
-                &cmd[..cmd_len],
-            );
-            emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_OK, origin);
+                cmd,
+            ) > 0;
+        let status = if sent {
+            wire::ADMIN_STATUS_OK
         } else {
-            // Back-pressure. The controller decides migrations one at a
-            // time; dropping silently would leave the operator believing
-            // a migration started.
-            emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_UNSUPPORTED, origin);
-        }
-        a.commands_processed += 1;
+            wire::ADMIN_STATUS_UNSUPPORTED
+        };
+        emit_admin_response(a, sys, conn_id, status, origin);
         return;
     }
 
-    let replicable = matches!(
-        op_code,
-        wire::ADMIN_OP_FREEZE | wire::ADMIN_OP_THAW | wire::ADMIN_OP_DURABILITY_MODE
-    );
-
-    if replicable && a.out_proposal >= 0 {
-        let mut env = [0u8; ENV_BUF];
-        env[..8].copy_from_slice(&wire::ADMIN_MAGIC);
-        env[8..12].copy_from_slice(&command_id.to_le_bytes());
-        env[12..12 + cmd_len].copy_from_slice(&cmd[..cmd_len]);
-        let total = 12 + cmd_len;
-        let sent = wire_channels::channel_write_msg(
-            sys,
-            a.out_proposal,
-            wire::MSG_CLIENT_PROPOSAL,
-            &env[..total],
-        ) > 0;
-        if !sent {
-            // Never staged: answer now rather than leave the command
-            // waiting on an apply that cannot come.
-            let _ = take_cmd(a, command_id);
-            emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_REJECTED, origin);
-            return;
-        }
+    // The id brings the eventual `MSG_ADMIN_APPLIED` back to who asked.
+    let command_id = next_id(a, sys);
+    if send_to_consensus(a, sys, partition, command_id, cmd) {
+        put_cmd(a, command_id, conn_id, origin);
     } else {
-        // Local-only: direct envelope to `consensus.admin_proposals`.
-        // `[command_id:u32 LE][op_code][op_body...]`.
-        let mut env = [0u8; ENV_BUF];
-        env[0..4].copy_from_slice(&command_id.to_le_bytes());
-        env[4..4 + cmd_len].copy_from_slice(&cmd[..cmd_len]);
-        let total = 4 + cmd_len;
-        {
-            // Partitioned envelope: with one consensus engine hosting K
-            // Raft groups, an admin op has to name the group it acts on
-            // — FREEZE, TRANSFER_LEADER and the membership ops are all
-            // per-group. `target_partition` defaults to 0, which is
-            // exactly today's behaviour on a single-group graph; a
-            // multi-group admin surface sets it per request.
-            //
-            // Deliberately ONE target, not a broadcast: a command
-            // carries a single `command_id` and gets a single
-            // MSG_ADMIN_APPLIED, so fanning one command across K groups
-            // would produce K statuses for one id and the correlation
-            // upstream would mishandle them. Cluster-wide admin needs a
-            // response-aggregation design first.
-            let sent = wire_channels::channel_write_partitioned(
-                sys,
-                a.out_raft,
-                a.target_partition,
-                wire::MSG_ADMIN_COMMAND,
-                &env[..total],
-            ) > 0;
-            if !sent {
-                let _ = take_cmd(a, command_id);
-                emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_REJECTED, origin);
-                return;
-            }
-        }
+        // Never sent: answer now rather than leave the command waiting on
+        // an outcome that cannot come.
+        a.last_cmd_len = 0;
+        emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_REJECTED, origin);
     }
-    a.commands_processed += 1;
+}
+
+/// The next command id: never 0, and below `wire::ADMIN_COMMAND_IDS`. A boot
+/// starts anywhere in them, for an admin entry of an earlier one may yet
+/// apply and answer under its id.
+///
+/// # Safety
+///
+/// `sys` must be a valid `&SyscallTable` per the module ABI.
+unsafe fn next_id(a: &mut Admin, sys: &SyscallTable) -> u32 {
+    if a.next_command_id == 0 {
+        let mut r = [0u8; 4];
+        let drawn = if fluxor_rt::dev_csprng_fill(sys, r.as_mut_ptr(), r.len()) == 0 {
+            u32::from_le_bytes(r)
+        } else {
+            dev_micros(sys) as u32
+        };
+        a.next_command_id = (drawn % wire::ADMIN_COMMAND_IDS).max(1);
+    }
+    let id = a.next_command_id;
+    a.next_command_id = ((id + 1) % wire::ADMIN_COMMAND_IDS).max(1);
+    id
+}
+
+/// Send `cmd` (`[op_code][op_body...]`) to `partition`'s group as
+/// `[command_id:u32 LE][op_code][op_body...]`; whether it went. The frame is
+/// written whole or not at all.
+///
+/// # Safety
+///
+/// Caller must hold an exclusive `&mut Admin` and supply a valid
+/// `&SyscallTable` per the module ABI.
+unsafe fn send_to_consensus(
+    a: &mut Admin,
+    sys: &SyscallTable,
+    partition: u16,
+    command_id: u32,
+    cmd: &[u8],
+) -> bool {
+    let mut env = [0u8; ENV_BUF];
+    let total = 4 + cmd.len();
+    if total > ENV_BUF {
+        return false;
+    }
+    env[..4].copy_from_slice(&command_id.to_le_bytes());
+    env[4..total].copy_from_slice(cmd);
+    wire_channels::channel_write_partitioned(
+        sys,
+        a.out_raft,
+        partition,
+        wire::MSG_ADMIN_COMMAND,
+        &env[..total],
+    ) > 0
 }
 
 /// # Safety
@@ -514,8 +521,7 @@ unsafe fn emit_admin_response(
     status: u8,
     origin: u8,
 ) {
-    // peer_router's learner asks carry conn 0xFFFF: no one waits on them.
-    if origin == ORIGIN_LOCAL && conn_id == 0xFFFF {
+    if origin == ORIGIN_LOCAL && conn_id == wire::ADMIN_CONN_NONE {
         return;
     }
     let n = a.owed_len as usize;
@@ -579,6 +585,18 @@ fn put_cmd(a: &mut Admin, command_id: u32, conn_id: u16, origin: u8) {
         origin,
     };
     a.cmd_head = a.cmd_head.wrapping_add(1);
+}
+
+/// The HTTP-origin answer given to `conn_id` as its command arrived, if it
+/// was: a refusal, which needs no outcome routed back.
+#[cfg(feature = "http")]
+pub fn take_http_answer_to(a: &mut Admin, conn_id: u16) -> Option<u8> {
+    let n = a.http_answers_len as usize;
+    let at = a.http_answers[..n].iter().position(|r| r.0 == conn_id)?;
+    let status = a.http_answers[at].1;
+    a.http_answers.copy_within(at + 1..n, at);
+    a.http_answers_len -= 1;
+    Some(status)
 }
 
 /// The oldest HTTP-origin answer, `(conn_id, ADMIN_STATUS_*)`.

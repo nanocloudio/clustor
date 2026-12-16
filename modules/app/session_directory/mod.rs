@@ -547,12 +547,12 @@ const SNAP_SECTION_AT: u8 = 6;
 const SNAP_SECTION_RS: u8 = 7;
 const SNAP_SECTION_DONE: u8 = 8;
 
-/// Scratch buffer: committed entries carry the command body
-/// (SR_CMD_MAGIC + SR_MAX_CMD) under a 16-byte entry header; snapshot
-/// chunks are APP_SNAPSHOT_HDR + SNAP_CHUNK. Sized to the shared WAL
-/// entry-body cap (modules/common/wal_frame.rs) — the one value every
-/// proposal-carrying buffer in the graph must agree on.
-const MSG_BUF: usize = wal_frame::MAX_ENTRY_BODY;
+/// Scratch buffer: the longest frame read, a chunk of an image as
+/// durability sends it. Committed entries, at most the shared WAL
+/// entry-body cap (modules/common/wal_frame.rs) under their header, are
+/// shorter.
+const MSG_BUF: usize = wire::APP_SNAPSHOT_FRAME_MAX;
+const _: () = assert!(MSG_BUF >= replica_facade::COMMITTED_ENTRY_HDR + wal_frame::MAX_ENTRY_LEN);
 
 const SMOKE_IDLE: u8 = 0;
 const SMOKE_BIND_SENT: u8 = 1;
@@ -765,11 +765,11 @@ struct ModuleState {
     export_active: bool,
     export_section: u8,
     /// The export answers `MSG_APP_SNAPSHOT_EXPORT_REQUEST` (a portable
-    /// copy for a peer, chunks carry `export_xfer`) rather than a local
-    /// capture.
+    /// copy for a peer) rather than a local capture.
     export_portable: bool,
     _pad5: u8,
-    export_xfer: u32,
+    /// The id its request carried, on every chunk of the answer.
+    export_id: u32,
     /// CRC32C over the image's bytes, logged when it ends; the installer
     /// logs its own, so a transfer can be checked end to end.
     export_crc: collections::Crc32c,
@@ -1004,7 +1004,7 @@ pub unsafe extern "C" fn module_new(
         s.export_section = SNAP_SECTION_SR;
         s.export_portable = false;
         s._pad5 = 0;
-        s.export_xfer = 0;
+        s.export_id = 0;
         s.export_crc = collections::Crc32c::new();
         s.install_crc = collections::Crc32c::new();
         s.ack_owed = 0;

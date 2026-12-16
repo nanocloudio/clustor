@@ -44,11 +44,49 @@ pub const ADMIN_OP_TENANT_QUOTA: u8 = 0x12;
 pub const ADMIN_OP_SHARD_MAP: u8 = 0x13;
 
 /// Max body length the admin envelope can carry. The HTTP adapter
-/// stages the envelope in a 1 KiB buffer behind a 3-byte header
-/// (`conn_id:u16 LE` + `op_code`), so bodies up to 1021 bytes fit.
-/// Beyond that, `admin_body_fits` is false and the HTTP caller gets
-/// a 503.
-pub const ADMIN_BODY_MAX: usize = 1021;
+/// stages the envelope in a 1 KiB buffer behind its 5-byte header
+/// (`conn_id:u16 LE`, `partition:u16 LE`, `op_code`), so bodies up to
+/// 1019 bytes fit. Beyond that, `admin_body_fits` is false and the HTTP
+/// caller gets a 413.
+pub const ADMIN_BODY_MAX: usize = 1019;
+
+/// No partition named: `wire::ADMIN_PARTITION_UNNAMED`.
+pub const PARTITION_UNNAMED: u16 = 0xFFFF;
+
+/// A path-tail and what follows its first `?`.
+pub fn split_query(tail: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match tail.iter().position(|&c| c == b'?') {
+        Some(at) => (&tail[..at], Some(&tail[at + 1..])),
+        None => (tail, None),
+    }
+}
+
+/// The partition an `/admin/<op>` query names, [`PARTITION_UNNAMED`] when
+/// there is no query. `None` for anything but one `partition=<id>`, so a
+/// command with a misspelt partition is refused rather than taken to name
+/// none. The two highest ids are not partitions (`wire::ADMIN_PARTITION_*`).
+pub fn partition_of(query: Option<&[u8]>) -> Option<u16> {
+    match query {
+        None => Some(PARTITION_UNNAMED),
+        Some(query) => id_of(query, b"partition="),
+    }
+}
+
+/// The partition id a query of just `name` and an id gives.
+pub fn id_of(query: &[u8], name: &[u8]) -> Option<u16> {
+    let digits = query.strip_prefix(name)?;
+    if digits.is_empty() || digits.len() > 5 {
+        return None;
+    }
+    let mut id = 0u32;
+    for &c in digits {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        id = id * 10 + u32::from(c - b'0');
+    }
+    (id < 0xFFFE).then_some(id as u16)
+}
 
 /// Map a path-tail (everything after `/admin/`) to the admin op byte
 /// expected by the admin component. Returns `None` for unknown op names so

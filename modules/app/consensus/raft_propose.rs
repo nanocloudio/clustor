@@ -3,18 +3,12 @@
 
 use super::*;
 
-/// The proposal drain on a frozen or strict-fallback leader. Nothing
-/// owed an answer goes unanswered:
-///
-/// - Tagged writes are refused `FALLBACK` through the forward ledger,
-///   exactly as a follower in the same state refuses them
-///   (`forward_tagged_proposals`).
-/// - Replicated admin envelopes that recover the node are appended
-///   (subject to the durability backpressure gates); the rest are
-///   refused `ADMIN_STATUS_FALLBACK` on `admin_applied`.
-/// - Untagged writes have no answer channel; they are dropped and
-///   counted, admin-driven (`proposals_dropped_frozen`) apart from
-///   CP-driven (`proposals_dropped_strict`).
+/// The proposal drain on a frozen or strict-fallback leader. Tagged writes
+/// are refused `FALLBACK` through the forward ledger, exactly as a follower
+/// in the same state refuses them (`forward_tagged_proposals`). Untagged
+/// ones have no answer channel: they are dropped and counted, those a freeze
+/// cost (`proposals_dropped_frozen`) apart from those the control plane's
+/// state did (`proposals_dropped_strict`).
 ///
 /// Partitioned frames come from this slot's demuxed inboxes, never the
 /// shared channel, which carries sibling slots' frames too.
@@ -27,11 +21,6 @@ pub(super) unsafe fn drain_proposals_gated(s: &mut Raft, sys: &SyscallTable, now
     forward_tagged_proposals(s, sys, now);
     for partitioned in [false, true] {
         for _ in 0..16 {
-            // A refusal is announced on `admin_applied` one at a time;
-            // with one still unannounced, leave the rest queued.
-            if !flush_admin_applied(s, sys) {
-                return;
-            }
             let pulled = if partitioned {
                 if s.in_proposals_partitioned < 0 {
                     None
@@ -43,36 +32,8 @@ pub(super) unsafe fn drain_proposals_gated(s: &mut Raft, sys: &SyscallTable, now
             } else {
                 wire_channels::next_msg(sys, s.in_proposals, &mut s.msg_buf)
             };
-            let Some((msg_type, plen)) = pulled else {
+            if pulled.is_none() {
                 break;
-            };
-            let pl = plen as usize;
-            // Admin envelopes arrive untagged on the direct channel only.
-            if !partitioned
-                && msg_type == wire::MSG_CLIENT_PROPOSAL
-                && pl >= 8 + 5
-                && wire::has_admin_magic(&s.msg_buf[..pl])
-            {
-                let command_id =
-                    u32::from_le_bytes([s.msg_buf[8], s.msg_buf[9], s.msg_buf[10], s.msg_buf[11]]);
-                let op_code = s.msg_buf[12];
-                if !admin_envelope_exempt(op_code, s.strict_fallback) {
-                    emit_admin_applied(s, sys, command_id, wire::ADMIN_STATUS_FALLBACK);
-                    continue;
-                }
-                if refuse_second_freeze(s, sys, pl) {
-                    continue;
-                }
-                let fences = wire::decode_freeze(&s.msg_buf[..pl]).is_some();
-                if !s.flush_deferred
-                    && s.last_log_index.saturating_sub(s.commit_index) < MAX_UNCOMMITTED_INFLIGHT
-                    && append_to_batch(s, sys, 0, pl, 0, ORIGIN_LOCAL, now)
-                {
-                    if fences {
-                        s.config_fence = queued_at(s);
-                    }
-                    continue;
-                }
             }
             if s.frozen {
                 s.proposals_dropped_frozen = s.proposals_dropped_frozen.saturating_add(1);
@@ -81,26 +42,6 @@ pub(super) unsafe fn drain_proposals_gated(s: &mut Raft, sys: &SyscallTable, now
             }
         }
     }
-}
-
-/// Refuse the `FREEZE` or `THAW` in `msg_buf[..len]` while another change
-/// to the configuration is in the log uncommitted, as membership changes
-/// are refused: the WAL remembers the configurations of only so many
-/// uncommitted entries (`wire::CfgTrack`). True when it was refused; the
-/// operator sends it again.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut Raft` and supply a valid
-/// `&SyscallTable` per the module ABI.
-unsafe fn refuse_second_freeze(s: &mut Raft, sys: &SyscallTable, len: usize) -> bool {
-    let open = s.config_fence > s.commit_index || membership(s).forced();
-    if !open || wire::decode_freeze(&s.msg_buf[..len]).is_none() {
-        return false;
-    }
-    let id = u32::from_le_bytes([s.msg_buf[8], s.msg_buf[9], s.msg_buf[10], s.msg_buf[11]]);
-    emit_admin_applied(s, sys, id, wire::ADMIN_STATUS_REJECTED);
-    true
 }
 
 pub(super) unsafe fn drain_proposals(s: &mut Raft, sys: &SyscallTable, now: u64) {
@@ -148,11 +89,6 @@ pub(super) unsafe fn drain_proposals(s: &mut Raft, sys: &SyscallTable, now: u64)
             {
                 return;
             }
-            // A refused `FREEZE` is announced on `admin_applied`, one
-            // refusal at a time.
-            if !flush_admin_applied(s, sys) {
-                break;
-            }
             let Some((msg_type, plen)) =
                 wire_channels::next_msg(sys, s.in_proposals, &mut s.msg_buf)
             else {
@@ -168,15 +104,8 @@ pub(super) unsafe fn drain_proposals(s: &mut Raft, sys: &SyscallTable, now: u64)
                 continue;
             }
 
-            if refuse_second_freeze(s, sys, plen) {
-                continue;
-            }
-            let fences = wire::decode_freeze(&s.msg_buf[body_off..plen]).is_some();
             if !append_to_batch(s, sys, body_off, plen - body_off, 0, ORIGIN_LOCAL, now) {
                 break;
-            }
-            if fences {
-                s.config_fence = queued_at(s);
             }
         }
     }
@@ -321,9 +250,11 @@ pub(super) unsafe fn drain_proposals(s: &mut Raft, sys: &SyscallTable, now: u64)
 /// recognised by how it starts, so it goes into the log by itself: the
 /// batch before it is flushed, and so is it.
 ///
-/// Returns false only when the batch buffer is byte-full or the hard
+/// Returns false when the batch buffer is byte-full or the hard
 /// `MAX_BATCH_PROPOSALS` slot cap is reached — callers stop draining and
-/// let the next tick try again.
+/// let the next tick try again — and for a body that begins as an admin
+/// entry does: those come only from `admin_proposals` (`append_entry`),
+/// where they are judged and answered.
 ///
 /// # Safety
 ///
@@ -341,6 +272,10 @@ pub(super) unsafe fn append_to_batch(
 ) -> bool {
     if len == 0 {
         return true;
+    }
+    if wire::has_admin_magic(&s.msg_buf[off..off + len]) {
+        log_static(sys, b"[raft] admin body refused");
+        return false;
     }
     let alone = wire::is_substrate_entry(&s.msg_buf[off..off + len]);
     if alone && s.proposal_batch_count > 0 {
@@ -398,6 +333,31 @@ pub(super) unsafe fn append_to_batch(
     if alone || s.proposal_batch_count >= s.proposal_batch_max {
         flush_proposal_batch(s, sys);
     }
+    true
+}
+
+/// Append `body` as a log entry of its own, behind whatever is batched.
+/// False when nothing can be appended now, and then nothing was. True once
+/// it has its index, which is `queued_at` until the next append.
+///
+/// # Safety
+///
+/// Caller must hold an exclusive `&mut Raft` that leads, and supply a valid
+/// `&SyscallTable` per the module ABI.
+pub unsafe fn append_entry(s: &mut Raft, sys: &SyscallTable, body: &[u8]) -> bool {
+    if s.flush_deferred || answers_owed(s) || body.is_empty() || body.len() > PROPOSAL_BATCH_CAP {
+        return false;
+    }
+    flush_proposal_batch(s, sys);
+    if s.proposal_batch_count > 0 || answers_owed(s) {
+        return false;
+    }
+    s.proposal_batch[..body.len()].copy_from_slice(body);
+    s.proposal_batch_len = body.len() as u16;
+    s.correlation_ids[0] = 0;
+    s.correlation_origin[0] = ORIGIN_LOCAL;
+    s.proposal_batch_count = 1;
+    flush_proposal_batch(s, sys);
     true
 }
 

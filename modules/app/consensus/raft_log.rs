@@ -86,6 +86,14 @@ pub(super) unsafe fn drain_snapshot_installed(s: &mut Raft, sys: &SyscallTable) 
                 }
                 emit_apply_reset(s, sys, last_term, last_idx);
             }
+            if s.feeds_app && basis & wire::SNAPSHOT_HAS_STATE == 0 {
+                s.trims_refused = s.trims_refused.saturating_add(1);
+                if s.trims_refused == 1 {
+                    let m = b"[raft] log kept: snapshot has no app state";
+                    dev_log(sys, 2, m.as_ptr(), m.len());
+                }
+                continue;
+            }
             let floor = if last_idx < s.commit_index {
                 last_idx
             } else {

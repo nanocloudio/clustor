@@ -339,14 +339,28 @@ duplicate:
 | `Next` | Meaning | The consumer |
 |---|---|---|
 | `Apply(entry)` | The partition's next entry | applies it, calls `applied(&entry)`, discards the frame |
-| `Duplicate` | At or below the cursor (an image covered it) | discards the frame |
+| `Duplicate` | At or below the cursor, or covered by the image being installed | discards the frame |
 | `Gap { expected, got }` | Past the next index | **leaves the frame**: an image on its way may cover it, after which the same frame reads `Apply` or `Duplicate` |
-| `Hold` | An install of the partition is under way, or was abandoned | leaves the frame |
+| `Hold` | Past the image being installed, or the install was abandoned | leaves the frame |
 
 A frame the state machine cannot take yet simply stays in the channel,
 so no consumer needs a retain buffer. A gap no image ever closes is a
 stream that lost entries. `committed_entries` does not lose entries
 under load (see above), so count such gaps and surface them.
+All partitions share `committed_entries`, so a frame left there holds up
+the others' behind it. An install does not do that. The entries its image
+covers are discarded as `Duplicate`, and consensus sends that partition no
+later ones until the install is acknowledged, so the others go on applying
+while the image is fed. Two things still hold up every partition: an
+entry that came before an image which does not cover it, until that install
+ends, and a `Gap`. The partitions also share the one state machine, so
+time it spends feeding an image is time it does not apply.
+
+`next` takes `&mut self`: it records what it has discarded. An image that
+then fails part-way has cost those entries, and the state, so `install`
+takes after it only an image that covers everything applied or discarded
+so far. An older one is `Abandoned`, is never acknowledged, and makes way
+for a later one.
 `TermRegressed` (the next index under an older term) is a producer
 fault: stop applying.
 
@@ -361,8 +375,18 @@ payload)` turns each into one of these:
 - `Reset { base_index, base_term, body, begins }`: the last chunk. The
   partition's cursor is now the image's base, wherever it was, because
   the image replaces the position along with the state.
-- `Abandoned`: a chunk arrived out of order. The partition holds until
-  an image starts again.
+- `Abandoned`: a chunk arrived out of order, or the image lacks entries
+  that an earlier, failed install cost. The partition holds until an image
+  starts again.
+
+Every frame in both directions travels in the partitioned envelope, and
+the envelope alone names the partition: read with
+`wire_channels::read_partitioned`, and answer with
+`channel_write_partitioned` under the partition that asked. One consumer
+therefore serves every partition the group hosts, keeping state, owed
+answers and owed acknowledgements apart for each. Frames for different
+partitions interleave. The receive buffer holds
+`wire::APP_SNAPSHOT_FRAME_MAX` bytes.
 
 A chunk at offset 0 starts an image whether or not a reset preceded
 it, so a sender that restarts its transfer is not refused for it.
@@ -378,12 +402,19 @@ Capture requests share the image channel. `capture_request` names
 own) and `MSG_APP_SNAPSHOT_EXPORT_REQUEST` (`Capture::Portable`, a copy
 for a peer's install, which is how a leader with a state machine rebuilds
 a follower). `encode_capture_chunk` frames the answer with the right
-message type and transfer id. Label the answer with the position the
+message type and id. Label the answer with the position the
 state machine has applied through (`cursor`, `last_term`), never the
 request's position: the request's is a hint, and an image that claimed
 an earlier index than the state it holds would have its installer apply
 the entries between twice. Do not answer over a half-fed install
-(`holding`).
+(`holding`). Two more rules:
+
+- **An image is never empty.** A capture with no bytes is taken as a
+  snapshot without state, and the log is then kept rather than trimmed. A
+  state machine that stores its own state durably answers with a marker
+  of at least one byte.
+- **Take control frames promptly.** The control port is shared by all the
+  partitions, so a consumer that leaves one unread holds up the rest.
 
 The graph edges, with the consumer's port names as in `example_consumer`:
 
@@ -398,6 +429,9 @@ The graph edges, with the consumer's port names as in `example_consumer`:
   to: durability.app_install_ack
 ```
 
+The edges are the same for any number of partitions.
+`configs/example-consumer-3node-2p.yaml` runs two on disk over one
+`consensus`, one `durability` and one `example_consumer`.
 `configs/example-consumer-3node-volatile.yaml` is this wiring on a
 volatile cluster. Its e2e (`tests/example_consumer_e2e.rs`) restarts a
 follower empty, rebuilds its state machine from the leader's portable
@@ -474,8 +508,8 @@ consumer) and `app_snapshot_body` (from it), in the
 writes them:
 
 - `capture_request(msg, payload)` turns a control frame into a
-  `Capture`: `Local` for `MSG_APP_SNAPSHOT_REQUEST` (a snapshot of this
-  node's own), `Portable { xfer_id }` for
+  `Capture`: `Local { capture_id }` for `MSG_APP_SNAPSHOT_REQUEST` (a
+  snapshot of this node's own), `Portable { xfer_id }` for
   `MSG_APP_SNAPSHOT_EXPORT_REQUEST` (a copy durability relays to a
   lagging peer). `encode_capture_chunk` writes each answering chunk,
   labelled with the position applied through.
@@ -490,11 +524,29 @@ writes them:
   durability tells raft the install landed only then.
 
 A consumer that wires `app_snapshot_ctl` must wire all three edges,
-`app_snapshot_body` and `app_install_ack` included, on a durability that
-hosts one partition (the frames name none, and it refuses to start with
-more): durability then
+`app_snapshot_body` and `app_install_ack` included: durability then
 treats the snapshot as the app's, and a peer's catch-up waits on the
 portable export and the acknowledgement.
+
+A consumer on `committed_entries` that wires none of them is rebuilt from
+the log alone, so consensus keeps the whole log: it refuses to trim on a
+snapshot without that state, counts each refusal (`raft_trims_refused`) and
+logs `[raft] log kept: snapshot has no app state` once.
+
+### Several partitions
+
+One `durability` takes the partitions' captures in turn, one at a time: a
+turn ends when the snapshot is durable, when it fails, or after two seconds
+in which the app sends nothing. Copies for peers have a turn of their own
+beside it. Such a copy is abandoned, and asked for again later, if a slow
+peer link keeps it from moving for a second while a capture is waiting.
+Installs and boot restores of different partitions overlap.
+
+`committed_entries` is one channel for all partitions. While an entry at
+its head waits for an image of its partition (`Gap`, `Hold`), the entries
+of the other partitions behind it wait too. A partition's install therefore
+delays the others' applies on that node until the image is in. It loses
+nothing and does not delay their commits.
 
 ---
 
