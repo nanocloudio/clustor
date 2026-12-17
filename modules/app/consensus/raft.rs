@@ -1,7 +1,7 @@
 //! raft — core Raft consensus state machine component.
 //!
 //! Implements leader election (with pre-vote), log replication dispatch,
-//! proposal batching, and heartbeat generation. Role-dependent step logic
+//! proposal intake, and heartbeat generation. Role-dependent step logic
 //! drives the follower/candidate/leader state machine. Persists
 //! term/vote/durable-index metadata into two generational CRC-sealed
 //! slots (`RAFT<pppp>.M<slot>` on bare-metal FAT32, `<meta_dir>/meta<slot>`
@@ -75,19 +75,15 @@ use super::{
 use fs_seam::{Fs, SysFs, WriteOp};
 use fs_step::{later, Io};
 
-/// One coalesced batch = one WAL entry body. Derived from the shared
-/// frame contract so the write path can never exceed what replay
-/// accepts (`wal_frame::MAX_ENTRY_LEN = ENTRY_PROLOGUE + MAX_ENTRY_BODY`).
-const PROPOSAL_BATCH_CAP: usize = wal_frame::MAX_ENTRY_BODY;
-/// `correlation_origin` value meaning "this node's own ring". Not 0,
-/// which is a valid replica id.
+/// The longest body one log entry carries. Derived from the shared frame
+/// contract so the write path can never exceed what replay accepts
+/// (`wal_frame::MAX_ENTRY_LEN = ENTRY_PROLOGUE + MAX_ENTRY_BODY`).
+const ENTRY_BODY_CAP: usize = wal_frame::MAX_ENTRY_BODY;
+/// `held_origin` value meaning "this node's own ring". Not 0, which is a
+/// valid replica id.
 const ORIGIN_LOCAL: u8 = 0xFF;
 
-/// Per-batch correlation slot count. The slot is set non-zero only for
-/// proposals that arrived via the tagged port; proposals from the
-/// untagged port leave the slot zero and produce no MSG_PROPOSAL_ASSIGNED.
-const MAX_BATCH_PROPOSALS: usize = 256;
-/// What `owed_kind` says the owed correlation ids are owed.
+/// What `owed_kind` says the proposer of `owed_cid` is owed.
 const OWED_NONE: u8 = 0;
 const OWED_ASSIGNED: u8 = 1;
 const OWED_REFUSED: u8 = 2;
@@ -301,8 +297,6 @@ const LED_TERMS: usize = 4;
 /// Longest admin op `[op_code][op_body]` a partition takes: the largest is
 /// two bytes.
 const ADMIN_OP_LEN: usize = 64;
-/// An admin entry's bytes before its op code: the magic and the command id.
-const ADMIN_ENTRY_HDR: usize = 12;
 
 /// A replicated admin op this leader has accepted and not yet appended: the
 /// WAL channel was full, or the log too far ahead of its commit.
@@ -1042,51 +1036,41 @@ pub struct Raft {
     /// persisted.
     cand_wait_term: Term,
 
-    // ── Proposal batching ───────────────────────────────────
-    proposal_batch: [u8; PROPOSAL_BATCH_CAP],
-    proposal_batch_len: u16,
-    proposal_batch_count: u16,
-    pub proposal_batch_max: u16,
-    proposal_batch_start_ms: u64,
-    pub proposal_batch_timeout_ms: u16,
-
-    /// Durability backpressure. Set true when `flush_proposal_batch` could
-    /// not write to `out_log` (the WAL is mid-fsync or overloaded). While
-    /// true, the batch is held pending — `last_log_index` is NOT advanced,
-    /// so raft's log never diverges from the WAL — and proposal intake is
-    /// suspended (`drain_proposals` returns early), leaving proposals queued
-    /// in their input channels so the upstream proposer backpressures rather
-    /// than loses them. Cleared on the next successful flush, and on every
-    /// role transition (the batch it describes is discarded there).
-    flush_deferred: bool,
-    /// Count of flush deferrals — emitted as raft_flushes_deferred.
+    // ── The entry being appended ────────────────────────────
+    /// The body of an entry the WAL has not taken yet, `held_len` bytes (0:
+    /// none is held). `last_log_index` does not count it, so raft's log never
+    /// runs ahead of the WAL, and proposal intake is closed while it waits,
+    /// leaving proposals queued in their channels so the proposer is held
+    /// back rather than its work lost. A role change discards it.
+    held: [u8; ENTRY_BODY_CAP],
+    held_len: u16,
+    /// The WAL has refused the held entry at least once (counted once, in
+    /// `flushes_deferred`).
+    held_waits: bool,
+    /// The proposer's correlation id for the held entry; 0 when nobody is to
+    /// be answered.
+    held_cid: u64,
+    /// Which node's proposer ring owns `held_cid`: `ORIGIN_LOCAL` for our
+    /// own (the overwhelming case), or the replica id of the follower that
+    /// relayed it, where the assignment goes back to.
+    held_origin: u8,
+    /// Count of appends the WAL made wait, emitted as raft_flushes_deferred.
     flushes_deferred: u32,
     /// Tagged proposals refused `NOT_LEADER` because a role change
-    /// discarded the batch holding them.
-    pub batch_refusals_sent: u32,
-    /// Tagged proposals read and refused whose refusal found
-    /// `proposal_assigned` full: the one case left unanswered.
-    pub proposals_unanswered: u32,
+    /// discarded the held entry.
+    pub held_refusals: u32,
+    /// Proposals refused because they were entries only raft may write.
+    pub proposals_reserved: u32,
 
-    /// Parallel array indexed [0..proposal_batch_count). 0 means the
-    /// proposal was untagged (no MSG_PROPOSAL_ASSIGNED to emit). Non-zero
-    /// is the per-proposal correlation_id supplied by the proposer on the
-    /// tagged input port.
-    correlation_ids: [u64; MAX_BATCH_PROPOSALS],
-    /// Which node's proposer ring owns `correlation_ids[i]`.
-    /// `ORIGIN_LOCAL` for our own proposals (the overwhelming case);
-    /// a replica id for one relayed to us by a follower, whose
-    /// assignment must travel back there rather than be emitted here.
-    correlation_origin: [u8; MAX_BATCH_PROPOSALS],
-    /// Answers still owed for `correlation_ids[owed_from..owed_count]`:
-    /// `OWED_ASSIGNED` (appended at `owed_index`/`owed_term`) once
-    /// `proposal_assigned` was full when the batch flushed, or
-    /// `OWED_REFUSED` (never appended: `NOT_LEADER`) for a batch a role
-    /// change discarded. Every tagged proposal consensus takes is answered
-    /// once; while answers are owed the arrays are theirs, so intake holds.
+    /// The answer still owed to the proposer of `owed_cid`, when
+    /// `proposal_assigned` was full as it fell due: `OWED_ASSIGNED`
+    /// (appended at `owed_index`/`owed_term`) or `OWED_REFUSED`
+    /// (`owed_status`, never appended). Every tagged proposal consensus
+    /// takes is answered once, so intake holds until this one is.
     owed_kind: u8,
-    owed_from: u16,
-    owed_count: u16,
+    owed_status: u8,
+    owed_origin: u8,
+    owed_cid: u64,
     owed_index: Index,
     owed_term: Term,
 
@@ -1408,21 +1392,18 @@ pub fn init(s: &mut Raft) {
     s.repair_target = 0;
     s.repair_leader_seen = false;
     s.replay_lost_entries = 0;
-    s.proposal_batch = [0u8; PROPOSAL_BATCH_CAP];
-    s.proposal_batch_len = 0;
-    s.proposal_batch_count = 0;
-    s.proposal_batch_max = 1;
-    s.proposal_batch_start_ms = 0;
-    s.proposal_batch_timeout_ms = 10;
-    s.flush_deferred = false;
+    s.held = [0u8; ENTRY_BODY_CAP];
+    s.held_len = 0;
+    s.held_waits = false;
+    s.held_cid = 0;
+    s.held_origin = ORIGIN_LOCAL;
     s.flushes_deferred = 0;
-    s.batch_refusals_sent = 0;
-    s.proposals_unanswered = 0;
-    s.correlation_ids = [0u64; MAX_BATCH_PROPOSALS];
-    s.correlation_origin = [ORIGIN_LOCAL; MAX_BATCH_PROPOSALS];
+    s.held_refusals = 0;
+    s.proposals_reserved = 0;
     s.owed_kind = OWED_NONE;
-    s.owed_from = 0;
-    s.owed_count = 0;
+    s.owed_status = 0;
+    s.owed_origin = ORIGIN_LOCAL;
+    s.owed_cid = 0;
     s.owed_index = 0;
     s.owed_term = 0;
     s.strict_fallback = false;
@@ -1518,17 +1499,6 @@ pub unsafe fn arm(s: &mut Raft, sys: &SyscallTable) {
     }
     if s.voter_count == 0 {
         s.voter_count = 1;
-    }
-
-    // Group commit is config-gated via `proposal_batch_max` (see the
-    // param table for the consumer contract N>1 imposes). Clamp to the
-    // correlation-slot capacity so a batch always fits downstream; 0 is
-    // meaningless and reads as "no batching".
-    if s.proposal_batch_max == 0 {
-        s.proposal_batch_max = 1;
-    }
-    if s.proposal_batch_max as usize > MAX_BATCH_PROPOSALS {
-        s.proposal_batch_max = MAX_BATCH_PROPOSALS as u16;
     }
 
     // Initial voter set. `voter_count` came from the param table; seed
@@ -1837,7 +1807,7 @@ pub unsafe fn step(
     flush_wal_compact_before(s, sys);
 
     // 3b. Answers owed to tagged proposers, before anything new is taken.
-    drain_owed_answers(s, sys);
+    drain_owed_answer(s, sys);
 
     // 4. Role-specific logic
     match s.role {
@@ -1903,7 +1873,7 @@ unsafe fn emit_leader_hint(s: &mut Raft, sys: &SyscallTable) {
 // ── RPC processing (all roles) ──────────────────────────────
 
 unsafe fn process_rpc(s: &mut Raft, sys: &SyscallTable, now: u64) {
-    process_forwards(s, sys, now);
+    process_forwards(s, sys);
     // Process up to one inbox depth of RPCs per step, so an inbox the
     // engine filled this step is empty by the next and a burst — a
     // catch-up run of AppendEntries, forwarded proposals from two
@@ -1946,10 +1916,10 @@ unsafe fn process_rpc(s: &mut Raft, sys: &SyscallTable, now: u64) {
                 // arrive here but ignore gracefully.
             }
             wire::MSG_PROPOSAL_FORWARD => {
-                handle_proposal_forward(s, sys, plen, now);
+                handle_proposal_forward(s, sys, plen);
             }
             wire::MSG_PROPOSAL_FORWARD_TAGGED => {
-                handle_proposal_forward_tagged(s, sys, plen, now);
+                handle_proposal_forward_tagged(s, sys, plen);
             }
             wire::MSG_PROPOSAL_ASSIGNED_REMOTE => {
                 handle_proposal_assigned_remote(s, sys, plen);
@@ -2140,36 +2110,26 @@ unsafe fn step_leader(s: &mut Raft, sys: &SyscallTable, now: u64) {
     // 0. Joint-consensus completeness: if a C_old,new entry has
     //    committed (apply_config_change set `pending_new_voters_set`),
     //    or this leader took office in a joint configuration
-    //    (`become_leader`), auto-propose the matching C_new entry. We
-    //    only emit when the proposal batch is empty so the C_new entry
-    //    gets its own clean log slot — important for replication
-    //    correctness — and after the term's no-op, which is the first
-    //    entry of every term.
+    //    (`become_leader`), auto-propose the matching C_new entry. It
+    //    waits while an entry is held, and for the term's no-op, which is
+    //    the first entry of every term.
     let handing_over = s.pending_transfer_to != NO_TRANSFER;
     // The survivor of a forced reconfiguration owes the log the entry that
     // records it, before any other change: `config_settled` refuses those
     // until it applies. Owed again after a restart that beats it there; a
     // second copy applies as nothing.
-    if membership(s).forced()
-        && s.config_fence == 0
-        && !s.noop_pending
-        && s.proposal_batch_count == 0
-    {
-        emit_config_force(s, sys, now);
+    if membership(s).forced() && s.config_fence == 0 && !s.noop_pending && !holding(s) {
+        emit_config_force(s, sys);
     }
-    if s.pending_new_voters_set && !handing_over && !s.noop_pending && s.proposal_batch_count == 0 {
-        emit_pending_c_new(s, sys, now);
+    if s.pending_new_voters_set && !handing_over && !s.noop_pending && !holding(s) {
+        emit_pending_c_new(s, sys);
     }
 
-    // 0a. Learner-set change requested by an admin op. Same empty-batch
+    // 0a. Learner-set change requested by an admin op. Same
     //     condition as the C_new path, and ordered after it so a
     //     membership transition already in flight completes first.
-    if s.pending_learners_set
-        && !handing_over
-        && !s.pending_new_voters_set
-        && s.proposal_batch_count == 0
-    {
-        emit_pending_learners(s, sys, now);
+    if s.pending_learners_set && !handing_over && !s.pending_new_voters_set && !holding(s) {
+        emit_pending_learners(s, sys);
     }
 
     // 0b. Membership change requested by ADD_VOTER / REMOVE_VOTER. The
@@ -2181,41 +2141,26 @@ unsafe fn step_leader(s: &mut Raft, sys: &SyscallTable, now: u64) {
         && !handing_over
         && !s.pending_new_voters_set
         && !s.pending_learners_set
-        && s.proposal_batch_count == 0
+        && !holding(s)
     {
-        emit_pending_joint(s, sys, now);
+        emit_pending_joint(s, sys);
     }
 
     // 0b. Current-term no-op (§5.4.2). Must precede proposal intake so
     //     the fence index lands as the first entry of this term; a full
     //     WAL channel just retries next tick (`noop_pending` stays set).
-    if s.noop_pending
-        && !s.awaiting_replay
-        && !s.truncate_pending
-        && s.proposal_batch_count == 0
-        && !s.flush_deferred
-    {
+    if s.noop_pending && !s.awaiting_replay && !s.truncate_pending && !holding(s) {
         append_noop(s, sys);
     }
 
-    // 1. Drain proposals into the batch, while intake is open.
+    // 1. The entry the WAL has not taken is written again every tick until
+    //    it is; then proposals, while intake is open.
+    write_held(s, sys);
     if intake_open(s) {
         drain_proposals(s, sys, now);
     }
 
-    // 2. Flush batch if ready. A deferred batch is always "ready" — it
-    //    retries the WAL write every tick until `out_log` has space.
-    let batch_elapsed = now.wrapping_sub(s.proposal_batch_start_ms);
-    let should_flush = s.proposal_batch_count > 0
-        && (s.flush_deferred
-            || s.proposal_batch_count >= s.proposal_batch_max
-            || batch_elapsed >= s.proposal_batch_timeout_ms as u64);
-
-    if should_flush {
-        flush_proposal_batch(s, sys);
-    }
-
-    // 3. Send heartbeats on the interval, and the moment the commit
+    // 2. Send heartbeats on the interval, and the moment the commit
     //    index moves. The empty AppendEntries is how followers learn
     //    `leader_commit`, and a follower serving a response-owed write
     //    acks it only once its own commit passes the entry; waiting for

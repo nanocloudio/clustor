@@ -54,11 +54,6 @@ pub mod dedup_core;
 #[path = "../common/proposer_core.rs"]
 pub mod proposer_core;
 
-// Message-id bands and log-entry tags shared with consumers.
-#[rustfmt::skip]
-#[path = "../common/registry.rs"]
-pub mod registry;
-
 // Every on-disk store name, and the directory param they sit under.
 #[rustfmt::skip]
 #[path = "../common/store_dir.rs"]

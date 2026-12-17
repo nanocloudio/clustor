@@ -103,7 +103,7 @@ explicitly until a fluxor validator/resolver consumes the name.
 
 | Component | Responsibility |
 |---|---|
-| `raft` | Elections with pre-vote, proposal batching, follower log matching and §5.3 conflict repair, admin/config apply, two-slot CRC metadata persistence (`RAFT<pppp>.M<slot>`). |
+| `raft` | Elections with pre-vote, proposal intake, follower log matching and §5.3 conflict repair, admin/config apply, two-slot CRC metadata persistence (`RAFT<pppp>.M<slot>`). |
 | `replicator` | AppendEntries pipelining to followers, ack processing, WAL read-back catch-up, snapshot chunk transfer. |
 | `commit` | Fuses quorum match indices with durability acks into the commit horizon, gated on durability mode (strict / group_fsync / relaxed). |
 | `apply` | Ordered, deduplicated delivery of committed entries plus the linearizable-read queue. Committed entries wait in a bounded buffer. When it is full, the entry strict order is waiting for displaces the newest buffered entry that has not begun delivery; the displaced entry is still durable in the WAL and is refetched once it is the head, so a long replay behind live commits cannot wedge the head out of the buffer. |
@@ -123,7 +123,7 @@ feedback, the same shape a channel edge has.
 |---|---|
 | Inputs | `rpc`, `proposals`, `admin_proposals`, `proposals_tagged`, `proposals_partitioned`, `proposals_partitioned_tagged`, `snapshot_installed`, `wal_flushed`, `wal_replay_complete`, `ack`, `snapshot_rx`, `durable`, `cp_state`, `read_permits`, `read`, `entry_reply` |
 | Outputs | `rpc_out`, `net_out`, `log_append`, `partition_state`, `proposal_assigned`, `leader_state`, `admin_applied`, `log_maintenance`, `lag_signal`, `snapshot_import`, `snapshot_request`, `cross_durability_ack`, `committed_entries`, `applied`, `entry_request`, `durable_horizon` |
-| Params | `self_id`, `voter_count`, `election_timeout_ms`, `heartbeat_interval_ms`, `proposal_batch_max`, `proposal_batch_timeout_ms`, `partition_id`, `root_path`, `meta_dir`, `peer_count`, `pipeline_depth`, `durability_mode`, `persist_meta`, `name_fence`, `site_map`, `min_sites`, `metrics_interval_ms` |
+| Params | `self_id`, `voter_count`, `election_timeout_ms`, `heartbeat_interval_ms`, `partition_id`, `root_path`, `meta_dir`, `peer_count`, `pipeline_depth`, `durability_mode`, `persist_meta`, `name_fence`, `site_map`, `min_sites`, `metrics_interval_ms` |
 
 Two inputs and one output are shared handles with an in-module
 demux, because fluxor caps a module at 16 ports per direction:
@@ -293,7 +293,7 @@ design, rather than inheriting a hidden bootstrap ceiling.
 | | |
 |---|---|
 | Inputs | `requests`, `admin_responses`, `applied`, `placement`, `proposal_assigned`, `leader_state`, `credit_supply`, `proposals`, `client_requests` |
-| Outputs | `raft_rpc`, `responses`, `admin_req`, `proposals_tagged`, `rejected`, `reads`, `client_responses` |
+| Outputs | `responses`, `admin_req`, `proposals_tagged`, `rejected`, `reads`, `client_responses` |
 | Params | `self_id`, `min_epoch`, `client_replies`, `metrics_interval_ms` |
 | Metrics | `throttle_admitted`, `throttle_rejected`, `surface_responses_dropped`, `surface_client_replies_discarded` |
 
@@ -540,28 +540,24 @@ replicator's WAL read-back TTL, inflight decay, tip-probe cooldown
 — are counted in module steps, which is exactly one step per
 component.
 
-**Proposal coalescing.** `raft` accumulates up to
-`proposal_batch_max` client proposals per step, bounded by
-`proposal_batch_timeout_ms`. One batched AppendEntries message is
-emitted per peer rather than one per proposal. This amortises RPC
-framing, serialisation, and WAL entry overhead across many client
-writes. The default is 1 — raising it requires the committed-entry
-consumer to split the entry body back into its N self-delimiting
-proposals.
+**One proposal, one entry.** `consensus` appends every proposal as a log
+entry of its own, so a state machine applies a body exactly as it was
+proposed. Throughput comes from pipelining: up to 48 entries are in
+flight at once (`MAX_UNCOMMITTED_INFLIGHT`), and the WAL covers as many
+as have arrived with one fsync.
 
 **Single-hop WAL path.** The `consensus.log_append` →
 `durability.entries` edge is one mailbox channel hop. `raft`
-frames the batched entry into a stack buffer and sends it with a
-single atomic channel write (`flush_proposal_batch` in
-`consensus/raft.rs`); a batch is capped at
-`PROPOSAL_BATCH_CAP = MAX_ENTRY_BODY` (2048 bytes), so the copy
-cost is bounded and small.
+frames the entry into a stack buffer and sends it with a single
+atomic channel write (`write_held` in `consensus/raft_propose.rs`); a
+body is at most `ENTRY_BODY_CAP = MAX_ENTRY_BODY` (2048 bytes), so the
+copy cost is bounded and small.
 
 **Replication fan-out.** The `replicator` component writes to all
 peer channels in a single step, and `peer_router` frames them
 onward. The NIC driver (`rp1_gem` on Pi 5) then transmits all
 queued frames in its next poll iteration, so the AppendEntries
-RPCs for one batch leave close together.
+RPCs for one entry leave close together.
 
 **One fsync for the records waiting.** The WAL stages what the append edge
 holds, up to 8 records a step and `group_max_pending` a batch, fsyncs once,

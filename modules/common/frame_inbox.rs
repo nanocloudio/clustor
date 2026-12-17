@@ -26,7 +26,7 @@
 //!
 //! Both leave the shared channel head-of-line blocked by whichever slot owns
 //! the frame at its head. If that slot cannot accept right now
-//! (`flush_deferred`, the uncommitted-inflight cap, an unwritable output),
+//! (an entry the WAL has not taken, the uncommitted-inflight cap, an unwritable output),
 //! every other slot's traffic queues behind it. That is silent fan-in
 //! across partitions — a stuck partition stalling another — which the
 //! tee'd per-instance channels do not do, so adopting either would be a

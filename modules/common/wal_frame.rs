@@ -26,9 +26,9 @@ pub const FRAME_HDR: usize = 8;
 /// (`wire::encode_term_index` / `wire::decode_term_index`).
 pub const ENTRY_PROLOGUE: usize = 16;
 
-/// Cap on the entry body (the bytes after the prologue): one coalesced
-/// proposal batch. This is the same value every proposal-carrying
-/// buffer in the graph must size against — raft's batch, the gateway's
+/// Cap on the entry body (the bytes after the prologue): one
+/// proposal's body. This is the same value every proposal-carrying
+/// buffer in the graph must size against — raft's held entry, the gateway's
 /// proposal frames, the session directory's message buffer.
 pub const MAX_ENTRY_BODY: usize = 2048;
 

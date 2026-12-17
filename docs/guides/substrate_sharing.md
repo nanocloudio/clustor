@@ -132,7 +132,7 @@ module.
 | Direction | Ports |
 |---|---|
 | in | `requests`, `client_requests`, `proposals`, `credit_supply`, `placement`, `admin_responses`, `applied`, `proposal_assigned`, `leader_state` |
-| out | `responses`, `proposals_tagged`, `reads`, `rejected`, `admin_req`, `raft_rpc`, `client_responses` |
+| out | `responses`, `proposals_tagged`, `reads`, `rejected`, `admin_req`, `client_responses` |
 
 `requests` / `responses` are the `peer_router` side of the client
 path. `proposals` is the injection point for producers that are not
@@ -300,39 +300,26 @@ on every peer link and refuses a peer whose digest differs
 so a cluster of mixed clustor builds is partitioned, never
 misparsing.
 
-### Choosing message ids and entry tags
+### What a log entry may begin with
 
-`registry.rs` records who may use what where clustor and a downstream
-meet.
+Every module that reads a log sees every entry in it, clustor's own
+included, and tells them apart by how they begin. Two rules keep an
+application clear of clustor's, whatever either adds later:
 
-A message type byte means something only on its own channel, so ids
-on a downstream's own channels need no coordination. An id the
-downstream sends or receives on a clustor port (the app's
-snapshot-control input, `committed_entries`, `leader_state`, a
-propose path) takes a value from its band in `registry::BANDS`:
+- **Never begin a command with `0xFF`.**
+- **Skip committed entries that begin `0xFF`, and empty ones.**
 
-| Owner | Ids |
-|---|---|
-| lattice | 0xA1–0xA8, plus `0x5A` (`MSG_APP_SNAPSHOT_SPAN_REQUEST` on `durability.app_snapshot_ctl`, registered where it already was) |
-| quantum | 0xA9–0xB0 |
-| loam | 0xB1–0xB8 |
-| chronicle | 0xB9–0xBC |
-| not yet assigned | 0xBD–0xC1 |
+A body that breaks the first is refused for good at every client entrance
+(`CLIENT_REJECT_RESERVED`, HTTP 400). That includes raw files sent to
+`POST /propose`: a JPEG begins `0xFF`, and so does some UTF-16 text. See
+[wire.md](../architecture/wire.md#log-entries) for the kinds and for who may
+propose them.
 
-Clustor never defines an id in a band or a grant. `tests/registry.rs`
-reads every clustor `MSG_*` and fails if it does. A downstream's drift
-test asserts that its shared-channel ids fall in its own band.
-
-Log-entry tags are different: every module that reads a log sees every
-entry in it, and the entry's kind is read from its first bytes. A
-downstream that tags its entries registers the tag in
-`registry::ENTRY_TAGS`. A tag that begins another tag fails clustor's
-build through a const assertion, unless `TOLERATED_OVERLAPS` names
-the pair and says what keeps it safe. One such pair stands today:
-lattice's one-byte `'R'` begins clustor's `RE`, `RG` and `RS` records.
-That is safe only while no lattice graph routes control_plane's
-`migration_record` or session_directory's proposals into its log.
-Pick tags of at least two bytes that no registered tag begins.
+The rest is yours. Clustor neither knows nor checks an application's tags;
+modules that share a partition agree on them among themselves. A message
+type byte means something only on its own channel, so ids on your own
+channels need no agreement with anyone. On a clustor port, send only the ids
+clustor defines for it.
 
 ### Values larger than an entry
 

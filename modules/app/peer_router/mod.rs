@@ -117,7 +117,7 @@ const REVOKES_MAX: usize = 64;
 /// from conn id to slot covers the whole id space.
 const CONN_ID_SPACE: usize = 65536;
 // Must hold the largest frame on ANY lane through this module:
-// peer side, a full proposal batch (2 KiB) plus AE/envelope headers;
+// peer side, a full entry body (2 KiB) plus AE/envelope headers;
 // client side, the largest single client response (Kafka Fetch builds
 // up to ~7.7 KiB against the 8 KiB channel ceiling). Undersizing this
 // silently drops frames at every hop (channel_read_msg discards
@@ -125,8 +125,8 @@ const CONN_ID_SPACE: usize = 65536;
 // replication path, clients time out on the response path. 8192
 // matches CHANNEL_BUFFER_SIZE: nothing larger can transit a channel.
 const BUF_SIZE: usize = 8192;
-// Route-lane frame budget: the largest frame any peer lane carries — a
-// batched AppendEntries (2 KiB proposal batch) plus AE/envelope
+// Route-lane frame budget: the largest frame any peer lane carries — an
+// AppendEntries with a full entry body (2 KiB) plus AE/envelope
 // headers, and snapshot chunks. `route_outbound_chan`'s copy, the
 // inbound NMSG_DATA copy, the gateway-facing MSG_CLIENT_FRAME tagging
 // AND `send_to_conn`'s staging buffer are all sized by THIS const: a

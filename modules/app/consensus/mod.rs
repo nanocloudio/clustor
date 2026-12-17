@@ -5,7 +5,7 @@
 //! `fluxor-modules.md` §8):
 //!
 //!   - [`raft`]       — the Raft state machine: elections (with
-//!     pre-vote), proposal batching, follower log matching + §5.3
+//!     pre-vote), proposal intake, follower log matching + §5.3
 //!     conflict repair, admin/config apply, two-slot CRC metadata
 //!     persistence (`RAFT<pppp>.M<slot>` / `raft/meta<slot>`).
 //!   - [`replicator`] — AppendEntries pipelining to followers, ack
@@ -185,12 +185,6 @@ fluxor_rt::define_params! {
 
     18, catchup_lag_max, u16, 64
         => |s, d, len| { s.slots[0].raft.catchup_lag_max = p_u16(d, len, 0, 64) as u64; };
-
-    5, proposal_batch_max, u16, 1
-        => |s, d, len| { s.slots[0].raft.proposal_batch_max = p_u16(d, len, 0, 256); };
-
-    6, proposal_batch_timeout_ms, u16, 10
-        => |s, d, len| { s.slots[0].raft.proposal_batch_timeout_ms = p_u16(d, len, 0, 10); };
 
     // Partition slot for multi-Raft graphs. Default 0 means "single
     // partition"; per-partition instances set this to their slot id and it
@@ -893,8 +887,6 @@ fn clone_slot_from_zero(
 
     dst.raft.election_timeout_ms = src.raft.election_timeout_ms;
     dst.raft.heartbeat_interval_ms = src.raft.heartbeat_interval_ms;
-    dst.raft.proposal_batch_max = src.raft.proposal_batch_max;
-    dst.raft.proposal_batch_timeout_ms = src.raft.proposal_batch_timeout_ms;
     dst.raft.catchup_lag_max = src.raft.catchup_lag_max;
     dst.raft.persist_meta = src.raft.persist_meta;
     dst.raft.meta_root_path = src.raft.meta_root_path;

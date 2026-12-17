@@ -20,7 +20,7 @@
 //!   entry reaches: nothing would ever commit there to say it was lost.
 //!   Resends back off from `backoff_min_ms`, doubling to `backoff_max_ms`.
 //! - A command is done when an entry carrying it commits ([`Outbox::take_done`]).
-//!   A refusal that resending cannot change (`TOO_LARGE`, anything not
+//!   A refusal that resending cannot change (`TOO_LARGE`, `RESERVED`, anything not
 //!   listed above) fails it ([`Outbox::take_failed`]).
 //!
 //! Done means committed, not applied: the state machine still judges the

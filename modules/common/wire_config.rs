@@ -4,31 +4,18 @@
 
 use super::*;
 
-/// True when `buf` begins with [`CONFIG_CHANGE_MAGIC`].
-#[inline]
-pub fn has_config_change_magic(buf: &[u8]) -> bool {
-    buf.len() >= 8 && buf[..8] == CONFIG_CHANGE_MAGIC
-}
-
 /// Whether a replicated admin entry's body,
-/// `[ADMIN_MAGIC:8][command_id:u32][op_code:u8]...`, freezes the group
+/// `[tag][command_id:u32][op_code:u8]...`, freezes the group
 /// (`Some(true)`) or thaws it; `None` for any other body.
 pub fn decode_freeze(body: &[u8]) -> Option<bool> {
-    if !has_admin_magic(body) {
+    if !RecordKind::Admin.begins(body) {
         return None;
     }
-    match *body.get(12)? {
+    match *body.get(ADMIN_ENTRY_HDR)? {
         ADMIN_OP_FREEZE => Some(true),
         ADMIN_OP_THAW => Some(false),
         _ => None,
     }
-}
-
-/// Whether `body` is an entry of the substrate's own, told apart from
-/// application bytes by the magic it starts with. Only the start of an
-/// entry is ever looked at, so such a body is never batched with another.
-pub fn is_substrate_entry(body: &[u8]) -> bool {
-    has_admin_magic(body) || has_config_change_magic(body) || has_timing_magic(body)
 }
 
 pub const CONFIG_CHANGE_OP_JOINT: u8 = 0x01;
@@ -57,13 +44,13 @@ pub const CONFIG_CHANGE_OP_FORCE: u8 = 0x04;
 /// A FORCE body past its ids.
 pub const CONFIG_FORCE_EPOCH_LEN: usize = 4;
 
-/// Fixed prefix of a config-change body: the 8-byte magic, the op code
-/// and the id count. A buffer must be `CONFIG_CHANGE_HDR + voters.len()`
+/// Fixed prefix of a config-change body: the tag, the op code and the id
+/// count. A buffer must be `CONFIG_CHANGE_HDR + voters.len()`
 /// or [`encode_config_change`] refuses it and returns 0.
-pub const CONFIG_CHANGE_HDR: usize = 10;
+pub const CONFIG_CHANGE_HDR: usize = RECORD_TAG_LEN + 2;
 
 /// Encode a config-change entry body for the WAL log. Layout:
-///   `[CONFIG_CHANGE_MAGIC:8][op_code:u8][voter_count:u8][voter_id_0..n-1:u8]`
+///   `[tag][op_code:u8][voter_count:u8][voter_id_0..n-1:u8]`
 /// Returns total bytes written or 0 on buffer-too-small.
 #[inline]
 pub fn encode_config_change(buf: &mut [u8], op_code: u8, voters: &[u8]) -> usize {
@@ -73,7 +60,7 @@ pub fn encode_config_change(buf: &mut [u8], op_code: u8, voters: &[u8]) -> usize
         return 0;
     }
     Writer::new(buf)
-        .bytes(&CONFIG_CHANGE_MAGIC)
+        .bytes(&RecordKind::ConfigChange.tag())
         .u8(op_code)
         .u8(n as u8)
         .bytes(&voters[..n]);
@@ -81,19 +68,21 @@ pub fn encode_config_change(buf: &mut [u8], op_code: u8, voters: &[u8]) -> usize
 }
 
 /// Decode a config-change body. Returns `(op_code, voter_ids_offset, voter_count)`
-/// or `None` if the body doesn't start with `CONFIG_CHANGE_MAGIC` or is
+/// or `None` if the body is no [`RecordKind::ConfigChange`] or is
 /// truncated.
 #[inline]
 pub fn decode_config_change(buf: &[u8]) -> Option<(u8, usize, usize)> {
-    if !has_config_change_magic(buf) || buf.len() < 10 {
+    if !RecordKind::ConfigChange.begins(buf) {
         return None;
     }
-    let op_code = buf[8];
-    let n = buf[9] as usize;
-    if buf.len() < 10 + n {
+    let mut r = Reader::new(buf, CONFIG_CHANGE_HDR)?;
+    r.skip(RECORD_TAG_LEN);
+    let op_code = r.u8();
+    let n = r.u8() as usize;
+    if buf.len() < CONFIG_CHANGE_HDR + n {
         return None;
     }
-    Some((op_code, 10, n))
+    Some((op_code, CONFIG_CHANGE_HDR, n))
 }
 
 /// The FORCE entry's body: [`encode_config_change`]'s, then the epoch.

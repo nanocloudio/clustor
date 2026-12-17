@@ -11,7 +11,7 @@
 //! that decides (the client-session scheme of the Raft paper, §6.3).
 //!
 //! A keyed body starts with [`KEY_LEN`] bytes:
-//! `[wire::IDEMPOTENCY_CMD_MAGIC "IDK1"][proposer_id:u64 LE][seq:u64 LE]`,
+//! `[IDEMPOTENCY_CMD_MAGIC "IDK1"][proposer_id:u64 LE][seq:u64 LE]`,
 //! then the command.
 //!
 //! **Sessions.** A proposer first proposes an *open*: the key
@@ -50,13 +50,15 @@ pub const WINDOW: usize = 64;
 /// One proposer's record in [`Dedup::encode`].
 pub const ENTRY_LEN: usize = 32;
 
-const MAGIC: [u8; 4] = super::wire::IDEMPOTENCY_CMD_MAGIC;
+/// How a keyed body begins. An application's own prefix, written by
+/// `proposer_core.rs`: clustor never reads it.
+pub const IDEMPOTENCY_CMD_MAGIC: [u8; 4] = *b"IDK1";
 
 /// Write the key prefix for `(proposer_id, seq)` into `out`; `None` when
 /// `out` is shorter than [`KEY_LEN`].
 pub fn encode_key(out: &mut [u8], proposer_id: u64, seq: u64) -> Option<usize> {
     let o = out.get_mut(..KEY_LEN)?;
-    o[0..4].copy_from_slice(&MAGIC);
+    o[0..4].copy_from_slice(&IDEMPOTENCY_CMD_MAGIC);
     o[4..12].copy_from_slice(&proposer_id.to_le_bytes());
     o[12..20].copy_from_slice(&seq.to_le_bytes());
     Some(KEY_LEN)
@@ -65,7 +67,7 @@ pub fn encode_key(out: &mut [u8], proposer_id: u64, seq: u64) -> Option<usize> {
 /// Split a committed body into `((proposer_id, seq), command)` when it
 /// carries a key; `None` for an unkeyed body.
 pub fn decode_key(body: &[u8]) -> Option<((u64, u64), &[u8])> {
-    if body.len() < KEY_LEN || body[0..4] != MAGIC {
+    if body.len() < KEY_LEN || body[0..4] != IDEMPOTENCY_CMD_MAGIC {
         return None;
     }
     let mut p = [0u8; 8];

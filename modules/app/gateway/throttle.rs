@@ -136,7 +136,8 @@ pub unsafe fn next_external(
 /// (which resolves conn_id and frames the wire-facing reject). A `<= 0`
 /// admitted write means raft's channel filled and NOTHING was written — the
 /// proposal falls through to a throttled reject rather than being dropped
-/// silently, so the client retries.
+/// silently, so the client retries. A body beginning `0xFF` is refused
+/// `CLIENT_REJECT_RESERVED`, which is final.
 ///
 /// # Safety
 ///
@@ -159,6 +160,18 @@ pub unsafe fn on_proposal(
         frame[0], frame[1], frame[2], frame[3], frame[4], frame[5], frame[6], frame[7],
     ]);
 
+    // A body that begins as clustor's own entries do is refused for good:
+    // only clustor proposes those, and not through here.
+    if wire::is_reserved(&frame[wire::TAGGED_PROPOSAL_HDR..]) {
+        return Some(refuse(
+            t,
+            sys,
+            correlation_id,
+            wire::CLIENT_REJECT_RESERVED,
+            0,
+        ));
+    }
+
     // A graph without a flow controller (credit port unwired) runs
     // unthrottled — credits are the flow controller's lever, and with
     // no supplier the bootstrap pool must not become a hidden write
@@ -180,36 +193,57 @@ pub unsafe fn on_proposal(
             admitted = true;
         }
     }
-    if !admitted {
-        // Reject with the internal envelope: `[correlation_id][...]`.
-        // Returned to the dispatch table, which hands it to the codec
-        // (correlation_id → conn_id) and then the surface for the
-        // wire-facing MSG_CLIENT_REJECT.
-        let mut env = [0u8; wire::CLIENT_REJECT_INTERNAL_LEN];
-        let retry_ms: u16 = if t.entry_credits > 0 { 5 } else { 50 };
-        let entry_clamped = t.entry_credits.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        wire::encode_client_reject_internal(
-            &mut env,
-            correlation_id,
-            wire::CLIENT_REJECT_THROTTLED,
-            retry_ms,
-            entry_clamped,
-            t.byte_credits,
-        );
-        // External tee for observers (e.g. the operations module's
-        // proposal-rejection feedback). Best-effort.
-        if t.out_rejected >= 0 && wire_channels::writable(sys, t.out_rejected) {
-            wire_channels::channel_write_msg(
-                sys,
-                t.out_rejected,
-                wire::MSG_CLIENT_REJECT_INTERNAL,
-                &env[..wire::CLIENT_REJECT_INTERNAL_LEN],
-            );
-        }
-        t.rejected_count += 1;
-        return Some(env);
+    if admitted {
+        return None;
     }
-    None
+    let retry_ms: u16 = if t.entry_credits > 0 { 5 } else { 50 };
+    Some(refuse(
+        t,
+        sys,
+        correlation_id,
+        wire::CLIENT_REJECT_THROTTLED,
+        retry_ms,
+    ))
+}
+
+/// Refuse one proposal with the internal envelope,
+/// `[correlation_id][...]`: teed on `rejected` for observers (e.g. the
+/// operations module's proposal-rejection feedback), best effort, and
+/// returned to the dispatch table, which hands it to the codec
+/// (correlation_id → conn_id) and then the surface for the wire-facing
+/// `MSG_CLIENT_REJECT`.
+///
+/// # Safety
+///
+/// Caller must hold an exclusive `&mut Throttle` and a valid
+/// `&SyscallTable` per the module ABI.
+unsafe fn refuse(
+    t: &mut Throttle,
+    sys: &SyscallTable,
+    correlation_id: u64,
+    status: u8,
+    retry_ms: u16,
+) -> [u8; wire::CLIENT_REJECT_INTERNAL_LEN] {
+    let mut env = [0u8; wire::CLIENT_REJECT_INTERNAL_LEN];
+    let entry_clamped = t.entry_credits.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    wire::encode_client_reject_internal(
+        &mut env,
+        correlation_id,
+        status,
+        retry_ms,
+        entry_clamped,
+        t.byte_credits,
+    );
+    if t.out_rejected >= 0 && wire_channels::writable(sys, t.out_rejected) {
+        wire_channels::channel_write_msg(
+            sys,
+            t.out_rejected,
+            wire::MSG_CLIENT_REJECT_INTERNAL,
+            &env,
+        );
+    }
+    t.rejected_count += 1;
+    env
 }
 
 pub fn work_count(t: &Throttle) -> u32 {

@@ -559,7 +559,7 @@ Each node's `operations` module serves, on `__HTTP_PORT__`:
 | `GET /readyz`      | 200 when ready, 503 otherwise; one-byte body |
 | `GET /status`      | text: role, term, indexes, members and follower lag, one line per partition |
 | `GET /why`         | three bytes: version (2), timing-pause reason, raft hold reason |
-| `POST /propose`    | submits the body (≤ 1 KiB) as a replicated entry; answers `committed` when applied, 503 on timeout or reject |
+| `POST /propose`    | submits the body (≤ 1 KiB) as a replicated entry; answers `committed` when applied, 503 on timeout or reject, 400 for a body beginning `0xFF` |
 | `POST /admin/<op>` | admin commands (`freeze`, `thaw`, …), with `?partition=<id>` where the node hosts several; see [net_http.md](net_http.md#endpoints-and-method-handling) |
 
 HTTP admin is judged as the `default_role` because HTTP carries no

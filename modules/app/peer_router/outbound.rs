@@ -47,7 +47,7 @@ pub(super) unsafe fn route_outbound_chan(s: &mut ModuleState, sys: &SyscallTable
 
         // Copy to stack to release borrow on s.buf. Sized for the
         // largest legal peer frame: an AppendEntries carrying a full
-        // proposal batch (2 KiB) plus headers. A frame OVER the budget
+        // entry body (2 KiB) plus headers. A frame OVER the budget
         // is dropped whole and counted — truncating it would poison
         // the peer's framed stream.
         let pl = plen as usize;

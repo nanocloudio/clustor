@@ -38,7 +38,6 @@ include = [
     "common/operation_registry.rs",
     "common/proposer_core.rs",
     "common/region_registry.rs",
-    "common/registry.rs",
     "common/reservation_registry.rs",
     "common/replica_facade.rs",
     "common/surface.rs",
@@ -58,6 +57,7 @@ include = [
     "common/wire_config.rs",
     "common/wire_cursor.rs",
     "common/wire_hist.rs",
+    "common/wire_record.rs",
     "common/wire_shards.rs",
     "common/wire_state.rs",
 ]

@@ -11,7 +11,7 @@
 // the same committed sequence holds byte-identical state. No clocks, no
 // randomness, no I/O. The PIC module wrapper
 // (`modules/app/session_directory/mod.rs`) hosts it beside the other
-// registries, dispatching on the `"AT"` magic; `clustor-common` mounts it
+// registries, dispatching on `RecordKind::Attachment`; `clustor-common` mounts it
 // for host tests and for the broker.
 //
 // Two record kinds, each in its own arena:

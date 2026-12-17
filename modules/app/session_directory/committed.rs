@@ -5,55 +5,55 @@ use super::*;
 
 /// Handle one committed entry. raft strips the tagged-proposal header
 /// before the WAL, so `command` is the raw body: registry traffic is
-/// `[b"SR"][SR_OP_* command]`; anything else (admin ops, other
-/// consumers) is ignored. Every registry entry is applied on every
+/// `[RecordKind::Session tag][SR_OP_* command]`; anything else (admin ops,
+/// other consumers) is ignored. Every registry entry is applied on every
 /// replica; the reply is relayed only by the replica whose pending
 /// proposal was assigned exactly this wal index.
 pub(super) unsafe fn apply_committed(s: &mut ModuleState, index: u64, command: &[u8]) {
     // Substrate timing entries (TimeAdvance / TimeDrain) apply to the
     // registry's embedded TimingState on every replica — the ONLY path on
     // which a deadline can fire.
-    if wire::has_timing_magic(command) {
+    if RecordKind::Timing.begins(command) {
         apply_timing_entry(s, command);
         return;
     }
     // A check's barrier changes no state on any replica; its commit is
     // the whole of its effect (`answer_checks_through`).
-    if command == CK_CMD_MAGIC || command.len() <= 2 {
+    if command.len() <= RECORD_TAG_LEN {
         return;
     }
-    if command[..2] == TR_CMD_MAGIC {
-        apply_committed_transport(s, index, &command[2..]);
+    if RecordKind::Transport.begins(command) {
+        apply_committed_transport(s, index, &command[RECORD_TAG_LEN..]);
         return;
     }
-    if command[..2] == VB_CMD_MAGIC {
-        apply_committed_vip(s, index, &command[2..]);
+    if RecordKind::Vip.begins(command) {
+        apply_committed_vip(s, index, &command[RECORD_TAG_LEN..]);
         return;
     }
-    if command[..2] == FO_CMD_MAGIC {
-        apply_committed_failover(s, index, &command[2..]);
+    if RecordKind::Failover.begins(command) {
+        apply_committed_failover(s, index, &command[RECORD_TAG_LEN..]);
         return;
     }
-    if command[..2] == RG_CMD_MAGIC {
-        apply_committed_region(s, index, &command[2..]);
+    if RecordKind::Region.begins(command) {
+        apply_committed_region(s, index, &command[RECORD_TAG_LEN..]);
         return;
     }
-    if command[..2] == OP_CMD_MAGIC {
-        apply_committed_operation(s, index, &command[2..]);
+    if RecordKind::Operation.begins(command) {
+        apply_committed_operation(s, index, &command[RECORD_TAG_LEN..]);
         return;
     }
-    if command[..2] == AT_CMD_MAGIC {
-        apply_committed_attachment(s, index, &command[2..]);
+    if RecordKind::Attachment.begins(command) {
+        apply_committed_attachment(s, index, &command[RECORD_TAG_LEN..]);
         return;
     }
-    if command[..2] == RS_CMD_MAGIC {
-        apply_committed_reservation(s, index, &command[2..]);
+    if RecordKind::Reservation.begins(command) {
+        apply_committed_reservation(s, index, &command[RECORD_TAG_LEN..]);
         return;
     }
-    if command[..2] != SR_CMD_MAGIC {
+    if !RecordKind::Session.begins(command) {
         return;
     }
-    let body = &command[2..];
+    let body = &command[RECORD_TAG_LEN..];
     let reply = s.registry.apply(body);
     if reply.status == SR_ST_OK {
         s.applied_ok = s.applied_ok.saturating_add(1);
@@ -120,7 +120,7 @@ pub(super) fn take_pending(s: &mut ModuleState, index: u64, ns: u8) -> Option<us
     Some(slot)
 }
 
-/// A committed `"TR"` entry: apply to the transport registry on every
+/// A committed transport entry: apply to the transport registry on every
 /// replica; relay the reply as `MSG_TR_REPLY` when it was ours, with the
 /// token trailer (the promoted emitter's `FlowToken` after a committed
 /// MOVE_FENCED, minted under the group's capability seed).

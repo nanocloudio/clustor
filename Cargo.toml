@@ -225,10 +225,6 @@ name = "committed_core"
 path = "tests/committed_core.rs"
 
 [[test]]
-name = "registry"
-path = "tests/registry.rs"
-
-[[test]]
 name = "store_names"
 path = "tests/store_names.rs"
 
@@ -594,6 +590,12 @@ path = "tests/partition_router.rs"
 [[test]]
 name = "control_plane_replay"
 path = "tests/control_plane_replay.rs"
+
+# The whole session_directory module against the same mock kernel: a
+# continuity provider's token check answered with the flow's floor.
+[[test]]
+name = "directory_checks"
+path = "tests/directory_checks.rs"
 
 # Host-side coverage for operations' HTTP surface as an exchange
 # provider: whole and collected requests, bounds refused with the

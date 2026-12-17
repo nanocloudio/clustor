@@ -438,9 +438,9 @@ majorities must also span `min_sites` sites — both configurations, in
 commit, durability, elections and ReadIndex alike
 ([multi_site.md](multi_site.md)).
 
-A membership, admin or timing entry is recognised by the bytes it starts
-with, so it always has a log entry to itself, whatever
-`proposal_batch_max` allows client writes.
+A membership or admin entry is recognised by the bytes it begins with
+([wire.md](wire.md#log-entries)), and only `consensus` writes one: a
+proposal that begins so is refused `RESERVED` at every port.
 
 Every op's body carries the COMPLETE id set rather than a delta, so
 replaying an entry lands the configuration it names instead of applying

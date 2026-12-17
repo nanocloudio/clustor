@@ -22,8 +22,8 @@ use super::session_ctrl as sc;
 
 use super::session_registry::{
     build_bind, build_epoch_bump, build_reserve, build_unbind, SessionReply,
-    SR_BIND_FENCE_REQUIRED, SR_PEER_ID, SR_SESSION_ID, SR_ST_NO_CAPACITY, SR_ST_OK,
-    SR_ST_STALE_EPOCH, SR_ST_UNKNOWN_SESSION,
+    SR_BIND_FENCE_REQUIRED, SR_COUNTER_EGRESS, SR_PEER_ID, SR_SESSION_ID, SR_ST_NO_CAPACITY,
+    SR_ST_OK, SR_ST_STALE_EPOCH, SR_ST_UNKNOWN_SESSION,
 };
 
 /// Which contract verb a pending command answers. `FACE_NONE` is a
@@ -102,7 +102,7 @@ pub fn request_to_command(msg: u8, p: &[u8], out: &mut [u8]) -> Option<(usize, u
 /// The RESERVE a directory proposes for a session it has just bound or
 /// advanced: the AEAD nonce counter, one block.
 pub fn grant_command(sid: &[u8; SR_SESSION_ID], epoch: u32, out: &mut [u8]) -> usize {
-    build_reserve(out, sid, epoch, 0, GRANT_BLOCK_LEN)
+    build_reserve(out, sid, epoch, SR_COUNTER_EGRESS as u8, GRANT_BLOCK_LEN)
 }
 
 /// Map a committed reply onto the contract's frame for the face it

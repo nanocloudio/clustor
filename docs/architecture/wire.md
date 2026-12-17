@@ -158,8 +158,8 @@ under its own ids; there is no `high_rtt` field.
 | 0x17 | `MSG_CLIENT_REJECT_INTERNAL` | throttle → codec rejection, 18 B — see [errors.md](errors.md) |
 | 0x18 | `MSG_CLIENT_READ_RESPONSE` | `[correlation_id:u64]` — the linearization point was reached; the state-machine query is the application's job |
 | 0x19 | `MSG_ADMIN_APPLIED` | `[command_id:u32][status:u8]` — apply confirmation to the admin component |
-| 0x1A | `MSG_ADMIN_COMMITTED` | internal consensus seam: the term and index of a committed admin entry, then its body minus the magic |
-| 0x1B | `MSG_CONFIG_COMMITTED` | internal consensus seam: `[term:u64][index:u64]` of a committed config entry, then its body verbatim (magic retained) |
+| 0x1A | `MSG_ADMIN_COMMITTED` | internal consensus seam: the term and index of a committed admin entry, then its body minus the two bytes it begins with |
+| 0x1B | `MSG_CONFIG_COMMITTED` | internal consensus seam: `[term:u64][index:u64]` of a committed config entry, then its body verbatim |
 
 ### Persistence and durability (0x20–0x2F)
 
@@ -322,54 +322,59 @@ carried, and its output horizon — after its
 `MSG_CLIENT_PEER` and ahead of its frames, under the same param and
 rule).
 
-## Log-entry body magics
+## Log entries
 
-Entries replicated through the Raft log are opaque application bytes
-by default. Clustor's own control entries are distinguished by an
-8-byte magic prefix on the entry body, not by a 1-byte type code: body
-heads routinely carry dense counters (a correlation id's low byte
-cycles through all 256 values), so any short tag would be forged
-within a few hundred entries, and a forged config change could remove
-a node from its own voter set. Eight bytes put accidental collision at
-about 2⁻⁶⁴ and cost application entries nothing.
+A log entry's body is opaque: clustor delivers it as it was proposed. A
+partition's log also carries clustor's own entries, and every module that
+reads it sees them all. They are told apart by how a body begins:
 
-| Magic | Bytes | Body after the magic |
+- Every entry of clustor's begins `[0xFF][kind:u8]`
+  (`wire::RecordKind`), except the empty one a leader opens its term with.
+- Nothing else may begin `0xFF`.
+
+> **The rule for an application.** Never begin a command with `0xFF`. Skip
+> committed entries that do, and empty ones.
+
+No UTF-8 text begins `0xFF`. A raw binary body may: a JPEG does, and so does
+little-endian UTF-16 text with a byte-order mark. One submitted as it is, to
+`POST /propose` say, is refused. Put a tag of your own in front of it.
+
+| Kind | Name | Written by | After the two bytes |
+|---|---|---|---|
+| 0x01 | `Admin` | `consensus` | `[command_id:u32 LE][op_code:u8][op_body...]`, applied on every replica as it commits. The id's top byte is the replica that was asked, which alone answers |
+| 0x02 | `ConfigChange` | `consensus` | `[op_code:u8 (1 = C_old,new, 2 = C_new, 3 = learners, 4 = forced)][count:u8][replica ids...]`, and for a forced one `[cluster_epoch:u32 LE]` |
+| 0x03 | `Timing` | the leader's `session_directory` | `[op:u8 (1 = TimeAdvance, 2 = TimeDrain)][time_ms:u64 LE]` |
+| 0x04 | `TenantQuota` | `control_plane` | `[tenant_id:u32 LE][max_rate:u32 LE]` |
+| 0x05 | `ShardMap` | `control_plane` | `[shard_id:u32 LE][prg:u16 LE]` |
+| 0x06 | `Migration` | `control_plane` | a migration's phase record |
+| 0x07 | `RoutingEpoch` | `control_plane` | `[epoch:u32 LE]`, then optionally `[prg_count:u16 LE]` and the node serving each |
+| 0x08 | `TokenCheck` | `session_directory` | nothing: a token check's barrier |
+| 0x09–0x10 | `Session` `Transport` `Vip` `Failover` `Region` `Operation` `Attachment` `Reservation` | `session_directory` | a command of that registry |
+
+**Who may propose what.** Each is refused where it enters, so nothing it says
+reaches the log:
+
+| Entrance | Refused | Answer |
 |---|---|---|
-| `ADMIN_MAGIC` | `AD 4D 4E 21 9E 1F 5C A7` | `[command_id:u32 LE][op_code:u8][op_body...]` — applied at commit time on every replica. The id's top byte is the replica that was asked, which alone answers. Only `consensus` writes such an entry: a proposal that starts with the magic is refused |
-| `CONFIG_CHANGE_MAGIC` | `CC 46 47 21 9E 1F 5C A7` | `[op_code:u8 (1 = C_old,new, 2 = C_new, 3 = learners, 4 = forced)][count:u8][replica ids...]`, and for a forced one `[cluster_epoch:u32 LE]` |
-| `TIMING_MAGIC` | `54 4D 45 21 9E 1F 5C A7` | `[op:u8 (1 = TimeAdvance, 2 = TimeDrain)][time_ms:u64 LE]` — leader-only; the gateway rejects client bodies carrying this prefix |
+| A client's bytes: the gateway's wire clients, `client_requests` and `proposals`; `POST /propose`; `ADMIN_OP_PROPOSE` | any body beginning `0xFF` | `CLIENT_REJECT_RESERVED`; HTTP 400; `ADMIN_STATUS_REJECTED` |
+| `consensus`'s proposal ports, on the leader or a follower, and forwarded proposals | `Admin` and `ConfigChange`, which only `consensus` writes | `CLIENT_REJECT_RESERVED`, or dropped when untagged. Counted either way (`raft_proposals_reserved`) |
 
-Bodies without a recognised magic pass through unchanged.
+The body is what counts, past any correlation id or shard id in front of it.
+Modules of one graph are trusted not to pose as each other, so a module that
+passes outside bytes to `consensus` itself, rather than through the gateway,
+checks them with `wire::is_reserved`.
 
-A clustor module also proposes records of its own through the log and
-reads them back once they commit. Consensus does not interpret these,
-and every reader of that log sees them. Each record starts with a
-two-byte prefix:
+Applications that share a partition agree on tags among themselves. One
+prefix is defined here for proposers and state machines to agree on, and
+clustor never reads it:
 
 | Prefix | Proposed by | Record |
 |---|---|---|
-| `TQ` `SM` `MG` `RE` | `control_plane` | tenant quota, shard map, migration phase, routing epoch |
-| `CK` | `session_directory` | token-check barrier (the prefix alone) |
-| `SR` `TR` `VB` `FO` `RG` `OP` `AT` `RS` | `session_directory` | one per registry namespace: sessions, transports, VIPs, failover, regions, operations, attachments, reservations |
-
-One four-byte tag is not a clustor module's record but a consumer's
-command prefix that clustor defines, so that proposers and state machines
-agree on it:
-
-| Prefix | Proposed by | Record |
-|---|---|---|
-| `IDK1` (`IDEMPOTENCY_CMD_MAGIC`) | a consumer's `proposer_core::Outbox` | `[proposer_id:u64 LE][seq:u64 LE][command]`; `(0, 0)` with no command opens a session. Judged by the consumer's `dedup_core::Dedup` (see [proposal correlation](../guides/proposal_correlation.md#delivery-contract)) |
-
-Every entry tag, clustor's and the consumers' that are known, is
-registered in `modules/common/registry.rs`. A tag that begins another
-fails the build unless the registry names the pair and the condition
-that keeps it safe. That registry also reserves message-id bands for
-consumers on the channels they share with clustor (see
-[substrate sharing](../guides/substrate_sharing.md#choosing-message-ids-and-entry-tags)).
+| `IDK1` (`dedup_core::IDEMPOTENCY_CMD_MAGIC`) | an application's `proposer_core::Outbox` | `[proposer_id:u64 LE][seq:u64 LE][command]`; `(0, 0)` with no command opens a session. Judged by the application's `dedup_core::Dedup` (see [proposal correlation](../guides/proposal_correlation.md#delivery-contract)) |
 
 ## WAL frames
 
 Entries are stored in the frames [formats.md](formats.md#wal-segments)
-specifies. A body is at most `MAX_ENTRY_BODY` = 2048 bytes, one coalesced
-proposal batch, which is what every proposal-carrying buffer in the graph
+specifies. A body is at most `MAX_ENTRY_BODY` = 2048 bytes, one
+proposal, which is what every proposal-carrying buffer in the graph
 sizes against.

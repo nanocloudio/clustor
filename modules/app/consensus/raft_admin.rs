@@ -248,12 +248,12 @@ unsafe fn append_staged_admin(s: &mut Raft, sys: &SyscallTable) {
     {
         return;
     }
-    let mut body = [0u8; ADMIN_ENTRY_HDR + ADMIN_OP_LEN];
-    body[..8].copy_from_slice(&wire::ADMIN_MAGIC);
-    body[8..ADMIN_ENTRY_HDR]
+    let mut body = [0u8; wire::ADMIN_ENTRY_HDR + ADMIN_OP_LEN];
+    body[..wire::RECORD_TAG_LEN].copy_from_slice(&wire::RecordKind::Admin.tag());
+    body[wire::RECORD_TAG_LEN..wire::ADMIN_ENTRY_HDR]
         .copy_from_slice(&wire::admin_entry_id(origin, command_id).to_le_bytes());
-    body[ADMIN_ENTRY_HDR..].copy_from_slice(&op);
-    if !append_entry(s, sys, &body[..ADMIN_ENTRY_HDR + len as usize]) {
+    body[wire::ADMIN_ENTRY_HDR..].copy_from_slice(&op);
+    if !append_entry(s, sys, &body[..wire::ADMIN_ENTRY_HDR + len as usize]) {
         return;
     }
     if op[0] != wire::ADMIN_OP_DURABILITY_MODE {
@@ -715,12 +715,12 @@ pub(super) unsafe fn drive_transfer(s: &mut Raft, sys: &SyscallTable, now: u64) 
         dev_log(sys, 2, b"[raft] transfer given up".as_ptr(), 24);
         return;
     }
-    // What is already batched is still to be appended, and the target
+    // An entry the WAL has not taken is still to be appended, and the target
     // would then be behind it.
     if s.transfer_sent
         || s.out_rpc < 0
         || s.noop_pending
-        || s.proposal_batch_count > 0
+        || holding(s)
         || s.peer_match[target as usize] < s.last_log_index
         || !wire_channels::writable(sys, s.out_rpc)
     {

@@ -8,7 +8,7 @@
 // replica applying the same committed sequence holds byte-identical state.
 // No clocks, no randomness, no I/O. The PIC module wrapper
 // (`modules/app/session_directory/mod.rs`) hosts it beside the session,
-// transport and VIP registries, dispatching on the `"FO"` magic;
+// transport and VIP registries, dispatching on `RecordKind::Failover`;
 // `clustor-common` mounts it for host tests and for the traffic fabric, whose store
 // adapter builds these commands and reads these replies.
 //

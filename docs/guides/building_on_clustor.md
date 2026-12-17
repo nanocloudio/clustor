@@ -80,8 +80,10 @@ has its calls; the rules it leaves to you are:
   same state on every member. Take no time, random number or hash seed
   from the node; put them in the command.
 - **Ignore what you do not know.** The log also carries entries that are
-  not yours. Lead your commands with a tag from `registry.rs` and skip
-  the rest.
+  not yours. Skip entries that begin `0xFF`, which are clustor's, and
+  empty ones, and never begin a command of your own with `0xFF`: it is
+  refused. If several of your modules share a partition, agree on a tag
+  for each.
 - **Keep commands small.** A command is at most 2048 bytes
   (`MAX_COMMAND_BYTES`). Replicate a reference and store bulk elsewhere.
 - **Leave a frame you cannot take yet.** Peek, apply, then discard. A

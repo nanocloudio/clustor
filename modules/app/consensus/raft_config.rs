@@ -337,11 +337,10 @@ pub(super) unsafe fn deliver_quorum_config(s: &mut Raft, sys: &SyscallTable) -> 
 /// `&Raft` where the signature uses one) and supply a valid
 /// `&SyscallTable` whose function pointers reach live kernel
 /// routines per the module ABI in `fluxor_abi`.
-/// Append a `CONFIG_CHANGE_OP_NEW` entry into the proposal batch,
-/// completing the joint-consensus transition that
+/// Append a `CONFIG_CHANGE_OP_NEW` entry, completing the joint-consensus transition that
 /// `apply_config_change` started. Called exclusively from
 /// `step_leader` and only when `pending_new_voters_set` is true.
-pub(super) unsafe fn emit_pending_c_new(s: &mut Raft, sys: &SyscallTable, now: u64) {
+pub(super) unsafe fn emit_pending_c_new(s: &mut Raft, sys: &SyscallTable) {
     // Materialise the new voter id list from the NodeSet bitmask.
     let mut voter_ids = [0u8; MAX_NODES];
     let mut n = 0usize;
@@ -351,18 +350,15 @@ pub(super) unsafe fn emit_pending_c_new(s: &mut Raft, sys: &SyscallTable, now: u
             n += 1;
         }
     }
-    if queue_config_entry(s, sys, now, wire::CONFIG_CHANGE_OP_NEW, &voter_ids[..n]) {
-        // Clear the pending slot — flush_proposal_batch will append
-        // the C_new entry to the log next time it runs.
+    if queue_config_entry(s, sys, wire::CONFIG_CHANGE_OP_NEW, &voter_ids[..n]) {
         s.pending_new_voters_set = false;
         s.pending_new_voters = NodeSet::empty();
         dev_log(sys, 3, b"[raft] c_new queued".as_ptr(), 19);
     }
 }
 
-/// Stage a config-change entry into the proposal batch. Shared by the
-/// C_new completion path and the learner-set path so both produce
-/// byte-identical entry framing.
+/// Append a config-change entry. False when nothing can be appended now: the
+/// pending configuration stays set, and the next step tries again.
 ///
 /// # Safety
 ///
@@ -371,45 +367,26 @@ pub(super) unsafe fn emit_pending_c_new(s: &mut Raft, sys: &SyscallTable, now: u
 pub(super) unsafe fn queue_config_entry(
     s: &mut Raft,
     sys: &SyscallTable,
-    now: u64,
     op: u8,
     ids: &[u8],
 ) -> bool {
-    if answers_owed(s) {
-        // Retried next step: the pending configuration stays set.
-        return false;
-    }
     let mut body = [0u8; wire::CONFIG_CHANGE_HDR + MAX_NODES + wire::CONFIG_FORCE_EPOCH_LEN];
     let body_len = if op == wire::CONFIG_CHANGE_OP_FORCE {
         wire::encode_config_force(&mut body, s.config_epoch, ids)
     } else {
         wire::encode_config_change(&mut body, op, ids)
     };
-    if body_len == 0 {
-        return false;
-    }
-    // append_to_batch copies from `s.msg_buf[off..off+len]`, so stage
-    // the body there. Use an offset past anything drain_proposals
-    // might be using; the scratch buffer is 2048 bytes wide so room
-    // is plentiful.
-    let stage_off = 1024usize;
-    s.msg_buf[stage_off..stage_off + body_len].copy_from_slice(&body[..body_len]);
-    if !append_to_batch(s, sys, stage_off, body_len, 0, ORIGIN_LOCAL, now) {
+    if !append_entry(s, sys, &body[..body_len]) {
         return false;
     }
     s.config_fence = queued_at(s);
     true
 }
 
-/// The index of the substrate entry just batched, which has the entry to
-/// itself (`append_to_batch`): flushed already, or waiting for the WAL to
-/// take it.
+/// The index of the entry just appended by `append_entry`: in the log
+/// already, or waiting for the WAL to take it.
 pub(super) fn queued_at(s: &Raft) -> Index {
-    if s.proposal_batch_count == 0 {
-        s.last_log_index
-    } else {
-        s.last_log_index + 1
-    }
+    s.last_log_index + Index::from(holding(s))
 }
 
 /// Whether this leader's view of the configuration is the log's: every
@@ -437,7 +414,7 @@ pub(super) fn config_settled(s: &Raft) -> bool {
 ///
 /// Caller must hold an exclusive `&mut Raft` and supply a valid
 /// `&SyscallTable` per the module ABI.
-pub(super) unsafe fn emit_config_force(s: &mut Raft, sys: &SyscallTable, now: u64) {
+pub(super) unsafe fn emit_config_force(s: &mut Raft, sys: &SyscallTable) {
     let mut ids = [0u8; MAX_NODES];
     let mut n = 0usize;
     for id in 0..MAX_NODES as u8 {
@@ -446,7 +423,7 @@ pub(super) unsafe fn emit_config_force(s: &mut Raft, sys: &SyscallTable, now: u6
             n += 1;
         }
     }
-    if queue_config_entry(s, sys, now, wire::CONFIG_CHANGE_OP_FORCE, &ids[..n]) {
+    if queue_config_entry(s, sys, wire::CONFIG_CHANGE_OP_FORCE, &ids[..n]) {
         dev_log(sys, 3, b"[raft] force queued".as_ptr(), 19);
     }
 }
@@ -458,7 +435,7 @@ pub(super) unsafe fn emit_config_force(s: &mut Raft, sys: &SyscallTable, now: u6
 ///
 /// Caller must hold an exclusive `&mut Raft` and supply a valid
 /// `&SyscallTable` per the module ABI.
-pub(super) unsafe fn emit_pending_joint(s: &mut Raft, sys: &SyscallTable, now: u64) {
+pub(super) unsafe fn emit_pending_joint(s: &mut Raft, sys: &SyscallTable) {
     let mut ids = [0u8; MAX_NODES];
     let mut n = 0usize;
     for id in 0..MAX_NODES as u8 {
@@ -467,7 +444,7 @@ pub(super) unsafe fn emit_pending_joint(s: &mut Raft, sys: &SyscallTable, now: u
             n += 1;
         }
     }
-    if queue_config_entry(s, sys, now, wire::CONFIG_CHANGE_OP_JOINT, &ids[..n]) {
+    if queue_config_entry(s, sys, wire::CONFIG_CHANGE_OP_JOINT, &ids[..n]) {
         s.pending_joint_set = false;
         s.pending_joint_voters = NodeSet::empty();
         dev_log(sys, 3, b"[raft] joint queued".as_ptr(), 19);
@@ -476,14 +453,13 @@ pub(super) unsafe fn emit_pending_joint(s: &mut Raft, sys: &SyscallTable, now: u
 
 /// Append a `CONFIG_CHANGE_OP_LEARNER` entry carrying the complete
 /// learner set an admin op requested. Called from `step_leader` only,
-/// on the same empty-batch condition as the C_new path so the entry
-/// gets a clean log slot.
+/// on the same condition as the C_new path.
 ///
 /// # Safety
 ///
 /// Caller must hold an exclusive `&mut Raft` and supply a valid
 /// `&SyscallTable` per the module ABI.
-pub(super) unsafe fn emit_pending_learners(s: &mut Raft, sys: &SyscallTable, now: u64) {
+pub(super) unsafe fn emit_pending_learners(s: &mut Raft, sys: &SyscallTable) {
     let mut ids = [0u8; MAX_NODES];
     let mut n = 0usize;
     for id in 0..MAX_NODES as u8 {
@@ -492,7 +468,7 @@ pub(super) unsafe fn emit_pending_learners(s: &mut Raft, sys: &SyscallTable, now
             n += 1;
         }
     }
-    if queue_config_entry(s, sys, now, wire::CONFIG_CHANGE_OP_LEARNER, &ids[..n]) {
+    if queue_config_entry(s, sys, wire::CONFIG_CHANGE_OP_LEARNER, &ids[..n]) {
         s.pending_learners_set = false;
         s.pending_learners = NodeSet::empty();
         dev_log(sys, 3, b"[raft] learners queued".as_ptr(), 22);

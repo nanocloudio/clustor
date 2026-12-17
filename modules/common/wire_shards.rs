@@ -42,13 +42,13 @@ use super::*;
 /// Op-body length of [`ADMIN_OP_SHARD_MAP`]: shard + prg.
 pub const SHARD_MAP_BODY_LEN: usize = 6;
 
-/// Body length of a shard-map record (magic + shard_id + prg).
-pub const SHARD_MAP_RECORD_LEN: usize = 2 + 4 + 2;
+/// Body length of a shard-map record (tag + shard_id + prg).
+pub const SHARD_MAP_RECORD_LEN: usize = RECORD_TAG_LEN + 4 + 2;
 
 /// True when `buf` is a committed shard-map record.
 #[inline]
 pub fn is_shard_map_record(buf: &[u8]) -> bool {
-    buf.len() >= SHARD_MAP_RECORD_LEN && buf[..2] == SHARD_MAP_CMD_MAGIC
+    buf.len() >= SHARD_MAP_RECORD_LEN && RecordKind::ShardMap.begins(buf)
 }
 
 /// Encode a committed shard-map record.
@@ -56,7 +56,7 @@ pub fn encode_shard_map_record(buf: &mut [u8], shard: u32, prg: u16) -> usize {
     if buf.len() < SHARD_MAP_RECORD_LEN {
         return 0;
     }
-    buf[..2].copy_from_slice(&SHARD_MAP_CMD_MAGIC);
+    buf[..2].copy_from_slice(&RecordKind::ShardMap.tag());
     buf[2..6].copy_from_slice(&shard.to_le_bytes());
     buf[6..8].copy_from_slice(&prg.to_le_bytes());
     SHARD_MAP_RECORD_LEN

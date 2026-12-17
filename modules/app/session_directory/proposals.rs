@@ -36,7 +36,7 @@ pub(super) unsafe fn propose_on(
 }
 
 /// `propose` into namespace `ns`: the body is prefixed with that
-/// namespace's magic and the committed reply goes out as its message id.
+/// namespace's tag and the committed reply goes out as its message id.
 pub(super) unsafe fn propose_ns(
     s: &mut ModuleState,
     request_id: u64,
@@ -55,21 +55,25 @@ pub(super) unsafe fn propose_ns(
         return false;
     }
     let corr = next_correlation(s);
-    let mut tagged = [0u8; 2 + CMD_MAX];
-    tagged[..2].copy_from_slice(match ns {
-        NS_TR => &TR_CMD_MAGIC,
-        NS_VB => &VB_CMD_MAGIC,
-        NS_FO => &FO_CMD_MAGIC,
-        NS_RG => &RG_CMD_MAGIC,
-        NS_OP => &OP_CMD_MAGIC,
-        NS_AT => &AT_CMD_MAGIC,
-        NS_RS => &RS_CMD_MAGIC,
-        _ => &SR_CMD_MAGIC,
-    });
-    tagged[2..2 + body.len()].copy_from_slice(body);
-    let mut prop = [0u8; TAGGED_PROPOSAL_HDR + 2 + CMD_MAX];
-    let n = match replica_facade::build_tagged_proposal(&mut prop, corr, &tagged[..2 + body.len()])
-    {
+    let mut tagged = [0u8; RECORD_TAG_LEN + CMD_MAX];
+    let kind = match ns {
+        NS_TR => RecordKind::Transport,
+        NS_VB => RecordKind::Vip,
+        NS_FO => RecordKind::Failover,
+        NS_RG => RecordKind::Region,
+        NS_OP => RecordKind::Operation,
+        NS_AT => RecordKind::Attachment,
+        NS_RS => RecordKind::Reservation,
+        _ => RecordKind::Session,
+    };
+    tagged[..RECORD_TAG_LEN].copy_from_slice(&kind.tag());
+    tagged[RECORD_TAG_LEN..RECORD_TAG_LEN + body.len()].copy_from_slice(body);
+    let mut prop = [0u8; TAGGED_PROPOSAL_HDR + RECORD_TAG_LEN + CMD_MAX];
+    let n = match replica_facade::build_tagged_proposal(
+        &mut prop,
+        corr,
+        &tagged[..RECORD_TAG_LEN + body.len()],
+    ) {
         Ok(n) => n,
         Err(_) => return false,
     };
@@ -132,7 +136,7 @@ pub(super) unsafe fn propose_raw(s: &mut ModuleState, body: &[u8]) -> Option<u64
         return None;
     }
     let corr = next_correlation(s);
-    let mut prop = [0u8; TAGGED_PROPOSAL_HDR + max_usize(wire::TIMING_ENTRY_LEN, 2)];
+    let mut prop = [0u8; TAGGED_PROPOSAL_HDR + wire::TIMING_ENTRY_LEN];
     let n = replica_facade::build_tagged_proposal(&mut prop, corr, body).ok()?;
     let wrote = wire_channels::channel_write_msg(
         sys,
@@ -155,7 +159,7 @@ pub(super) unsafe fn take_check(s: &mut ModuleState, msg_type: u8, plen: usize) 
     if !s.checks.has_room() {
         return false;
     }
-    let Some(corr) = propose_raw(s, &CK_CMD_MAGIC) else {
+    let Some(corr) = propose_raw(s, &RecordKind::TokenCheck.tag()) else {
         return false;
     };
     let sys = &*s.syscalls;
@@ -570,7 +574,7 @@ pub(super) unsafe fn seed_vip_capability(s: &mut ModuleState, sys: &SyscallTable
         match step {
             SeedStep::Wait => {}
             SeedStep::Barrier => {
-                if let Some(corr) = propose_raw(s, &CK_CMD_MAGIC) {
+                if let Some(corr) = propose_raw(s, &RecordKind::TokenCheck.tag()) {
                     s.seed_pacer.barrier_proposed(corr, now);
                 }
             }

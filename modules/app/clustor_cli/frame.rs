@@ -5,8 +5,7 @@
 //! The names are `wire.rs`'s own constants (`MSG_*`), listed below by
 //! reference, so a value can never disagree with the wire; a host test
 //! (`tests/cli_store.rs`) checks that every `MSG_*` in `wire.rs` is listed.
-//! Message ids are unique across clustor's registry bands
-//! (`registry.rs`), so one byte names one message.
+//! No two `MSG_*` share a value, so one byte names one message.
 
 use super::wire;
 use super::{append, append_u64, State, EXIT_CLEAN, EXIT_TAINTED};

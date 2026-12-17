@@ -31,7 +31,7 @@ single node or a three-node cluster; only the config changes.
 - [architecture/concepts.md](architecture/concepts.md) — terms,
   roles, system model, data entities
 - [architecture/wire.md](architecture/wire.md) — envelope formats,
-  message catalog, entry magics
+  message catalog, log-entry kinds
 - [architecture/formats.md](architecture/formats.md) — every file on
   disk, its layout, and what an unrecognised one does to boot
 - [architecture/replication.md](architecture/replication.md) —

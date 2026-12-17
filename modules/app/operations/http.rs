@@ -681,16 +681,7 @@ unsafe fn drain_proposal_assignments(h: &mut Http, sys: &SyscallTable) {
                 let id = h.correlations[pos].id;
                 h.correlations[pos] = CorrSlot::empty();
                 h.proposal_rejections = h.proposal_rejections.saturating_add(1);
-                match status {
-                    wire::CLIENT_REJECT_OUTCOME_UNKNOWN => {
-                        finish(h, sys, id, 504, b"proposal outcome unknown");
-                    }
-                    wire::CLIENT_REJECT_TOO_LARGE => finish(h, sys, id, 413, b"proposal too large"),
-                    wire::CLIENT_REJECT_NO_SPACE => {
-                        finish(h, sys, id, 507, b"leader out of disk space")
-                    }
-                    _ => finish(h, sys, id, 503, b"proposal refused"),
-                }
+                finish_refused(h, sys, id, status);
             }
             continue;
         }
@@ -731,6 +722,24 @@ unsafe fn drain_proposal_assignments(h: &mut Http, sys: &SyscallTable) {
     }
 }
 
+/// Answer `/propose` exchange `id` for a proposal refused with a
+/// `CLIENT_REJECT_*` status.
+///
+/// # Safety
+///
+/// Caller must hold an exclusive `&mut Http` and a valid
+/// `&SyscallTable` per the module ABI.
+unsafe fn finish_refused(h: &mut Http, sys: &SyscallTable, id: ExchangeId, status: u8) {
+    let (code, why): (u16, &[u8]) = match status {
+        wire::CLIENT_REJECT_OUTCOME_UNKNOWN => (504, b"proposal outcome unknown"),
+        wire::CLIENT_REJECT_TOO_LARGE => (413, b"proposal too large"),
+        wire::CLIENT_REJECT_NO_SPACE => (507, b"leader out of disk space"),
+        wire::CLIENT_REJECT_RESERVED => (400, b"a command may not begin 0xFF"),
+        _ => (503, b"proposal refused"),
+    };
+    finish(h, sys, id, code, why);
+}
+
 /// Pull ONE throttle rejection off the `proposal_rejected` port. The
 /// dispatch table drives the ≤8/step loop and gates each pull on
 /// [`ready_to_answer`] — do not consume a rejection unless the
@@ -752,7 +761,7 @@ pub unsafe fn next_rejection(h: &mut Http, sys: &SyscallTable) -> Feedback {
     if msg_type != wire::MSG_CLIENT_REJECT_INTERNAL {
         return Feedback::Handled;
     }
-    let (correlation_id, _status, _retry, _entries, _bytes) =
+    let (correlation_id, status, _retry, _entries, _bytes) =
         match wire::decode_client_reject_internal(&h.msg_buf[..plen as usize]) {
             Some(v) => v,
             None => return Feedback::Handled,
@@ -765,7 +774,7 @@ pub unsafe fn next_rejection(h: &mut Http, sys: &SyscallTable) -> Feedback {
         let id = h.correlations[pos].id;
         h.correlations[pos] = CorrSlot::empty();
         h.proposal_rejections = h.proposal_rejections.saturating_add(1);
-        finish(h, sys, id, 503, b"proposal rejected");
+        finish_refused(h, sys, id, status);
     }
     Feedback::Handled
 }
@@ -954,7 +963,10 @@ pub unsafe fn on_request(
     // POST /propose — synchronous write bridge. The response is
     // deferred until apply acknowledges the assigned WAL index.
     if method == eh::method::POST && path == b"/propose" {
-        if !emit_http_proposal(h, sys, id, body) {
+        if wire::is_reserved(body) {
+            h.proposal_rejections = h.proposal_rejections.saturating_add(1);
+            finish_refused(h, sys, id, wire::CLIENT_REJECT_RESERVED);
+        } else if !emit_http_proposal(h, sys, id, body) {
             h.queue_unavailable = h.queue_unavailable.saturating_add(1);
             finish(h, sys, id, 503, b"propose queue unavailable");
         }

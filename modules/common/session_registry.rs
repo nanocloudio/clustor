@@ -105,6 +105,8 @@ pub type SessionRegistryServer = SessionRegistry<SR_PROFILE_SERVER, SR_DEADLINES
 /// Hot counters per session: 0 = egress AEAD nonce,
 /// 1 = reliable-ordered send index, 2 = outbound datagram sequence.
 pub const SR_NUM_COUNTERS: usize = 3;
+/// The counter an egress packet number or AEAD nonce is drawn from.
+pub const SR_COUNTER_EGRESS: usize = 0;
 
 /// Maximum KEK-wrapped key blob the registry stores. Sized for a
 /// 32-byte key + AEAD wrap overhead + key-id/metadata the WRAPPER
@@ -1034,6 +1036,24 @@ impl<const N: usize, const D: usize> SessionRegistry<N, D> {
         })
     }
 
+    /// The floor `sid`'s new emitter `anchor` resumes its egress counter
+    /// from: the end of every block ever granted on it. `None` unless the
+    /// takeover's ACTIVATE has made `anchor` the session's anchor. Until
+    /// then the old epoch may still be granted a block, so no floor is
+    /// final. `None` too while a recovery voids the session, whose last
+    /// grants may be lost.
+    pub fn egress_floor(
+        &self,
+        sid: &[u8; SR_SESSION_ID],
+        anchor: &[u8; SR_PEER_ID],
+    ) -> Option<u64> {
+        let s = self.lookup(sid)?;
+        if s.voided || s.anchor_id != *anchor {
+            return None;
+        }
+        Some(s.high_water[SR_COUNTER_EGRESS])
+    }
+
     /// Mutable read accessor for host tests that stage a slot's fields
     /// (generation sentinels); production state moves only through
     /// `apply`.
@@ -1543,14 +1563,13 @@ impl<const N: usize, const D: usize> SessionRegistry<N, D> {
         // The lease is spent with the activation it admitted.
         slot.lease_ms = 0;
         slot.marked_ms = 0;
-        // `b`: the end of every block ever granted on the send counter,
-        // the floor the coordinator hands the new emitter.
+        // `b`: the end of every block ever granted on the egress counter.
         Self::reply_ok(
             SR_OP_ACTIVATE,
             &sid,
             new_epoch,
             u64::from(fence_gen),
-            slot.high_water[0],
+            slot.high_water[SR_COUNTER_EGRESS],
         )
     }
 

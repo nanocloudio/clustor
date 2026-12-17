@@ -88,11 +88,6 @@ rate_class_max = "transaction"
 # `client_responses` (on `responses` when that is unwired).
 
 [[ports]]
-name = "raft_rpc"
-direction = "output"
-content_type = "OctetStream"
-
-[[ports]]
 name = "responses"
 direction = "output"
 # NetProto, not OctetStream: this port carries wire envelopes

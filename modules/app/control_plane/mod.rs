@@ -366,7 +366,7 @@ unsafe fn send_overrides(s: &mut ModuleState, sys: &SyscallTable) -> bool {
 /// does not hold is an interrupted migration coming back on replay, or
 /// another node's: it is adopted, and resumes from the phase the log last
 /// recorded. Every other entry in the cluster arrives here too and is
-/// skipped by its magic.
+/// skipped by its tag.
 ///
 /// # Safety
 /// Caller must hold an exclusive `&mut ModuleState` and supply a valid
@@ -377,7 +377,7 @@ unsafe fn drain_committed_records(s: &mut ModuleState, sys: &SyscallTable, now: 
     }
     // `entry_buf` is deliberately small: the only entry this module
     // cares about is a 49-byte migration record (16-byte term/index
-    // header + 2 magic + 31). Every OTHER committed entry in the
+    // header + 2 tag + 31). Every OTHER committed entry in the
     // cluster arrives here too — Kafka batches run to ~1900 bytes — and
     // `channel_read_msg` drains and discards anything that does not
     // fit. Discarding is correct here: those entries are delivered to
@@ -410,7 +410,7 @@ unsafe fn drain_committed_records(s: &mut ModuleState, sys: &SyscallTable, now: 
         let pl = plen as usize;
         // MSG_COMMITTED_ENTRY now leads with the partition id
         // (`wire::COMMITTED_ENTRY_HDR`); the control plane does not need
-        // it — its records are self-identifying by magic and it keeps no
+        // it — its records are self-identifying by their tag and it keeps no
         // per-partition apply cursor — but the body offset moved.
         if pl <= wire::COMMITTED_ENTRY_HDR {
             continue;
@@ -899,7 +899,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             && s.migration.out_record >= 0
             && wire_channels::writable(sys, s.migration.out_record)
         {
-            // `[RE][epoch:u32][prg_count:u16]` — the topology rides the
+            // `[tag][epoch:u32][prg_count:u16]` — the topology rides the
             // epoch record because a topology change IS an epoch
             // change. Split across two records they could commit in
             // either order, leaving a window where the epoch says "new
@@ -907,7 +907,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // every node resolves owners wrongly for exactly that
             // window.
             let mut body = [0u8; wire::EPOCH_RECORD_LEN_PERM];
-            body[..2].copy_from_slice(&wire::EPOCH_CMD_MAGIC);
+            body[..2].copy_from_slice(&wire::RecordKind::RoutingEpoch.tag());
             body[2..6].copy_from_slice(&placement::epoch(&s.placement).to_le_bytes());
             body[6..8].copy_from_slice(&placement::prg_count(&s.placement).to_le_bytes());
             body[8..wire::EPOCH_RECORD_LEN_PERM]
@@ -930,7 +930,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 && wire_channels::writable(sys, s.migration.out_record)
             {
                 let mut body = [0u8; wire::TENANT_RECORD_LEN];
-                body[..2].copy_from_slice(&wire::TENANT_CMD_MAGIC);
+                body[..2].copy_from_slice(&wire::RecordKind::TenantQuota.tag());
                 body[2..6].copy_from_slice(&tenant_id.to_le_bytes());
                 body[6..10].copy_from_slice(&max_rate.to_le_bytes());
                 if propose_cp_record(sys, s.migration.out_record, &body) {

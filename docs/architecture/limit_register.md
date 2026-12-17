@@ -29,7 +29,7 @@ absent so that "absent here is a bug" stays a checkable claim:
   an expression over a registered symbol tracks it in source, so a
   second row would create two places to update and one to forget. The
   registered symbol is the row; the derivation belongs in its Reason.
-  Current cases: `PENDING_BODY_CAP`, `PROPOSAL_BATCH_CAP`,
+  Current cases: `PENDING_BODY_CAP`, `ENTRY_BODY_CAP`,
   `MEMORY_ENTRY_BODY_CAP`, `PROPOSAL_BUF` and `MSG_BUF` are each
   `wal_frame::MAX_ENTRY_BODY`, the router's `PROPOSAL_BUF` is that plus the
   proposal prefixes, and `DEMUX_BUF` is that plus a frame header; `CMD_MAX` derives from `ENV_BUF`, `RESP_BODY_MAX` from the exchange contract
@@ -94,7 +94,6 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | Terms a forward record speaks for | `LED_TERMS` | modules/app/consensus/raft.rs | 4 | Capacity: the terms this node led since boot whose forwards it can still answer "never appended" for. A query about an older term is answered unknown, which the asker turns into OUTCOME_UNKNOWN at its deadline — conservative, never a false "not appended". |
 | Pending linearizable reads at apply | `PENDING_READ_SLOTS` | modules/app/consensus/apply.rs | 16 | A full queue evicts the oldest read with an explicit client reject, so the submitter fails closed. |
 | Pending committed-entry bodies at apply | `PENDING_ENTRY_SLOTS` | modules/app/consensus/apply.rs | 64 | Capacity/backpressure: sized above the 48-entry uncommitted window so committed bodies are not evicted before apply. Changing either side requires a joint review. |
-| Coalesced proposals per WAL entry | `MAX_BATCH_PROPOSALS` | modules/app/consensus/raft.rs | 256 | Shape/pacing: caps correlation records in one proposal batch; remaining proposals wait for another step. The byte cap normally binds first. |
 | Uncommitted leader entries | `MAX_UNCOMMITTED_INFLIGHT` | modules/app/consensus/raft.rs | — | Typed value 48. Raft stops pulling proposals until commit advances; this is the principal quorum-latency throughput window. It must stay at or below apply and tail-ring capacity. |
 | WAL-unacknowledged entries | `MAX_WAL_UNACKED` | modules/app/consensus/raft.rs | — | Typed value 256. Raft stops admission when the WAL falls behind; a stalled WAL becomes backpressure rather than unbounded divergence. |
 | Pending WAL requests in replicator | `MAX_PENDING_WAL_REQS` | modules/app/consensus/replicator.rs | 16 | Backpressures further work while WAL request/reply state is occupied. |
@@ -356,7 +355,6 @@ COMMIT_TS_RING | modules/app/consensus/raft.rs | 64
 MAX_INFLIGHT_PROBES | modules/app/consensus/raft.rs | 32
 PENDING_READ_SLOTS | modules/app/consensus/apply.rs | 16
 PENDING_ENTRY_SLOTS | modules/app/consensus/apply.rs | 64
-MAX_BATCH_PROPOSALS | modules/app/consensus/raft.rs | 256
 MAX_UNCOMMITTED_INFLIGHT | modules/app/consensus/raft.rs | 48
 MAX_WAL_UNACKED | modules/app/consensus/raft.rs | 256
 MAX_PENDING_WAL_REQS | modules/app/consensus/replicator.rs | 16
@@ -542,7 +540,7 @@ HMAC_MSG_CAP | modules/common/sealed_record.rs | -
 # Derived from a registered symbol, so they track it in source. A second
 # row here would be a second place to update and one to forget.
 PENDING_BODY_CAP | modules/app/consensus/apply.rs | -
-PROPOSAL_BATCH_CAP | modules/app/consensus/raft.rs | -
+ENTRY_BODY_CAP | modules/app/consensus/raft.rs | -
 DEMUX_BUF | modules/app/durability/mod.rs | -
 FSYNC_DIM_MAX | modules/app/durability/mod.rs | -
 MEMORY_ENTRY_BODY_CAP | modules/app/durability/wal.rs | -

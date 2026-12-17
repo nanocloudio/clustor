@@ -23,27 +23,26 @@ contract is the wire an anchor sees, so a graph places this directory
 or any other provider of the capability interchangeably.
 
 The same ports and log carry two more namespaces, each its own
-deterministic state machine told apart by message id and
-by the two-byte magic on the replicated body: `transport/<flow_id>`
-(`MSG_TR_REQUEST` / `MSG_TR_REPLY`, magic `"TR"`), which owns a
+deterministic state machine told apart by message id and by the kind its
+entries begin with ([wire.md](wire.md#log-entries)):
+`transport/<flow_id>` (`MSG_TR_REQUEST` / `MSG_TR_REPLY`), which owns a
 protected flow's primary and standby anchors, emitter epoch and mirror
 horizon; and `vip/<service_address>` (`MSG_VB_REQUEST` /
-`MSG_VB_REPLY`, magic `"VB"`), which owns a service address's exclusive
-owner or active owner set and mints the emission tokens that prove it;
-and `fo/<operation_id>` (`MSG_FO_REQUEST` / `MSG_FO_REPLY`, magic
-`"FO"`), the compare-and-swap store a failover coordinator records each
-VIP move, release or recovery mark in before acting on it; `rg/<service>`
-(`MSG_RG_REQUEST` / `MSG_RG_REPLY`, magic `"RG"`), the global tier's
-region owner sets with their DR generation and regional invalidation;
-and `op/<operation_id>` (`MSG_OP_REQUEST` / `MSG_OP_REPLY`, magic
-`"OP"`), the compare-and-swap store of takeover, evacuation and DR
-operation records; `att/<attachment_id>` (`MSG_AT_REQUEST` /
-`MSG_AT_REPLY`, magic `"AT"`), private attachments' generations and their
-services' revocation boundaries; and `rs/` (`MSG_RS_REQUEST` /
-`MSG_RS_REPLY`, magic `"RS"`), egress block and address reservations.
-Token checks add one more magic, `"CK"`: a barrier entry with no body
-that changes no state (see the flow token below). A forwarder passes
-these on with the directory's other entries.
+`MSG_VB_REPLY`), which owns a service address's exclusive owner or
+active owner set and mints the emission tokens that prove it; and
+`fo/<operation_id>` (`MSG_FO_REQUEST` / `MSG_FO_REPLY`), the
+compare-and-swap store a failover coordinator records each VIP move,
+release or recovery mark in before acting on it; `rg/<service>`
+(`MSG_RG_REQUEST` / `MSG_RG_REPLY`), the global tier's region owner sets
+with their DR generation and regional invalidation; and
+`op/<operation_id>` (`MSG_OP_REQUEST` / `MSG_OP_REPLY`), the
+compare-and-swap store of takeover, evacuation and DR operation records;
+`att/<attachment_id>` (`MSG_AT_REQUEST` / `MSG_AT_REPLY`), private
+attachments' generations and their services' revocation boundaries; and
+`rs/` (`MSG_RS_REQUEST` / `MSG_RS_REPLY`), egress block and address
+reservations. Token checks add one more kind, `TokenCheck`: a barrier
+entry with no body that changes no state (see the flow token below). A
+forwarder passes these on with the directory's other entries.
 
 The log reaches the module on `committed_entries` in one of two
 shapes, declared by `forwarded_stream`. Wired straight from consensus
@@ -175,14 +174,12 @@ proposers — for `RESERVE` that means two anchors believing they own the
 same block, which is precisely the catastrophe the authority exists to
 prevent.
 
-Registry commands are namespaced in the shared raft log by a 2-byte
-magic prefix — `"SR"` sessions, `"TR"` flows, `"VB"` VIP bindings, `"FO"`
-failover operations, `"RG"` region owner sets, `"OP"` operation records,
-`"AT"` attachment boundaries, `"RS"` reservations, and `"CK"` for a
-token check's barrier — so admin ops and other consumers' entries are
-ignored structurally rather than by lucky opcode disjointness, and each
-namespace's reply goes out as its own message id from the same pending
-table (a check's verdict from a table of its own).
+Each registry's commands are a kind of log entry of their own
+([wire.md](wire.md#log-entries)), and a token check's barrier another,
+so admin ops and other consumers' entries are ignored structurally
+rather than by lucky opcode disjointness, and each namespace's reply
+goes out as its own message id from the same pending table (a check's
+verdict from a table of its own).
 
 ## Profiles
 
@@ -300,8 +297,9 @@ check (`MSG_TOKEN_CHECK` 0xC2, `[token:48]`, on its `auth_req`) and an
 address provider's check before it arms under `arm_authority`
 (`MSG_ARM_AUTH_CHECK` 0x7A, the VIP emission token as its auth) arrive on
 the module's `checks` port and are answered on `replies`:
-`[token][verdict]` (0xC3) and `[addr][generation][sha256(auth)][verdict]`
-(0x7B), the verdict 0 or `0x80 |` the registry's refusal. A check is
+`[token:48][verdict:1][floor:8]` (0xC3, Fluxor's `TcTokenVerdict`) and
+`[addr][generation][sha256(auth)][verdict]` (0x7B), the verdict 0 or
+`0x80 |` the registry's refusal. A check is
 linearizable. The replica that takes one proposes a barrier, a `"CK"`
 entry, and holds the check until its applied state reaches that entry.
 Raft appends the barrier behind every entry committed before the check
@@ -319,6 +317,19 @@ against it), and an auth longer than Fluxor's `ARM_AUTH_MAX` — that one
 at once, with no barrier, since no state could admit it.
 `TransportRegistry::answer_token_check` and `VipRegistry::answer_arm_check`
 are the answers (`tests/flow_token.rs`, `tests/vip_registry.rs`).
+
+An accepted token's `floor` is where the new emitter resumes its packet
+numbers: the end of every egress-counter block the directory ever granted
+the flow (`SessionRegistry::egress_floor`, counter 0 of the session whose
+id is the flow id, across all its epochs). TCP and TLS flows draw no blocks,
+so theirs is zero. The directory holds no transport kind: a session that
+attached through `ctrl_in` is granted a block whatever it carries, and its
+floor says so. TCP and TLS ignore the field. The token is refused
+`unauthorized` until the takeover's session `ACTIVATE` has committed, since
+before it the old epoch can still be granted a block and the floor is not
+final, and also when the session is unbound or voided by a recovery. A
+refusal's floor is zero and means nothing. So the takeover's order is
+`MOVE_FENCED`, session `ACTIVATE`, then the provider's own ACTIVATE.
 
 The fence generation is not taken on trust. The module applies transport
 commands through `apply_fenced`, and a new `MOVE_FENCED` commits only if
@@ -741,7 +752,7 @@ LE; `[sid:16][epoch:4]` first unless noted):
 | `FENCE_REQUEST` (7) / `FENCE_CONFIRM` (8) | `[target_anchor:8]` (+ `[fence_gen:4]`) | fence state / generation |
 | `UNBIND` (9) | — | — |
 | `RECOVERY_MARK` (10) | `[recovery_epoch:4]` (no sid) | voided count / new epoch |
-| `ACTIVATE` (11) | `[new_anchor:8][fence_gen:4]` (`epoch` = new epoch) | generation consumed / counter-0 high-water (the new emitter's floor). Refused `lease_lapsed` when the standby's last mark carried a lease that has run out. |
+| `ACTIVATE` (11) | `[new_anchor:8][fence_gen:4]` (`epoch` = new epoch) | generation consumed / counter-0 high-water (the floor a token check answers). Refused `lease_lapsed` when the standby's last mark carried a lease that has run out. |
 | `MIRROR_MARK` (12) | `[mirror_epoch:8][mirror_generation:8][lease_ms:4]` | committed mirror epoch / generation; `lease_ms` (0: none) renews the standby's lease from this mark |
 | `KEY_PUT_BOUND` (13) | `[ttl_ms:4][ctx:32][blob_len:2][blob]` | blob len / ttl |
 | `GRANT_TRANSFER` (14) | `[dest_host:16][dest_anchor:8][target_epoch:4][ttl_ms:4]` | grant id / ttl |

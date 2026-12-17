@@ -29,7 +29,7 @@ pub(super) fn note_config(s: &mut Wal, index: u64, from: usize, len: usize) {
     let Some(src) = s.msg_buf.get(from + 16..from + len) else {
         return;
     };
-    if !wire::has_config_change_magic(src) && wire::decode_freeze(src).is_none() {
+    if !wire::RecordKind::ConfigChange.begins(src) && wire::decode_freeze(src).is_none() {
         return;
     }
     const BODY_MAX: usize =

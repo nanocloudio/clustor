@@ -24,25 +24,25 @@
 //!
 //! - **Namespaces**: the same ports and log carry the
 //!   `transport/<flow_id>` namespace (`MSG_TR_REQUEST` / `MSG_TR_REPLY`,
-//!   `modules/common/transport_registry.rs`, magic `"TR"`) and the
+//!   `modules/common/transport_registry.rs`) and the
 //!   `vip/<service_address>` namespace (`MSG_VB_REQUEST` /
-//!   `MSG_VB_REPLY`, `modules/common/vip_registry.rs`, magic `"VB"`) and
+//!   `MSG_VB_REPLY`, `modules/common/vip_registry.rs`) and
 //!   the `fo/<operation_id>` failover-operation store (`MSG_FO_REQUEST` /
-//!   `MSG_FO_REPLY`, `modules/common/failover_registry.rs`, magic `"FO"`:
+//!   `MSG_FO_REPLY`, `modules/common/failover_registry.rs`:
 //!   a coordinator's compare-and-swap record, replayed to it on
 //!   reconnection), the `rg/<service>` global tier (`MSG_RG_REQUEST` /
-//!   `MSG_RG_REPLY`, `modules/common/region_registry.rs`, magic `"RG"`:
+//!   `MSG_RG_REPLY`, `modules/common/region_registry.rs`:
 //!   region owner sets, DR generations, regional invalidation) and the
 //!   `op/<operation_id>` operation store (`MSG_OP_REQUEST` /
-//!   `MSG_OP_REPLY`, `modules/common/operation_registry.rs`, magic `"OP"`:
+//!   `MSG_OP_REPLY`, `modules/common/operation_registry.rs`:
 //!   takeover, evacuation and DR operation records), the
 //!   `att/<attachment_id>` boundaries (`MSG_AT_REQUEST` / `MSG_AT_REPLY`,
-//!   `modules/common/attachment_registry.rs`, magic `"AT"`: attachment
+//!   `modules/common/attachment_registry.rs`: attachment
 //!   generations and service revocation boundaries) and the `rs/`
 //!   reservations (`MSG_RS_REQUEST` / `MSG_RS_REPLY`,
-//!   `modules/common/reservation_registry.rs`, magic `"RS"`: egress blocks
+//!   `modules/common/reservation_registry.rs`: egress blocks
 //!   per gateway incarnation and address ranges, horizons in committed
-//!   time) beside the session registry (`"SR"`); each is its own
+//!   time) beside the session registry; each is its own
 //!   deterministic state machine, proposed, committed, acknowledged and
 //!   snapshotted on exactly the same path.
 //! - **Profiles**: the arenas are static per
@@ -80,7 +80,7 @@
 //!
 //! - **Token checks** (`MSG_TOKEN_CHECK`, `MSG_ARM_AUTH_CHECK`) arrive on
 //!   `checks` and are linearizable: each is held behind a barrier entry
-//!   (magic `"CK"`, no body, no state) and answered on `replies` once
+//!   (`RecordKind::TokenCheck`, no body, no state) and answered on `replies` once
 //!   this replica's applied state has reached it, so a verdict reflects
 //!   every command committed before the check arrived.
 //! - **Deterministic timing**: this module hosts the leader-fenced time
@@ -225,7 +225,8 @@ use timing::{ClockGuard, ClockHealth};
 use transport_registry::{
     encode_token_trailer, TrExportCursor, TrInstaller, TransportRegistry, TransportReply,
     TR_MAX_CMD, TR_OP_MOVE, TR_OP_MOVE_FENCED, TR_PROFILE_PI5, TR_PROFILE_RP2350,
-    TR_PROFILE_SERVER, TR_REPLY_LEN, TR_SNAP_MAX_UNIT, TR_ST_OK, TR_TOKEN_LEN, TR_WIRE_REPLY_LEN,
+    TR_PROFILE_SERVER, TR_REPLY_LEN, TR_SNAP_MAX_UNIT, TR_ST_OK, TR_TOKEN_VERDICT_LEN,
+    TR_WIRE_REPLY_LEN,
 };
 use vip_registry::{
     build_seed, SeedPacer, SeedStep, VbExportCursor, VbInstaller, VipRegistry, VipReply,
@@ -369,7 +370,8 @@ fn digest(m: &[u8]) -> [u8; 32] {
 
 /// Fluxor's continuity provider asks whether a per-flow emission token is
 /// the flow's current one (`[token:48]`, TRANSPORT_CONTINUITY's
-/// `MSG_TOKEN_CHECK`); answered `[token:48][verdict:u8]`.
+/// `MSG_TOKEN_CHECK`); answered `[token:48][verdict:u8][floor:u64 LE]`
+/// (`TcTokenVerdict`), the floor from the flow's session record.
 const MSG_FLOW_TOKEN_CHECK: u8 = 0xC2;
 const MSG_FLOW_TOKEN_VERDICT: u8 = 0xC3;
 /// Fluxor's `ip` asks before arming an address under `arm_authority`
@@ -384,9 +386,6 @@ const ARM_AUTH_MAX: usize = 160;
 /// The largest check either provider sends: an arm check carrying
 /// `ARM_AUTH_MAX` bytes of auth.
 const CHECK_REQ_MAX: usize = 16 + 4 + 16 + 2 + ARM_AUTH_MAX;
-
-// A token check's log barrier is an entry of `wire::CK_CMD_MAGIC` alone.
-use wire::CK_CMD_MAGIC;
 
 /// An arm check whose auth is longer than any Fluxor sends is refused, not
 /// dropped: the verdict names the digest of the whole auth, so the
@@ -413,10 +412,13 @@ unsafe fn answer_token_check(s: &mut ModuleState, msg_type: u8, req: &[u8]) {
     let sys = &*s.syscalls;
     s.token_checks = s.token_checks.saturating_add(1);
     if msg_type == MSG_FLOW_TOKEN_CHECK {
-        let mut out = [0u8; TR_TOKEN_LEN + 1];
+        let mut out = [0u8; TR_TOKEN_VERDICT_LEN];
+        // Session id = flow id, as for the fence a MOVE_FENCED names.
+        let registry = &s.registry;
+        let floor = |flow: &[u8; 16], anchor: &[u8; 8]| registry.egress_floor(flow, anchor);
         let Some(v) = s
             .transport
-            .answer_token_check(req, &s.vip.seed, digest, &mut out)
+            .answer_token_check(req, &s.vip.seed, digest, &floor, &mut out)
         else {
             return;
         };
@@ -436,12 +438,7 @@ unsafe fn answer_token_check(s: &mut ModuleState, msg_type: u8, req: &[u8]) {
     }
 }
 
-// Each registry namespace's two-byte entry prefix lives in `wire.rs`, next
-// to the other entry tags `registry.rs` registers.
-use wire::{
-    AT_CMD_MAGIC, FO_CMD_MAGIC, OP_CMD_MAGIC, RG_CMD_MAGIC, RS_CMD_MAGIC, SR_CMD_MAGIC,
-    TR_CMD_MAGIC, VB_CMD_MAGIC,
-};
+use wire::{RecordKind, RECORD_TAG_LEN};
 
 /// Which namespace a pending proposal answers on.
 const NS_SR: u8 = 0;
@@ -681,7 +678,7 @@ struct ModuleState {
     /// The namespace (`NS_*`) a pending proposal answers on.
     pending_ns: [u8; MAX_PENDING],
 
-    /// Token checks awaiting their barrier (`CK_CMD_MAGIC`): a table of
+    /// Token checks awaiting their barrier (`RecordKind::TokenCheck`): a table of
     /// their own, so checks and registry commands never wait on each
     /// other's slots.
     checks: CheckBarrier<CHECK_REQ_MAX>,
@@ -898,7 +895,7 @@ fluxor_rt::module_facts! {
     state: ModuleState,
     records: [
         out 1 REPLIES_MAX_RECORD = wire::ENVELOPE_HDR
-            + max_usize(max_usize(8 + REPLY_MAX, TR_TOKEN_LEN + 1), ARM_VERDICT_LEN),
+            + max_usize(max_usize(8 + REPLY_MAX, TR_TOKEN_VERDICT_LEN), ARM_VERDICT_LEN),
         out 2 TIMING_STATE_MAX_RECORD = wire::ENVELOPE_HDR + wire::state::TIMING_STATE_LEN,
     ],
 }

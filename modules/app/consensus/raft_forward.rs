@@ -16,7 +16,7 @@ use super::*;
 ///
 /// Caller must hold an exclusive `&mut Raft` and supply a valid
 /// `&SyscallTable` per the module ABI.
-pub(super) unsafe fn process_forwards(s: &mut Raft, sys: &SyscallTable, now: u64) {
+pub(super) unsafe fn process_forwards(s: &mut Raft, sys: &SyscallTable) {
     for _ in 0..inbox::INBOX_DEPTH {
         let Some((msg_type, plen)) = s.inbox_fwd.next(sys, &mut s.msg_buf) else {
             break;
@@ -29,8 +29,8 @@ pub(super) unsafe fn process_forwards(s: &mut Raft, sys: &SyscallTable, now: u64
             continue;
         };
         match msg_type {
-            wire::MSG_PROPOSAL_FORWARD => handle_proposal_forward(s, sys, plen, now),
-            wire::MSG_PROPOSAL_FORWARD_TAGGED => handle_proposal_forward_tagged(s, sys, plen, now),
+            wire::MSG_PROPOSAL_FORWARD => handle_proposal_forward(s, sys, plen),
+            wire::MSG_PROPOSAL_FORWARD_TAGGED => handle_proposal_forward_tagged(s, sys, plen),
             _ => {}
         }
     }
@@ -93,7 +93,7 @@ pub(super) unsafe fn forward_proposals_to_leader(s: &mut Raft, sys: &SyscallTabl
             wire::MSG_CLIENT_PROPOSAL_KEYED => wire::KEYED_PROPOSAL_HDR,
             _ => continue,
         };
-        if plen <= body_off {
+        if plen <= body_off || refuse_engine_record(s, body_off, plen - body_off) {
             continue;
         }
         if rpc_send_on(
@@ -126,7 +126,10 @@ pub(super) unsafe fn forward_proposals_to_leader(s: &mut Raft, sys: &SyscallTabl
             let Some((msg_type, plen)) = s.inbox_prop_p.next(sys, &mut s.msg_buf) else {
                 break;
             };
-            if msg_type != wire::MSG_CLIENT_PROPOSAL || plen == 0 {
+            if msg_type != wire::MSG_CLIENT_PROPOSAL
+                || plen == 0
+                || refuse_engine_record(s, 0, plen as usize)
+            {
                 continue;
             }
             if rpc_send_on(
@@ -280,10 +283,14 @@ pub(super) unsafe fn forward_tagged_proposals(s: &mut Raft, sys: &SyscallTable, 
         };
         let body_len = plen - body_off;
         match (refuse, target) {
+            // First, for it is final: the others say to try again.
+            _ if refuse_engine_record(s, body_off, body_len) => {
+                f.status = wire::CLIENT_REJECT_RESERVED;
+            }
             (Some(status), _) => f.status = status,
-            (None, _) if body_len > PROPOSAL_BATCH_CAP => f.status = wire::CLIENT_REJECT_TOO_LARGE,
+            (None, _) if body_len > ENTRY_BODY_CAP => f.status = wire::CLIENT_REJECT_TOO_LARGE,
             (None, Some(leader)) => {
-                let mut buf = [0u8; PROPOSAL_BATCH_CAP + wire::FORWARD_TAGGED_HDR];
+                let mut buf = [0u8; ENTRY_BODY_CAP + wire::FORWARD_TAGGED_HDR];
                 wire::encode_forward_tagged_hdr(&mut buf, s.self_id, fwd_id, s.current_term);
                 buf[wire::FORWARD_TAGGED_HDR..wire::FORWARD_TAGGED_HDR + body_len]
                     .copy_from_slice(&s.msg_buf[body_off..plen]);
@@ -313,8 +320,8 @@ pub(super) unsafe fn forward_tagged_proposals(s: &mut Raft, sys: &SyscallTable, 
 /// Refuse the tagged proposal in `frame`, left at the head of the shared
 /// channel by a group that has stopped taking any. It was never appended
 /// or forwarded, so it is safe to retry: `NOT_LEADER` with no leader known,
-/// else `THROTTLED`. False when the refusal has no room, and the frame
-/// then stays. One that names no proposer to answer is dropped, as it is
+/// else `THROTTLED`; but `RESERVED`, as anywhere, for an entry only raft may
+/// write. False when the refusal has no room, and the frame then stays. One that names no proposer to answer is dropped, as it is
 /// wherever a tagged proposal is read.
 ///
 /// # Safety
@@ -327,12 +334,15 @@ pub unsafe fn refuse_stalled(s: &mut Raft, sys: &SyscallTable, msg_type: u8, fra
     } else {
         0
     };
-    let cid = frame
-        .get(key_off..)
-        .and_then(wire::decode_tagged_proposal)
-        .map_or(0, |(cid, _)| cid);
+    let tagged = frame.get(key_off..).unwrap_or(&[]);
+    let cid = wire::decode_tagged_proposal(tagged).map_or(0, |(cid, _)| cid);
+    let reserved = tagged
+        .get(wire::TAGGED_PROPOSAL_HDR..)
+        .is_some_and(wire::is_engine_record);
     if cid != 0 && s.out_proposal_assigned >= 0 {
-        let status = if s.leader_id < 0 {
+        let status = if reserved {
+            wire::CLIENT_REJECT_RESERVED
+        } else if s.leader_id < 0 {
             wire::CLIENT_REJECT_NOT_LEADER
         } else {
             wire::CLIENT_REJECT_THROTTLED
@@ -349,7 +359,12 @@ pub unsafe fn refuse_stalled(s: &mut Raft, sys: &SyscallTable, msg_type: u8, fra
             return false;
         }
     }
-    s.proposals_stalled = s.proposals_stalled.saturating_add(1);
+    let counted = if reserved {
+        &mut s.proposals_reserved
+    } else {
+        &mut s.proposals_stalled
+    };
+    *counted = counted.saturating_add(1);
     true
 }
 
@@ -554,12 +569,7 @@ pub(super) unsafe fn answer_forward(
 /// Caller must hold an exclusive `&mut Raft` and supply a valid
 /// `&SyscallTable` whose function pointers reach live kernel routines
 /// per the module ABI.
-pub(super) unsafe fn handle_proposal_forward_tagged(
-    s: &mut Raft,
-    sys: &SyscallTable,
-    plen: u16,
-    now: u64,
-) {
+pub(super) unsafe fn handle_proposal_forward_tagged(s: &mut Raft, sys: &SyscallTable, plen: u16) {
     let plen = plen as usize;
     let Some((origin, fwd_id, term)) = wire::decode_forward_tagged_hdr(&s.msg_buf[..plen]) else {
         return;
@@ -575,10 +585,8 @@ pub(super) unsafe fn handle_proposal_forward_tagged(
         answer_forward(s, sys, origin, fwd_id, seen.index, seen.term, seen.status);
         return;
     }
-    // In the batch not yet flushed: the flush answers it.
-    let in_batch = (0..s.proposal_batch_count as usize)
-        .any(|i| s.correlation_ids[i] == fwd_id && s.correlation_origin[i] == origin);
-    if in_batch {
+    // Held for the WAL to take: answered once it has.
+    if holding(s) && s.held_cid == fwd_id && s.held_origin == origin {
         return;
     }
     if body_len == 0 {
@@ -608,26 +616,14 @@ pub(super) unsafe fn handle_proposal_forward_tagged(
         wire::CLIENT_REJECT_FALLBACK
     } else if s.wal_no_space {
         wire::CLIENT_REJECT_NO_SPACE
-    } else if body_len > PROPOSAL_BATCH_CAP {
-        wire::CLIENT_REJECT_TOO_LARGE
-    } else if s.flush_deferred
-        || answers_owed(s)
-        || s.last_log_index.saturating_sub(s.commit_index) >= MAX_UNCOMMITTED_INFLIGHT
-    {
+    } else if s.last_log_index.saturating_sub(s.commit_index) >= MAX_UNCOMMITTED_INFLIGHT {
         wire::CLIENT_REJECT_THROTTLED
-    } else if append_to_batch(
-        s,
-        sys,
-        wire::FORWARD_TAGGED_HDR,
-        body_len,
-        fwd_id,
-        origin,
-        now,
-    ) {
-        // Answered by `emit_proposal_assignments` once the batch lands.
-        return;
     } else {
-        wire::CLIENT_REJECT_THROTTLED
+        match append_proposal(s, sys, wire::FORWARD_TAGGED_HDR, body_len, fwd_id, origin) {
+            // `write_held` answers it, once the WAL has it.
+            Ok(()) => return,
+            Err(status) => status,
+        }
     };
     record_forward(s, origin, fwd_id, term, 0, status);
     s.fwd_writes_refused = s.fwd_writes_refused.saturating_add(1);
@@ -681,12 +677,7 @@ pub(super) unsafe fn handle_proposal_assigned_remote(s: &mut Raft, sys: &Syscall
 /// Caller must hold an exclusive `&mut Raft` and supply a valid
 /// `&SyscallTable` whose function pointers reach live kernel routines
 /// per the module ABI.
-pub(super) unsafe fn handle_proposal_forward(
-    s: &mut Raft,
-    sys: &SyscallTable,
-    plen: u16,
-    now: u64,
-) {
+pub(super) unsafe fn handle_proposal_forward(s: &mut Raft, sys: &SyscallTable, plen: u16) {
     let plen = plen as usize;
     if plen == 0 {
         return;
@@ -697,10 +688,8 @@ pub(super) unsafe fn handle_proposal_forward(
     let taken = is_leader(s)
         && !s.frozen
         && !s.strict_fallback
-        && !s.flush_deferred
-        && !answers_owed(s)
         && s.last_log_index.saturating_sub(s.commit_index) < MAX_UNCOMMITTED_INFLIGHT
-        && append_to_batch(s, sys, 0, plen, 0, ORIGIN_LOCAL, now);
+        && append_proposal(s, sys, 0, plen, 0, ORIGIN_LOCAL).is_ok();
     if !taken {
         s.forwards_dropped = s.forwards_dropped.saturating_add(1);
     }

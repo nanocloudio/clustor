@@ -8,7 +8,7 @@
 // the same committed sequence holds byte-identical state. No clocks, no
 // randomness, no I/O. The PIC module wrapper
 // (`modules/app/session_directory/mod.rs`) hosts it beside the session
-// registry, dispatching on the `"TR"` magic; `clustor-common` mounts it for
+// registry, dispatching on `RecordKind::Transport`; `clustor-common` mounts it for
 // host tests.
 //
 // What the registry enforces:
@@ -244,6 +244,9 @@ pub const TR_CAPABILITY: usize = 16;
 /// fence_gen)`, in its order, then the capability.
 pub const TR_TOKEN_LEN: usize = TR_FLOW_ID + 4 + TR_ANCHOR_ID + 4 + TR_CAPABILITY;
 const TR_TOKEN_FIELDS: usize = TR_TOKEN_LEN - TR_CAPABILITY;
+/// A token check's answer, Fluxor's `TcTokenVerdict`:
+/// `[token:48][verdict:1][floor:8 LE]`.
+pub const TR_TOKEN_VERDICT_LEN: usize = TR_TOKEN_LEN + 1 + 8;
 /// Domain tag ahead of the fields under the seed, so a flow token's MAC
 /// input is never another namespace's.
 const TR_TOKEN_TAG: [u8; 8] = *b"TRFLOW01";
@@ -253,6 +256,10 @@ pub type DigestFn = fn(&[u8]) -> [u8; 32];
 /// `apply_fenced`'s question: does `(flow, old_primary, fence_gen)` name a
 /// confirmed, unconsumed fence on the emitter a MOVE_FENCED replaces?
 pub type FenceConfirmed<'a> = dyn Fn(&[u8; TR_FLOW_ID], &[u8; TR_ANCHOR_ID], u32) -> bool + 'a;
+
+/// `answer_token_check`'s question: the end of every egress-counter block
+/// ever granted to `flow`, once its session has moved to `anchor`.
+pub type EgressFloor<'a> = dyn Fn(&[u8; TR_FLOW_ID], &[u8; TR_ANCHOR_ID]) -> Option<u64> + 'a;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -867,28 +874,35 @@ impl<const N: usize> TransportRegistry<N> {
 
     /// A continuity provider's token check as Fluxor's TRANSPORT_CONTINUITY
     /// asks it on `auth_req` (`MSG_TOKEN_CHECK` 0xC2: `[token:TR_TOKEN_LEN]`),
-    /// answered as `MSG_TOKEN_VERDICT` (0xC3) wants it: `[token][verdict]`,
-    /// the verdict 0 for the flow's current emitter's token and otherwise
-    /// `0x80 |` the registry's refusal. `None` for a check that is not one.
+    /// answered as `MSG_TOKEN_VERDICT` (0xC3) wants it:
+    /// `[token][verdict][floor:8]`, the verdict 0 for the flow's current
+    /// emitter's token and otherwise `0x80 |` the registry's refusal. An
+    /// acceptance carries the floor the emitter resumes its packet numbers
+    /// from; a token whose flow has none to give (`egress_floor`) is refused
+    /// `UNAUTHORIZED`, and a refusal's floor is zero. `None` for a check
+    /// that is not one.
     pub fn answer_token_check(
         &self,
         req: &[u8],
         seed: &[u8; TR_SEED],
         digest: DigestFn,
-        out: &mut [u8; TR_TOKEN_LEN + 1],
+        egress_floor: &EgressFloor<'_>,
+        out: &mut [u8; TR_TOKEN_VERDICT_LEN],
     ) -> Option<u8> {
         if req.len() != TR_TOKEN_LEN {
             return None;
         }
-        let verdict = match FlowToken::decode(req) {
-            Some(t) => match self.verify_flow_token(&t, seed, digest) {
-                Ok(()) => 0,
-                Err(code) => 0x80 | code,
-            },
-            None => 0x80 | TR_ST_INVALID,
+        let checked = FlowToken::decode(req).ok_or(TR_ST_INVALID).and_then(|t| {
+            self.verify_flow_token(&t, seed, digest)?;
+            egress_floor(&t.flow_id, &t.anchor).ok_or(TR_ST_UNAUTHORIZED)
+        });
+        let (verdict, floor) = match checked {
+            Ok(floor) => (0, floor),
+            Err(code) => (0x80 | code, 0),
         };
         out[..TR_TOKEN_LEN].copy_from_slice(req);
         out[TR_TOKEN_LEN] = verdict;
+        out[TR_TOKEN_LEN + 1..].copy_from_slice(&floor.to_le_bytes());
         Some(verdict)
     }
 

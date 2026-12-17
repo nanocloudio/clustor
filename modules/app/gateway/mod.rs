@@ -136,11 +136,11 @@ fluxor_rt::module_facts! {
     state: ModuleState,
     records: [
         in 2 APPLIED_ACCEPTS_RECORD = abi::CHANNEL_BUFFER_SIZE,
-        out 1 RESPONSES_MAX_RECORD = surface::RESPONSE_RECORD_MAX,
-        out 2 ADMIN_REQ_MAX_RECORD = wire::ENVELOPE_HDR + wal_frame::MAX_ENTRY_BODY,
-        out 3 PROPOSALS_TAGGED_MAX_RECORD = wire::ENVELOPE_HDR + wal_frame::MAX_ENTRY_BODY,
-        out 5 READS_MAX_RECORD = wire::ENVELOPE_HDR + wal_frame::MAX_ENTRY_BODY,
-        out 6 CLIENT_RESPONSES_MAX_RECORD = surface::RESPONSE_RECORD_MAX,
+        out 0 RESPONSES_MAX_RECORD = surface::RESPONSE_RECORD_MAX,
+        out 1 ADMIN_REQ_MAX_RECORD = wire::ENVELOPE_HDR + wal_frame::MAX_ENTRY_BODY,
+        out 2 PROPOSALS_TAGGED_MAX_RECORD = wire::ENVELOPE_HDR + wal_frame::MAX_ENTRY_BODY,
+        out 4 READS_MAX_RECORD = wire::ENVELOPE_HDR + wal_frame::MAX_ENTRY_BODY,
+        out 5 CLIENT_RESPONSES_MAX_RECORD = surface::RESPONSE_RECORD_MAX,
     ],
 }
 
@@ -191,13 +191,12 @@ pub unsafe extern "C" fn module_new(
         s.throttle.in_credits = dev_channel_port(sys, 0, 6);
         s.throttle.in_proposals = dev_channel_port(sys, 0, 7);
         s.codec.in_client_requests = dev_channel_port(sys, 0, 8);
-        s.surface.out_raft_rpc = out_chan; // out[0] raft_rpc
-        s.surface.out_responses = dev_channel_port(sys, 1, 1);
-        s.surface.out_admin_req = dev_channel_port(sys, 1, 2);
-        s.throttle.out_admitted = dev_channel_port(sys, 1, 3);
-        s.throttle.out_rejected = dev_channel_port(sys, 1, 4);
-        s.codec.out_reads = dev_channel_port(sys, 1, 5);
-        s.surface.out_client_responses = dev_channel_port(sys, 1, 6);
+        s.surface.out_responses = out_chan; // out[0] responses
+        s.surface.out_admin_req = dev_channel_port(sys, 1, 1);
+        s.throttle.out_admitted = dev_channel_port(sys, 1, 2);
+        s.throttle.out_rejected = dev_channel_port(sys, 1, 3);
+        s.codec.out_reads = dev_channel_port(sys, 1, 4);
+        s.surface.out_client_responses = dev_channel_port(sys, 1, 5);
 
         s.comp_step = [step_accounting::CompStepHist::new(); 3];
         s.ring = ring_metrics::RingClock::new();

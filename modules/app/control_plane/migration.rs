@@ -321,21 +321,22 @@ pub unsafe fn step(m: &mut Migration, sys: &SyscallTable, now: u64) {
         m.base_shard,
     );
     // The record goes through Raft as an ordinary opaque proposal,
-    // magic-prefixed so the controller recognises its own record coming
+    // tagged so the controller recognises its own record coming
     // back. `record_pending` is deliberately NOT cleared here: a channel
     // write means "accepted for proposal", and MIG-DURABLE needs
     // "committed". Clearing on the write would let the next phase's work
     // begin on the strength of a record a crash could still lose —
     // exactly the guarantee this rule exists to provide. `on_committed`
     // is the only thing that clears it.
-    let mut body = [0u8; 2 + wire::MIGRATION_RECORD_LEN];
-    body[..2].copy_from_slice(&wire::MIG_CMD_MAGIC);
-    body[2..].copy_from_slice(&m.msg_buf);
+    let mut body = [0u8; wire::RECORD_TAG_LEN + wire::MIGRATION_RECORD_LEN];
+    body[..wire::RECORD_TAG_LEN].copy_from_slice(&wire::RecordKind::Migration.tag());
+    body[wire::RECORD_TAG_LEN..].copy_from_slice(&m.msg_buf);
     // KEYED to `wire::CP_RECORD_SHARD` so the phase record lands on
     // partition 0, the distinguished CP-Raft group. Untagged it would go
     // to whichever hosted group's `drain_proposals` read the shared
     // channel first — an arbitrary partition at K>1.
-    let mut keyed = [0u8; wire::KEYED_PROPOSAL_HDR + 2 + wire::MIGRATION_RECORD_LEN];
+    let mut keyed =
+        [0u8; wire::KEYED_PROPOSAL_HDR + wire::RECORD_TAG_LEN + wire::MIGRATION_RECORD_LEN];
     let n = wire::encode_keyed_proposal(&mut keyed, wire::CP_RECORD_SHARD, &body);
     if n <= 0 {
         return;

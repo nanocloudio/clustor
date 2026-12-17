@@ -7,7 +7,7 @@ hardware_targets = ["bcm2712", "linux"]
 # consensus — Raft leader election, log replication, quorum commit and
 # ordered apply as one composite module (standards fluxor-modules.md §8).
 #
-# Components: raft (elections with pre-vote, proposal batching,
+# Components: raft (elections with pre-vote, proposal intake,
 # follower log matching + §5.3 conflict repair, admin/config apply,
 # two-slot CRC metadata persistence), replicator (AppendEntries
 # pipelining, ack processing, WAL read-back catch-up, snapshot chunk
@@ -205,7 +205,7 @@ name = "log_append"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 8192
-# Envelope (5) + term/index (16) + proposal batch (2048).
+# Envelope (5) + term/index (16) + entry body (2048).
 max_record = 2069
 rate_class_max = "transaction"
 
@@ -427,7 +427,7 @@ metrics = [
   "raft_wal_unacked_holds", "raft_ae_noncontiguous", "raft_repairing",
   "raft_leader_id", "raft_voters", "raft_learners", "raft_voter_set",
   "raft_learner_set", "raft_joint_set", "raft_replay_lost_entries",
-  "raft_batch_refusals", "raft_proposals_unanswered", "raft_ae_unverified",
+  "raft_held_refusals", "raft_proposals_reserved", "raft_ae_unverified",
   "raft_meta_write_errors", "raft_name_fence", "raft_name_unfenced",
   "raft_truncate_holds", "raft_truncate_nacks", "raft_cluster_epoch",
   "raft_epoch_refused", "raft_trims_refused", "raft_quorum_losses",
@@ -482,8 +482,8 @@ instrument = [
   { name = "raft_learner_set", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "raft_joint_set", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "raft_replay_lost_entries", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
-  { name = "raft_batch_refusals", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
-  { name = "raft_proposals_unanswered", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "raft_held_refusals", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
+  { name = "raft_proposals_reserved", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "raft_ae_unverified", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "raft_meta_write_errors", kind = "counter", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },
   { name = "raft_name_fence", kind = "updown", dimension = [{ key = "fluxor.slot", kind = "numeric", max = 64 }] },

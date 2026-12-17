@@ -378,7 +378,11 @@ pub unsafe fn on_command(
         Route::Proposal => {
             // Opaque application data, not an admin op: no idempotency
             // collapse (distinct client writes may repeat a body), no
-            // admin apply and no admin response.
+            // admin apply and, once it is on its way, no admin response.
+            if wire::is_reserved(&cmd[1..]) {
+                emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_REJECTED, origin);
+                return;
+            }
             if a.out_proposal >= 0
                 && cmd.len() > 1
                 && wire_channels::writable(sys, a.out_proposal)

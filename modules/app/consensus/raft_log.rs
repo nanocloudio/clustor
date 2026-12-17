@@ -542,7 +542,6 @@ pub(super) unsafe fn resync_to_wal(s: &mut Raft, sys: &SyscallTable, expected_in
     if keep_through >= s.last_log_index {
         // Nothing to roll back — the reject raced a truncation that already
         // brought us to (or below) the WAL's tip.
-        s.flush_deferred = false;
         return;
     }
     // DELIBERATELY NOT a log rollback. Apply has already consumed the
@@ -553,9 +552,7 @@ pub(super) unsafe fn resync_to_wal(s: &mut Raft, sys: &SyscallTable, expected_in
     // The divergence is prevented at its source — the boot-handshake gate in
     // `handle_append_entries` and the `MAX_WAL_UNACKED` bound — so nothing
     // legitimate reaches here. If it does, the node stalls LOUDLY: counted
-    // and logged. Clearing the stale deferral keeps intake from wedging
-    // behind a flag whose batch is gone.
-    s.flush_deferred = false;
+    // and logged.
     s.wal_resyncs = s.wal_resyncs.saturating_add(1);
     dev_log(sys, 1, b"[raft] wal divergence".as_ptr(), 21);
 }

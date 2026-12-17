@@ -97,9 +97,9 @@ pub const MSG_PROPOSAL_REFUSED: u8 = 0x27;
 pub const PROPOSAL_REFUSED_LEN: usize = 10;
 
 /// `MSG_COMMITTED_ENTRY` header: `[partition_id:u16][term:u64][index:u64]`.
-/// The body follows immediately, at most [`MAX_COMMAND_BYTES`] (for
-/// proposal batches the entry carries the coalesced batch body produced
-/// by `consensus.flush_proposal_batch`).
+/// The body follows immediately, at most [`MAX_COMMAND_BYTES`]: one
+/// proposal's, as it was proposed. Empty, or beginning `0xFF`, it is an
+/// entry of clustor's own, for a state machine to skip.
 ///
 /// This file is `#[path]`-included into contexts that do NOT have `wire`
 /// in scope (the benches, for one), so it cannot re-export the constant

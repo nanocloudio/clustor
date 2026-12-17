@@ -75,7 +75,7 @@ rule that elected it: both sets of a joint configuration, enough sites,
 learners not counted. Any answer to an AppendEntries counts, a refusal or
 `busy` included, so a leader with slow followers stays. The term, the vote
 and the log are kept. What it had appended may still commit under the next
-leader, so nothing is said about it; a batch not yet appended is refused
+leader, so nothing is said about it; an entry the WAL has not taken is refused
 `NOT_LEADER`. A leader that was itself paused starts its count again.
 
 There is no lease mechanism and no RTT-adaptive timeout: leadership changes
@@ -86,8 +86,10 @@ explicit transfer.
 
 ## Log replication and conflict repair
 
-Leaders coalesce client proposals into batches of at most
-`MAX_ENTRY_BODY` (2048) bytes — one batch becomes one WAL entry. Two
+Each proposal, at most `MAX_ENTRY_BODY` (2048) bytes, becomes one WAL
+entry. Readers tell what an entry is by how it begins
+([wire.md](wire.md#log-entries)), so two are never joined. An entry the WAL
+cannot take yet is held, alone, and nothing is appended behind it. Two more
 backpressure gates hold proposal intake: the log may not run more than
 48 entries ahead of the commit index (`MAX_UNCOMMITTED_INFLIGHT`), and
 not more than 256 entries ahead of the node's own durable index

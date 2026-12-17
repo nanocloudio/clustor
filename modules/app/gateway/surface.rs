@@ -49,7 +49,6 @@ pub const RESPONSE_RECORD_MAX: usize = 256;
 pub struct Surface {
     pub in_requests: i32,   // in: cleartext MSG_CLIENT_FRAME from peer_router
     pub in_admin_resp: i32, // in: AdminResponse from operations
-    pub out_raft_rpc: i32,  // out: Raft RPC to consensus
     pub out_admin_req: i32, // out: admin requests to operations
     pub out_responses: i32, // out: responses back to peer_router
     /// out: responses to `client_requests` producers. Unwired, they
@@ -88,7 +87,6 @@ pub struct Surface {
 pub unsafe fn init(su: &mut Surface) {
     su.in_requests = -1;
     su.in_admin_resp = -1;
-    su.out_raft_rpc = -1;
     su.out_admin_req = -1;
     su.out_responses = -1;
     su.out_client_responses = -1;
@@ -185,23 +183,10 @@ pub unsafe fn next_request(su: &mut Surface, sys: &SyscallTable, out: &mut [u8; 
         | wire::MSG_PRE_VOTE_RESP
         | wire::MSG_HEARTBEAT
         | wire::MSG_HEARTBEAT_RESP => {
-            if su.out_raft_rpc >= 0 && wire_channels::writable(sys, su.out_raft_rpc) {
-                // consensus.rpc expects 5-byte partitioned
-                // envelopes. Client-injected Raft RPCs are
-                // admin-side and don't carry a partition tag,
-                // so we stamp partition_id=0; in multi-
-                // partition deployments those frames will be
-                // dropped by every raft instance with id != 0.
-                let payload = &su.msg_buf[payload_start..payload_end];
-                wire_channels::channel_write_partitioned(
-                    sys,
-                    su.out_raft_rpc,
-                    0,
-                    msg_type,
-                    payload,
-                );
-                su.requests_routed += 1;
-            }
+            // Raft's own traffic comes from peers, through `peer_router`;
+            // a client's is dropped here, or the arm below would take it
+            // for a proposal.
+            su.requests_routed += 1;
             Inbound::Handled
         }
         wire::MSG_ADMIN_COMMAND => {
@@ -230,21 +215,8 @@ pub unsafe fn next_request(su: &mut Surface, sys: &SyscallTable, out: &mut [u8; 
             // Client traffic — MSG_CLIENT_PROPOSAL and
             // MSG_CLIENT_READ_REQUEST route to the codec;
             // unknown types are treated as proposals (the body
-            // is opaque to the substrate).
-            //
-            // Substrate-entry forgery guard: bodies carrying a substrate
-            // magic (admin, config-change, timing) are internal entries
-            // proposed by their owning modules only; a client must not be
-            // able to inject a TimeAdvance or config change through the
-            // opaque-proposal path.
-            let body = &su.msg_buf[payload_start..payload_end];
-            if wire::has_admin_magic(body)
-                || wire::has_config_change_magic(body)
-                || wire::has_timing_magic(body)
-            {
-                su.requests_routed += 1;
-                return Inbound::Handled; // dropped; requester times out
-            }
+            // is opaque to the surface; the throttle refuses one that
+            // poses as a clustor entry).
             let routed_type = match msg_type {
                 wire::MSG_CLIENT_PROPOSAL | wire::MSG_CLIENT_READ_REQUEST => msg_type,
                 _ => wire::MSG_CLIENT_PROPOSAL,

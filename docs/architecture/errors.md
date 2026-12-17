@@ -36,6 +36,7 @@ rides an internal envelope (`MSG_CLIENT_REJECT_INTERNAL`) keyed by an
 | `CLIENT_REJECT_READ_UNSUPPORTED` | 0x05 | A read arrived but the graph has no read path wired to consensus, so a structured reject replaces a silent drop. |
 | `CLIENT_REJECT_OUTCOME_UNKNOWN` | 0x07 | A write forwarded from a follower whose leader went silent (crashed, or partitioned away) before saying whether it appended it, and that no node that led the term could answer for within 4 s (`FWD_DEADLINE_MS`). It may commit or may not: it is never proposed a second time, so a blind retry of a non-idempotent write can apply it twice. The etcd equivalent is "request timed out, possibly due to previous leader failure". |
 | `CLIENT_REJECT_NO_SPACE` | 0x08 | The leader's WAL is out of disk space; the write was not appended (HTTP `/propose`: 507). Retry after backoff: the leader frees space by snapshot and compaction on its own ([lifecycle.md](lifecycle.md#disk-full)). |
+| `CLIENT_REJECT_RESERVED` | 0x09 | The body begins `0xFF`, as clustor's own log entries do ([wire.md](wire.md#log-entries)), and is never appended (HTTP `/propose`: 400). Final: retrying the same body gets the same answer. Put a tag of your own in front of it. |
 | `CLIENT_REJECT_TOO_LARGE` | 0x06 | The record's payload exceeds the largest proposal the log can carry (`MAX_ENTRY_BODY`, see [formats.md](formats.md#wal-segments)). Rejected at the gateway surface before any bytes are consumed downstream — proposing a truncated prefix would commit a corrupted entry while acking the full write. |
 
 `retry_after_ms` is only populated by the throttle: 5 ms when entry
@@ -98,9 +99,11 @@ listener.
 - `POST /propose` (the synchronous write bridge) answers 200
   `committed` once apply acknowledges the assigned WAL index, and 503
   with a reason body otherwise: `propose queue unavailable` (the
-  proposal channel refused the frame), `proposal rejected` (a throttle
-  reject came back for the correlation), `proposal timeout` or
-  `commit timeout` (the 10 s in-flight backstops expired).
+  proposal channel refused the frame), `proposal refused` (the throttle
+  or consensus refused it, and it may be sent again), `proposal timeout`
+  or `commit timeout` (the 10 s in-flight backstops expired). A refusal
+  with a status of its own above is answered 400 (`RESERVED`), 413
+  (`TOO_LARGE`), 504 (`OUTCOME_UNKNOWN`) or 507 (`NO_SPACE`).
 - `POST /admin/<op>` is answered with the command's outcome where the
   graph wires consensus' `admin_applied` back to operations: 200 `ok`
   (or `duplicate of the previous command`), 409 `rejected`, 501

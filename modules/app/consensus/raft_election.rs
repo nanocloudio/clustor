@@ -318,12 +318,11 @@ pub(super) unsafe fn become_follower(s: &mut Raft, sys: &SyscallTable, term: Ter
 }
 
 /// In-memory follower transition: term adoption, vote clear, candidacy
-/// and batch state reset — with NO metadata write. Callers that need
+/// and held entry reset — with NO metadata write. Callers that need
 /// the record persisted do it themselves (`become_follower` for the
 /// adopt-then-count liveness path; `handle_vote_request` folds the
 /// adoption into its single grant-gated persist).
 pub(super) fn become_follower_mem(s: &mut Raft, term: Term) {
-    let count = s.proposal_batch_count as usize;
     // Nobody is known to lead a term until its leader is heard, and this
     // node no longer does.
     if term > s.current_term || s.leader_id == s.self_id as i8 {
@@ -335,16 +334,7 @@ pub(super) fn become_follower_mem(s: &mut Raft, term: Term) {
     s.votes_granted.clear();
     s.votes_rejected.clear();
     s.pre_vote_active = false;
-    s.proposal_batch_len = 0;
-    s.proposal_batch_count = 0;
-    // `flush_deferred` means "holding a batch the WAL refused", and the only
-    // code that clears it sits past `flush_proposal_batch`'s `count == 0`
-    // early return. Left set over a discarded batch it suspends intake
-    // permanently, so it must be cleared with the batch it describes.
-    s.flush_deferred = false;
-    // The discarded batch was never appended: each tagged proposal in it
-    // is owed a `NOT_LEADER` refusal (`owe_discarded_batch`).
-    owe_discarded_batch(s, count);
+    discard_held(s);
 }
 
 /// Same-term step-down (a candidate observing the term's elected
@@ -392,8 +382,8 @@ pub(super) fn quorum_lost(s: &mut Raft, now: u64) -> bool {
 
 /// Give up office in the current term, for want of a quorum. The vote and
 /// the log are kept: what was appended may still commit, under whoever
-/// leads next, so nothing is answered for it. Only a batch not yet
-/// appended is refused.
+/// leads next, so nothing is answered for it. Only an entry still held
+/// is refused.
 ///
 /// # Safety
 ///
@@ -442,13 +432,7 @@ pub(super) unsafe fn become_leader(s: &mut Raft, sys: &SyscallTable, now: u64) {
     s.answered.clear();
     s.quorum_ms = now;
     s.quorum_check_ms = now;
-    let count = s.proposal_batch_count as usize;
-    s.proposal_batch_len = 0;
-    s.proposal_batch_count = 0;
-    // See `become_follower`: the discarded batch takes its deferral flag with
-    // it, or leadership starts with intake permanently suspended.
-    s.flush_deferred = false;
-    owe_discarded_batch(s, count);
+    discard_held(s);
 
     log_p(
         sys,

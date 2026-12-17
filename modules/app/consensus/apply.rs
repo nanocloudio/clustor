@@ -65,8 +65,8 @@ use super::{
 const DEDUP_SHARDS: usize = 16;
 
 /// Maximum body size held in a pending-entry slot. Derived from the
-/// shared frame contract (= the leader's `PROPOSAL_BATCH_CAP`) so any
-/// batch raft can flush also fits here unmodified.
+/// shared frame contract (= the leader's `ENTRY_BODY_CAP`) so any
+/// entry raft can append also fits here unmodified.
 const PENDING_BODY_CAP: usize = wal_frame::MAX_ENTRY_BODY;
 
 /// Number of pending entries buffered awaiting commit. Sized to absorb
@@ -127,7 +127,7 @@ const ENTRY_REQUEST_ID_BIT: u32 = 0x8000_0000;
 /// an admin body would be applied twice by raft.
 ///
 /// A destination that is unwired, or that this entry does not concern
-/// (the admin seam, for a body carrying no admin/config magic), is
+/// (the admin seam, for a body that is no admin or config entry), is
 /// marked delivered at the point the entry is classified: there is
 /// nobody to owe it to.
 const DELIVERED_ACK: u8 = 1 << 0;
@@ -1014,25 +1014,21 @@ unsafe fn emit_committed_entry(s: &mut Apply, sys: &SyscallTable, slot_idx: usiz
         }
     }
 
-    // Admin-replicated entries start with `ADMIN_MAGIC`. Config-change
-    // entries start with `CONFIG_CHANGE_MAGIC`. Both magics are 8 bytes so
-    // opaque application payloads cannot collide into them — see
-    // `wire::ADMIN_MAGIC`. Both fan out on the admin seam ring back to raft
+    // An admin or config entry fans out on the admin seam ring back to raft
     // (E9); the distinct msg_type tells the engine which path applies.
     if s.pending[slot_idx].delivered & DELIVERED_ADMIN == 0 {
         // `None` = this entry is not an admin or config change, so the
         // seam is owed nothing by it.
-        let owed: Option<(u8, usize)> = if body_len >= 8 {
-            let head = s.pending[slot_idx].body();
-            if wire::has_admin_magic(head) && body_len >= 13 {
-                Some((wire::MSG_ADMIN_COMMITTED, 8))
-            } else if wire::has_config_change_magic(head) && body_len >= 10 {
-                // The body verbatim — the magic stays so raft can
-                // validate with `decode_config_change`.
-                Some((wire::MSG_CONFIG_COMMITTED, 0))
-            } else {
-                None
-            }
+        let body = s.pending[slot_idx].body();
+        let owed: Option<(u8, usize)> = if wire::RecordKind::Admin.begins(body)
+            && body_len > wire::ADMIN_ENTRY_HDR
+        {
+            Some((wire::MSG_ADMIN_COMMITTED, wire::RECORD_TAG_LEN))
+        } else if wire::RecordKind::ConfigChange.begins(body) && body_len >= wire::CONFIG_CHANGE_HDR
+        {
+            // The body verbatim: the tag stays so raft can validate
+            // with `decode_config_change`.
+            Some((wire::MSG_CONFIG_COMMITTED, 0))
         } else {
             None
         };
@@ -1043,7 +1039,7 @@ unsafe fn emit_committed_entry(s: &mut Apply, sys: &SyscallTable, slot_idx: usiz
                 let body = pending.body();
                 // `get` rather than an index range: a slice-index panic
                 // path does not link in a PIC module, and `from` is
-                // derived from the body's own magic so a short body must
+                // derived from the body's own tag so a short body must
                 // simply not be forwarded.
                 let owed_bytes = body.get(from..body_len).unwrap_or(&[]);
                 let mut at = [0u8; 16];

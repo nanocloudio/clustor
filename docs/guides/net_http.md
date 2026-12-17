@@ -146,12 +146,17 @@ The response is deferred: when Raft assigns a WAL index the
 correlation slot becomes an index slot, and when apply acknowledges
 that index the client receives `200 committed`.
 
-Failure answers are all 503: `propose queue unavailable` when the
+A body beginning `0xFF` is answered 400 and never proposed: clustor's own
+log entries begin so ([wire.md](../architecture/wire.md#log-entries)). A
+JPEG does too, and some UTF-16 text; put a tag of your own in front.
+
+Most failures are answered 503: `propose queue unavailable` when the
 proposal cannot be emitted (proposal port unwired or full, body over
-1 KiB, or no free correlation slot); `proposal rejected` when the
-throttle rejects it; `proposal timeout` or `commit timeout` when a
-slot waits longer than `HTTP_PROPOSAL_TIMEOUT_MS` (10 s) for
-assignment or apply.
+1 KiB, or no free correlation slot); `proposal refused` when the
+throttle or consensus refuses it for now; `proposal timeout` or `commit
+timeout` when a slot waits longer than `HTTP_PROPOSAL_TIMEOUT_MS` (10 s)
+for assignment or apply. The refusals with a status of their own are in
+[errors.md](../architecture/errors.md).
 
 The bridge needs four graph edges (beyond the surface's own four):
 

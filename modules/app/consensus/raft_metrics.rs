@@ -88,7 +88,7 @@ pub fn samples(s: &Raft) -> [ring_metrics::Sample; METRICS] {
         ),
         ring_metrics::gauge("raft_frozen_flag", s.frozen as i64),
         ring_metrics::gauge("raft_strict_fallback_flag", s.strict_fallback as i64),
-        // Proposal-batch flushes deferred because `wal.entries` (out_log) had
+        // Appends made to wait because `wal.entries` (out_log) had
         // no write space — the durability-backpressure signal. Non-zero means
         // raft held the log at WAL durability rather than over-producing;
         // sustained growth = WAL-bound plateau.
@@ -150,12 +150,12 @@ pub fn samples(s: &Raft) -> [ring_metrics::Sample; METRICS] {
         // it could not count). Stays at the boot value.
         ring_metrics::gauge("raft_replay_lost_entries", s.replay_lost_entries as i64),
         // Tagged proposals refused `NOT_LEADER` because a role change
-        // discarded the batch holding them before it was appended.
-        ring_metrics::counter("raft_batch_refusals", s.batch_refusals_sent as i64),
-        // Tagged proposals read off their channel and refused whose refusal
-        // found `proposal_assigned` full — the one case consensus leaves a
-        // tagged proposal unanswered. Should stay 0.
-        ring_metrics::counter("raft_proposals_unanswered", s.proposals_unanswered as i64),
+        // discarded the entry before the WAL took it.
+        ring_metrics::counter("raft_held_refusals", i64::from(s.held_refusals)),
+        // Proposals refused because they were admin or config entries, which
+        // only raft writes. Rising means a proposer sends bodies beginning
+        // `0xFF`.
+        ring_metrics::counter("raft_proposals_reserved", i64::from(s.proposals_reserved)),
         // AppendEntries answered without a verdict because the follower's tail
         // ring held no term for the index the leader named. The follower keeps
         // its log and reports its tip; the leader's next append past that tip

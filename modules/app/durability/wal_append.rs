@@ -26,7 +26,7 @@ pub(super) unsafe fn emit_wal_reject(s: &mut Wal, sys: &SyscallTable, expected: 
 pub(super) unsafe fn process_entries(s: &mut Wal, sys: &SyscallTable) {
     // Continuity is fail-closed but RECOVERABLE. On a hole the WAL must NOT
     // stop draining: raft reads a full input channel as transient WAL-busy and
-    // latches `flush_deferred`, which suspends intake with no error anywhere.
+    // holds its entry for it, which suspends intake with no error anywhere.
     // Instead it emits `MSG_WAL_REJECT` (the index it wants next) and keeps
     // discarding until raft replays from `expected`. Discarded records are
     // uncommitted by construction — never acked, so no quorum counted them

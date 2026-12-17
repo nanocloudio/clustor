@@ -15,6 +15,8 @@ mod config;
 mod cursor;
 #[path = "wire_hist.rs"]
 pub mod hist;
+#[path = "wire_record.rs"]
+mod record;
 #[path = "wire_shards.rs"]
 mod shards;
 #[path = "wire_state.rs"]
@@ -22,6 +24,7 @@ pub mod state;
 
 pub use config::*;
 pub use cursor::*;
+pub use record::*;
 pub use shards::*;
 
 // ── Message type constants ──────────────────────────────────────────────────
@@ -406,18 +409,6 @@ pub const ADMIN_OP_TENANT_QUOTA: u8 = 0x12;
 /// Op-body length of [`ADMIN_OP_TENANT_QUOTA`].
 pub const TENANT_QUOTA_BODY_LEN: usize = 8;
 
-/// Magic prefixing a committed tenant-quota record.
-pub const TENANT_CMD_MAGIC: [u8; 2] = *b"TQ";
-
-/// Body length of a tenant-quota record (magic + tenant_id + rate).
-pub const TENANT_RECORD_LEN: usize = 2 + 4 + 4;
-
-/// True when `buf` is a committed tenant-quota record.
-#[inline]
-pub fn is_tenant_record(buf: &[u8]) -> bool {
-    buf.len() >= TENANT_RECORD_LEN && buf[..2] == TENANT_CMD_MAGIC
-}
-
 /// Pin one shard to a PRG, overriding the modulo baseline — the `ShardMap`
 /// record class. Body: `[shard_id:u32 LE][prg:u16 LE]`, with `prg ==
 /// SHARD_OVERRIDE_CLEAR` removing the override.
@@ -427,9 +418,6 @@ pub fn is_tenant_record(buf: &[u8]) -> bool {
 /// term before the record commits cannot route on a map no other node
 /// has, and a restart cannot lose a placement an operator set.
 pub const ADMIN_OP_SHARD_MAP: u8 = 0x13;
-
-/// Magic prefixing a committed shard-map record.
-pub const SHARD_MAP_CMD_MAGIC: [u8; 2] = *b"SM";
 
 /// Migration command carried from the admin surface to the controller
 /// that owns the state machine. Body:
@@ -449,57 +437,16 @@ pub const MSG_MIGRATION_COMMAND: u8 = 0x83;
 /// cutover emit exactly the overrides it promised.
 pub const MIGRATE_BEGIN_BODY_LEN: usize = 8 + 2 + 2 + 2 + 4;
 
-/// Magic prefix of an admin entry replicated through the Raft log. When a
-/// committed entry's body starts with these eight bytes, the substrate
-/// interprets the remainder as `[command_id:u32 LE][op_code:u8][op_body...]`
-/// and applies the op at commit time on every replica. Plain proposal bodies
-/// (no magic) remain opaque and are passed through unchanged.
-///
-/// Sizing: entry TYPE is inferred from the head of a body that is
-/// otherwise opaque application data, so the magic must be wide enough
-/// that no real payload collides into it. Application bodies routinely
-/// lead with dense counters — a correlation id whose low byte cycles
-/// through all 256 values is an ordinary way to start a record — so any
-/// short tag is forged within a few hundred entries, and a forged
-/// config change can apply a C_new that removes the node from its own
-/// voter set. Eight bytes put accidental collision at ~2^-64 and cost
-/// application entries nothing: only clustor's own admin/config
-/// entries carry a magic.
-pub const ADMIN_MAGIC: [u8; 8] = [0xAD, 0x4D, 0x4E, 0x21, 0x9E, 0x1F, 0x5C, 0xA7];
-
-/// An admin entry's `command_id` carries the replica that was asked in its
-/// top byte, so only that replica answers when the entry applies. An id
-/// `operations` gives out stays below this.
-pub const ADMIN_COMMAND_IDS: u32 = 1 << 24;
-
-/// The id in the log of `command_id`, asked of `replica`.
-#[inline]
-pub const fn admin_entry_id(replica: u8, command_id: u32) -> u32 {
-    (replica as u32) << 24 | command_id & (ADMIN_COMMAND_IDS - 1)
-}
-
-/// The replica that was asked, and its own `command_id`.
-#[inline]
-pub const fn split_admin_entry_id(id: u32) -> (u8, u32) {
-    ((id >> 24) as u8, id & (ADMIN_COMMAND_IDS - 1))
-}
-
-/// True when `buf` begins with [`ADMIN_MAGIC`].
-#[inline]
-pub fn has_admin_magic(buf: &[u8]) -> bool {
-    buf.len() >= 8 && buf[..8] == ADMIN_MAGIC
-}
-
 /// `consensus` → `consensus` admin commit signal. Emitted when a
-/// committed entry's body begins with `ADMIN_MAGIC` so consensus
-/// can apply the op locally. Payload: same body bytes that landed in
-/// the WAL minus the 8-byte magic, behind the entry's term and index:
+/// committed entry is a [`RecordKind::Admin`] so consensus can apply the
+/// op locally. Payload: the entry's body minus its tag, behind the entry's
+/// term and index:
 /// `[term:u64][index:u64][command_id:u32 LE][op_code:u8][op_body...]`.
 pub const MSG_ADMIN_COMMITTED: u8 = 0x1A;
 /// `consensus` → `consensus` config-change commit. Emitted when a committed
-/// entry's body begins with `CONFIG_CHANGE_MAGIC`. Payload is
-/// `[term:u64][index:u64]` of the entry, then its body verbatim — the magic
-/// STAYS, so the consumer validates with `decode_config_change`.
+/// entry is a [`RecordKind::ConfigChange`]. Payload is
+/// `[term:u64][index:u64]` of the entry, then its body verbatim, tag and
+/// all, so the consumer validates with `decode_config_change`.
 pub const MSG_CONFIG_COMMITTED: u8 = 0x1B;
 
 /// Client proposal carrying a proposer-chosen virtual-shard id.
@@ -508,67 +455,6 @@ pub const MSG_CONFIG_COMMITTED: u8 = 0x1B;
 /// Accepted only by `partition_router`; `consensus` never sees this
 /// type, because the router rewrites it to [`MSG_CLIENT_PROPOSAL`].
 pub const MSG_CLIENT_PROPOSAL_KEYED: u8 = 0x1C;
-
-/// Body-prefix byte for a Raft-replicated configuration change (joint
-/// consensus). Followed by:
-/// `[op_code:u8 (1 = C_old,new, 2 = C_new)][voter_count:u8]
-///  [voter_id_0:u8]...[voter_id_{n-1}:u8]` for the "new" voter set.
-/// For `C_old,new` entries the old set is recoverable from the
-/// follower's persisted `current_voters`. Joint consensus is not yet
-/// fully implemented; the magic is reserved so the log format
-/// stays stable while the engine work lands.
-/// Magic prefix of a Raft config-change entry body. See [`ADMIN_MAGIC`]
-/// for the sizing rationale.
-pub const CONFIG_CHANGE_MAGIC: [u8; 8] = [0xCC, 0x46, 0x47, 0x21, 0x9E, 0x1F, 0x5C, 0xA7];
-
-/// Magic prefix of a deterministic-timing substrate entry. Followed by
-/// `[op:u8 (1 = TimeAdvance, 2 = TimeDrain)][time_ms:u64 LE]`. TimeAdvance
-/// carries the proposed logical time; TimeDrain carries `through_time_ms`,
-/// which must equal the applied logical time or the drain is a deterministic
-/// no-op. These are internal entries: only the leader's time producer may
-/// propose them, and the gateway rejects client bodies carrying this prefix.
-/// See [`ADMIN_MAGIC`] for the 8-byte sizing rationale.
-pub const TIMING_MAGIC: [u8; 8] = [0x54, 0x4D, 0x45, 0x21, 0x9E, 0x1F, 0x5C, 0xA7];
-
-/// True when `buf` begins with [`TIMING_MAGIC`].
-#[inline]
-pub fn has_timing_magic(buf: &[u8]) -> bool {
-    buf.len() >= 8 && buf[..8] == TIMING_MAGIC
-}
-
-pub const TIMING_OP_ADVANCE: u8 = 0x01;
-pub const TIMING_OP_DRAIN: u8 = 0x02;
-
-/// Total encoded size of a timing entry body.
-pub const TIMING_ENTRY_LEN: usize = 8 + 1 + 8;
-
-/// Encode a timing entry body (`TimeAdvance` / `TimeDrain`).
-/// Returns bytes written or 0 on buffer-too-small / bad op.
-#[inline]
-pub fn encode_time_entry(buf: &mut [u8], op: u8, time_ms: u64) -> usize {
-    if buf.len() < TIMING_ENTRY_LEN || (op != TIMING_OP_ADVANCE && op != TIMING_OP_DRAIN) {
-        return 0;
-    }
-    Writer::new(buf).bytes(&TIMING_MAGIC).u8(op).u64(time_ms);
-    TIMING_ENTRY_LEN
-}
-
-/// Decode a timing entry body. Returns `(op, time_ms)` or `None` when
-/// the prefix, op or length is wrong (unknown timing entries fail
-/// closed at the consumer).
-#[inline]
-pub fn decode_time_entry(buf: &[u8]) -> Option<(u8, u64)> {
-    if !has_timing_magic(buf) || buf.len() < TIMING_ENTRY_LEN {
-        return None;
-    }
-    let mut r = Reader::new(buf, TIMING_ENTRY_LEN)?;
-    r.skip(TIMING_MAGIC.len());
-    let op = r.u8();
-    if op != TIMING_OP_ADVANCE && op != TIMING_OP_DRAIN {
-        return None;
-    }
-    Some((op, r.u64()))
-}
 
 /// `consensus` → `durability` quorum configuration, on raft's WAL-entry
 /// channel. The durability ledger keeps no configuration of its own: it
@@ -636,6 +522,10 @@ pub const CLIENT_REJECT_OUTCOME_UNKNOWN: u8 = 0x07;
 /// Retry after backoff; the leader frees space by snapshot and
 /// compaction on its own (see `MSG_WAL_NO_SPACE`).
 pub const CLIENT_REJECT_NO_SPACE: u8 = 0x08;
+/// The body begins as clustor's own entries do ([`is_reserved`]), which
+/// only clustor may propose. Not appended, and never will be: a permanent
+/// refusal, so do not retry the same body.
+pub const CLIENT_REJECT_RESERVED: u8 = 0x09;
 
 /// Inner reject body, independent of envelope variant: 10 bytes
 /// `[status:u8][reserved:u8=0][retry_after_ms:u16 LE][entry_credits:i16 LE][byte_credits:i32 LE]`.
@@ -1727,111 +1617,6 @@ pub const MSG_SLOT_ACTIVATE: u8 = 0x84;
 
 /// Body length of [`MSG_SLOT_ACTIVATE`].
 pub const SLOT_ACTIVATE_LEN: usize = 4;
-
-/// Magic prefix of a migration record replicated through the Raft log,
-/// inside the opaque proposal body (the same idiom as
-/// `session_directory`'s `SR`). A committed entry starting with these
-/// two bytes is the controller's own phase record coming back durable.
-///
-/// The record MUST travel this way rather than straight to a sink:
-/// MIG-DURABLE is satisfied by the entry being COMMITTED, not by it
-/// being accepted for write, and only the commit round-trip can tell
-/// the controller which of those happened.
-pub const MIG_CMD_MAGIC: [u8; 2] = *b"MG";
-
-/// True when `buf` is a committed migration record body.
-#[inline]
-pub fn is_migration_record(buf: &[u8]) -> bool {
-    buf.len() >= 2 + MIGRATION_RECORD_LEN && buf[..2] == MIG_CMD_MAGIC
-}
-
-/// Magic prefix of a ROUTING EPOCH record replicated through the Raft
-/// log, inside the opaque proposal body (same idiom as `MG` and
-/// `session_directory`'s `SR`).
-///
-/// The epoch is otherwise per-node and in memory: it starts at 1 and
-/// advances on local fence transitions. While every node is up they
-/// track together, because the transitions come from replicated
-/// migration records — but a node that RESTARTS resets to 1 while its
-/// peers are at N. It then routes on a stale epoch, and the forwards it
-/// stamps carry an epoch its peers treat as superseded. Recording the
-/// epoch makes it survive the restart.
-///
-/// Body: `[epoch:u32 LE]`. Applied as a MAXIMUM, so replay,
-/// re-delivery and out-of-order arrival all converge, and an epoch can
-/// only move forward.
-pub const EPOCH_CMD_MAGIC: [u8; 2] = *b"RE";
-
-/// Body length of a routing-epoch record (magic + epoch).
-pub const EPOCH_RECORD_LEN: usize = 2 + 4;
-
-/// `session_directory`'s token-check log barrier: an entry of this prefix
-/// alone, changing no state. Its commit orders the check after every
-/// command committed before the check arrived (raft appends it behind
-/// them all), so a replica whose applied state has reached it answers as
-/// the group's committed state then stood, never from a lagging view.
-pub const CK_CMD_MAGIC: [u8; 2] = *b"CK";
-
-/// Two-byte prefix on every replicated `session_directory` registry
-/// command, so registry entries are unambiguous in the shared raft log
-/// (admin ops, client KV commands and consumers share the same entry
-/// stream: an opcode byte alone is not a namespace). One per namespace:
-/// sessions.
-pub const SR_CMD_MAGIC: [u8; 2] = *b"SR";
-/// The transport namespace's prefix (`transport_registry.rs`).
-pub const TR_CMD_MAGIC: [u8; 2] = *b"TR";
-/// The VIP namespace's prefix (`vip_registry.rs`).
-pub const VB_CMD_MAGIC: [u8; 2] = *b"VB";
-/// The failover-operation namespace's prefix (`failover_registry.rs`).
-pub const FO_CMD_MAGIC: [u8; 2] = *b"FO";
-/// The global tier's prefix (`region_registry.rs`).
-pub const RG_CMD_MAGIC: [u8; 2] = *b"RG";
-/// The operation store's prefix (`operation_registry.rs`).
-pub const OP_CMD_MAGIC: [u8; 2] = *b"OP";
-/// The attachment boundaries' prefix (`attachment_registry.rs`).
-pub const AT_CMD_MAGIC: [u8; 2] = *b"AT";
-/// The reservations' prefix (`reservation_registry.rs`).
-pub const RS_CMD_MAGIC: [u8; 2] = *b"RS";
-
-/// Prefix of a keyed proposal body: `[IDK1][proposer_id:u64][seq:u64]`
-/// then the command. Written by `proposer_core.rs`, judged by
-/// `dedup_core.rs` in the state machine that applies it.
-pub const IDEMPOTENCY_CMD_MAGIC: [u8; 4] = *b"IDK1";
-
-/// Body length of a routing-epoch record that also carries the PRG
-/// topology: `[RE][epoch:u32][prg_count:u16]`.
-///
-/// The topology rides the epoch record rather than getting a record of
-/// its own, because a topology change IS an epoch change — every shard
-/// changes owner when the divisor changes, which is precisely what an
-/// epoch means. Two records could commit in either order and leave a
-/// window where the epoch says "new placement" while the divisor is
-/// still the old one, and every node would resolve owners wrongly for
-/// exactly that window. One record makes them inseparable.
-///
-/// The tail is OPTIONAL, matching `MSG_PLACEMENT_UPDATE`: a 6-byte
-/// record from a controller that only advanced the epoch leaves the
-/// topology alone.
-pub const EPOCH_RECORD_LEN_TOPO: usize = 2 + 4 + 2;
-
-/// Body length of a routing-epoch record that also carries which node
-/// serves each PRG: `[RE][epoch:u32][prg_count:u16][node_for_prg:u8 x
-/// MAX_NODES]`. A permutation of `0..prg_count` (identity when absent),
-/// so a whole PRG changes hands with one record and the fence unit —
-/// the PRG — is already the right one. It rides the same record as the
-/// count for the same reason the count rides the epoch: a change to who
-/// serves what IS an epoch change.
-pub const EPOCH_RECORD_LEN_PERM: usize = EPOCH_RECORD_LEN_TOPO + PERM_NODES;
-
-/// Width of the `node_for_prg` permutation on the wire: `types::MAX_NODES`,
-/// restated because this file is mounted where `types` is not.
-pub const PERM_NODES: usize = 7;
-
-/// True when `buf` is a committed routing-epoch record.
-#[inline]
-pub fn is_epoch_record(buf: &[u8]) -> bool {
-    buf.len() >= EPOCH_RECORD_LEN && buf[..2] == EPOCH_CMD_MAGIC
-}
 
 /// Envelope carrying a migration record.
 pub const MSG_MIGRATION_RECORD: u8 = 0x82;
