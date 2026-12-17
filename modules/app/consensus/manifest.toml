@@ -205,8 +205,8 @@ name = "log_append"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 8192
-# Envelope (3) + term/index (16) + proposal batch (2048).
-max_record = 2067
+# Envelope (5) + term/index (16) + proposal batch (2048).
+max_record = 2069
 rate_class_max = "transaction"
 
 # `MSG_PARTITION_STATE` per hosted partition every 250 ms, to
@@ -253,6 +253,7 @@ name = "admin_applied"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 8192
+# Envelope (3) + command id (4) + status (1).
 max_record = 8
 rate_class_max = "transaction"
 
@@ -351,8 +352,8 @@ content_type = "NetProto"
 # response, never a media stream, whatever NetProto defaults to.
 rate_class_default = "transaction"
 buffer_size = 8192
-# Largest ack/reject envelope is bounded well below this 64-byte contract.
-max_record = 64
+# Envelope (3) + the larger of a response (18) and a reject (18).
+max_record = 21
 rate_class_max = "transaction"
 # Internal client ack/reject stream to the codec. Successful apply
 # responses use MSG_CLIENT_RESPONSE with payload
@@ -405,8 +406,8 @@ name = "durable_horizon"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 8192
-# Envelope (3) + request id/index (12).
-max_record = 15
+# Envelope (3) + durability proof (19).
+max_record = 22
 rate_class_max = "transaction"
 
 [observability]

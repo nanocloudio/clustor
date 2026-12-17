@@ -50,10 +50,12 @@ const CMD_RING: usize = 16;
 
 /// Size of every envelope staging buffer in this component (matches
 /// the 1 KiB channel-message scratch).
-const ENV_BUF: usize = 1024;
+pub const ENV_BUF: usize = 1024;
 /// Longest command (`[op_code][op_body...]`): what an envelope holds beside
 /// its conn id and partition, and beside the command id it leaves with.
-const CMD_MAX: usize = ENV_BUF - 4;
+pub const CMD_MAX: usize = ENV_BUF - 4;
+/// `MSG_ADMIN_RESPONSE`'s payload: `[conn_id:u16 LE][status:u8]`.
+pub const ANSWER_LEN: usize = 3;
 
 /// Where a command came from, and so where its answer goes.
 /// A client envelope through rbac: answered on `responses`.
@@ -564,7 +566,7 @@ unsafe fn flush_owed(a: &mut Admin, sys: &SyscallTable) {
         };
         if port >= 0 {
             let cid = r.conn_id.to_le_bytes();
-            let resp = [cid[0], cid[1], r.status];
+            let resp: [u8; ANSWER_LEN] = [cid[0], cid[1], r.status];
             if wire_channels::channel_write_msg(sys, port, wire::MSG_ADMIN_RESPONSE, &resp) <= 0 {
                 break;
             }

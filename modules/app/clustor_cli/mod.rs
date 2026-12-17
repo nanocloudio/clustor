@@ -623,7 +623,12 @@ fn cmd_wal_scan(s: &mut State) -> (usize, i32) {
     (q, EXIT_CLEAN)
 }
 
-fluxor_rt::module_facts! { state: State }
+fluxor_rt::module_facts! {
+    state: State,
+    records: [
+        out 2 REQUEST_OUT_MAX_RECORD = abi::contracts::exchange::RECORD_MAX,
+    ],
+}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block

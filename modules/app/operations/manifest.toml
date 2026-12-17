@@ -142,7 +142,8 @@ name = "raft_proposal"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 8192
-max_record = 1027
+# Envelope (3) + the body of an `ADMIN_OP_PROPOSE` command (1019).
+max_record = 1022
 rate_class_max = "transaction"
 
 [[ports]]
@@ -228,5 +229,6 @@ name = "admin_answers"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 4096
+# Envelope (3) + `[conn_id][status]` (3).
 max_record = 6
 rate_class_max = "transaction"

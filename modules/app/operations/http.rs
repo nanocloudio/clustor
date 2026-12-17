@@ -156,7 +156,7 @@ type Requests = Collector<eh::Http, REQ_SLOTS, MAX_EXT_TARGET, MAX_EXT_META, MAX
 pub const REQ_BODY_TIMEOUT_MS: u64 = 10_000;
 
 /// Correlation-id prefix on a `/propose` frame handed to the gateway.
-const CORR_ID_LEN: usize = 8;
+pub const CORR_ID_LEN: usize = 8;
 
 const HTTP_PROPOSAL_TIMEOUT_MS: u64 = 10_000;
 

@@ -31,8 +31,8 @@ absent so that "absent here is a bug" stays a checkable claim:
   registered symbol is the row; the derivation belongs in its Reason.
   Current cases: `PENDING_BODY_CAP`, `PROPOSAL_BATCH_CAP`,
   `MEMORY_ENTRY_BODY_CAP`, `PROPOSAL_BUF` and `MSG_BUF` are each
-  `wal_frame::MAX_ENTRY_BODY`, and `DEMUX_BUF` is that plus a frame
-  header; `CMD_MAX` derives from `ENV_BUF`, `RESP_BODY_MAX` from the exchange contract
+  `wal_frame::MAX_ENTRY_BODY`, the router's `PROPOSAL_BUF` is that plus the
+  proposal prefixes, and `DEMUX_BUF` is that plus a frame header; `CMD_MAX` derives from `ENV_BUF`, `RESP_BODY_MAX` from the exchange contract
   record's own bounds, `SEND_STAGE_MAX` from
   `ROUTE_FRAME_MAX`, `SR_MAX_CMD` from `SR_MAX_WRAPPED_KEY`, `TR_MAX_CMD`,
   `VB_MAX_CMD`, `FO_MAX_CMD`, `RG_MAX_CMD`, `OP_MAX_CMD`, `AT_MAX_CMD` and `RS_MAX_CMD` from the transport, VIP, failover, region, operation, attachment and reservation command layouts (`TR_WIRE_REPLY_LEN` from the transport reply and its token trailer), the session directory's `CMD_MAX`,
@@ -164,7 +164,7 @@ scope. Their bounds are measurement apparatus, not deployment envelope.
 | Queued identity revokes | `REVOKES_MAX` | modules/app/peer_router/mod.rs | 64 | Lossy capacity, safe by construction: a slot's next connection delivers its own identity before any of its frames, so a dropped revoke costs rbac a table entry, never a grant. |
 | Re-keyed identity fingerprint | `PEER_IDENTITY_FP_MAX` | modules/common/wire.rs | 32 | Shape: one SHA-256, the only fingerprint the transport reports. |
 | Portable install frame body | `XFER_CHUNK_BODY` | modules/common/wire.rs | 2048 | Shape: the most state one frame of a peer's portable snapshot transfer carries. An install frame must arrive whole through every hop's carry bound (`MAX_ENTRY_BODY` + 64), header included; the app's export chunks are sized to it, so durability relays chunk for frame. |
-| Per-partition output ports per router | `MAX_LOCAL_PARTITIONS` | modules/app/partition_router/mod.rs | 4 | Capacity: one untagged + one tagged port per partition, so 2N channels against fluxor's port budget. It bounds PORTS, not partitions — `pick_chan` falls back to port 0 for a partition without its own port, and the envelope's partition id is what the multi-slot engine demuxes on. |
+| Per-partition output ports per router | `MAX_LOCAL_PARTITIONS` | modules/app/partition_router/mod.rs | 4 | Capacity: one untagged + one tagged port per partition, so 2N of the module's output ports (and one for refusals). It bounds PORTS, not partitions — `pick_chan` falls back to port 0 for a partition without its own port, and the envelope's partition id is what the multi-slot engine demuxes on. |
 | Partitions a router will route to | `MAX_ROUTED_PARTITIONS` | modules/app/partition_router/mod.rs | 64 | Capacity: tracks the engine's `K_MAX`, and `num_partitions` is clamped to it at init. Deliberately not clamped to the port count — that would silently give a graph asking for 64 partitions four groups and leave sixty idle. |
 | Node-set identifier width | `NODE_SET_CAPACITY` | modules/common/types.rs | — | Typed value 8. This is the bitset envelope; active voters remain capped at `MAX_NODES` (7). |
 | Consumer facade default in-flight requests | `DEFAULT_INFLIGHT_CAPACITY` | modules/common/replica_facade.rs | 64 | Per-consumer backpressure table. Callers may select another capacity but must size correlation state and retry policy together. |

@@ -36,48 +36,65 @@ content_type = "OctetStream"
 #
 # Each carries the 5-byte partitioned envelope. Untagged outputs carry
 # the bare body; tagged outputs carry `[correlation_id:u64 LE][body]`.
-# MAX_LOCAL_PARTITIONS = 4 in mod.rs because the fluxor static graph
-# allows 8 outputs per direction (4 untagged + 4 tagged).
+# `max_record` is envelope (5) + the largest proposal taken: shard id (4),
+# correlation id (8) and a full entry body (2048).
 
 [[ports]]
 name = "proposals_p0"
 direction = "output"
 content_type = "OctetStream"
+max_record = 2065
 
 [[ports]]
 name = "proposals_p1"
 direction = "output"
 content_type = "OctetStream"
+max_record = 2065
 
 [[ports]]
 name = "proposals_p2"
 direction = "output"
 content_type = "OctetStream"
+max_record = 2065
 
 [[ports]]
 name = "proposals_p3"
 direction = "output"
 content_type = "OctetStream"
+max_record = 2065
 
 [[ports]]
 name = "proposals_tagged_p0"
 direction = "output"
 content_type = "OctetStream"
+max_record = 2065
 
 [[ports]]
 name = "proposals_tagged_p1"
 direction = "output"
 content_type = "OctetStream"
+max_record = 2065
 
 [[ports]]
 name = "proposals_tagged_p2"
 direction = "output"
 content_type = "OctetStream"
+max_record = 2065
 
 [[ports]]
 name = "proposals_tagged_p3"
 direction = "output"
 content_type = "OctetStream"
+max_record = 2065
+
+# `MSG_PROPOSAL_REFUSED` for a tagged proposal whose partition has no
+# output. Wire it beside `consensus.proposal_assigned`.
+[[ports]]
+name = "refused"
+direction = "output"
+content_type = "OctetStream"
+# Envelope (3) + correlation id, status, leader (10).
+max_record = 13
 
 [observability]
 # Stateless partition demux — fans proposals to the per-partition consensus

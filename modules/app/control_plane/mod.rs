@@ -134,10 +134,10 @@ struct ModuleState {
     shard_map_sent_ms: u64,
     shard_map_records_proposed: u32,
     shard_map_records_applied: u32,
-    /// Monotone epoch stamped on emitted `MSG_SHARD_MAP_UPDATE` frames.
-    /// `partition_router` drops an update whose epoch regresses, so a
-    /// replayed record must not reuse an epoch a live update already
-    /// used — hence a counter that only ever climbs.
+    /// Epoch stamped on `MSG_SHARD_MAP_UPDATE` frames, advanced for
+    /// every frame sent. A consumer admits a map only at an epoch newer
+    /// than the last it took, so two frames that share one lose the
+    /// second.
     shard_map_epoch: u64,
     /// The committed overrides, mirrored here so this controller can
     /// answer "who owns this shard" itself — the map is CP state, and a
@@ -155,13 +155,8 @@ struct ModuleState {
     /// restart this is how the node resumes above the epochs the
     /// cluster already used instead of reissuing them from 1.
     epoch_records_adopted: u32,
-    /// out: `MSG_SLOT_ACTIVATE` to consensus (via its `cp_state` seam).
-    /// Activations emitted.
-    /// Migration whose PROVISIONING activation has already been sent,
-    /// so a phase held across many steps emits once rather than every
-    /// step. Zero when none.
-    /// Migration whose cutover overrides have been emitted, so the
-    /// batch goes out once rather than once per step while ACTIVE.
+    /// The migration whose cutover has been applied to the overrides,
+    /// so a repeated record applies it once. Zero when none.
     cutover_migration: u64,
     cutovers: u32,
     /// Frames consumed (step effect).
@@ -173,12 +168,6 @@ struct ModuleState {
     ring: ring_metrics::RingClock,
 }
 
-/// Leader hint (`[leader_id:u8]`), the input to the controller-
-/// ownership gate.
-///
-/// # Safety
-/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
-/// `&SyscallTable` per the module ABI.
 /// Frames consumed plus records proposed and cutovers emitted: what the
 /// step-effect report compares across a step.
 fn work_count(s: &ModuleState) -> u32 {
@@ -189,6 +178,12 @@ fn work_count(s: &ModuleState) -> u32 {
         .wrapping_add(s.shard_map_records_proposed)
 }
 
+/// Leader hint (`[leader_id:u8]`), the input to the controller-
+/// ownership gate.
+///
+/// # Safety
+/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
+/// `&SyscallTable` per the module ABI.
 unsafe fn drain_leader_state(s: &mut ModuleState, sys: &SyscallTable) {
     if s.in_leader_state < 0 {
         return;
@@ -207,39 +202,12 @@ unsafe fn drain_leader_state(s: &mut ModuleState, sys: &SyscallTable) {
     }
 }
 
-/// Watch committed entries for migration phase records.
-///
-/// Two jobs. For a record of the migration this controller holds, the
-/// match clears `record_pending` — the ONLY thing that lets that
-/// phase's work begin (MIG-DURABLE). For a record of a migration it
-/// does NOT hold, which on WAL replay is an interrupted migration
-/// coming back, the record is adopted so the controller resumes from
-/// the phase the log last recorded.
-///
-/// Entry shape: `[term:u64][index:u64][body...]`. Bodies that are not
-/// migration records — every other proposal in the cluster — are
-/// skipped by the magic check.
-///
-/// # Safety
-/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
-/// `&SyscallTable` per the module ABI.
 /// Retry interval for a tenant-quota record proposed but not yet
 /// committed. Same reasoning and value as `migration::RECORD_RETRY_MS`.
 const TENANT_RECORD_RETRY_MS: u64 = 500;
 /// Retry interval for a shard-map record proposed but not yet committed.
 const SHARD_MAP_RECORD_RETRY_MS: u64 = 500;
 
-/// Publish one applied shard-map override to `partition_router`.
-///
-/// Best-effort: the record is already durable, so a dropped frame costs
-/// only that this node routes on the baseline until the next update or
-/// a restart replays the log. Blocking the apply loop on a full channel
-/// would stall every other record class behind it.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
-/// `&SyscallTable` per the module ABI.
 /// Propose one control-plane record, KEYED to `wire::CP_RECORD_SHARD` so
 /// it lands on partition 0, the distinguished CP-Raft group.
 ///
@@ -267,13 +235,16 @@ unsafe fn propose_cp_record(sys: &SyscallTable, chan: i32, body: &[u8]) -> bool 
     ) > 0
 }
 
-/// One committed shard-map override, mirrored from the `SM` record.
+/// One committed shard-map override, mirrored from the log.
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct ShardOverride {
     shard: u32,
     prg: u16,
     active: bool,
+    /// Changed, and not yet sent on the routing stream. A cleared
+    /// override keeps its slot until the clear has gone out.
+    unsent: bool,
 }
 
 impl ShardOverride {
@@ -282,38 +253,59 @@ impl ShardOverride {
             shard: 0,
             prg: 0,
             active: false,
+            unsent: false,
         }
     }
 }
 
-/// Apply one committed override to the mirror. `SHARD_OVERRIDE_CLEAR`
-/// removes it. A full mirror drops the entry: the router refuses the
-/// same overflow and counts it, and a controller that believes an
-/// override the routers could not hold would refuse migrations on a
-/// map nobody routes by.
+/// Apply one committed override to the mirror and mark it to be sent.
+/// `SHARD_OVERRIDE_CLEAR` removes it. A full mirror drops the entry: the
+/// router refuses the same overflow and counts it, and a controller that
+/// believes an override the routers could not hold would refuse
+/// migrations on a map nobody routes by.
 fn mirror_override(s: &mut ModuleState, shard: u32, prg: u16) {
-    if let Some(e) = s
+    let clear = prg == wire::SHARD_OVERRIDE_CLEAR;
+    let held = s
         .overrides
-        .iter_mut()
-        .find(|e| e.active && e.shard == shard)
-    {
-        if prg == wire::SHARD_OVERRIDE_CLEAR {
-            e.active = false;
-        } else {
-            e.prg = prg;
-        }
-        return;
-    }
-    if prg == wire::SHARD_OVERRIDE_CLEAR {
-        return;
-    }
-    if let Some(e) = s.overrides.iter_mut().find(|e| !e.active) {
-        *e = ShardOverride {
+        .iter()
+        .position(|e| e.active && e.shard == shard);
+    // A clear needs no slot to stay in force, but it needs one to be
+    // sent from: the routers may hold an override this mirror does not.
+    let slot = held.or_else(|| s.overrides.iter().position(|e| !e.active && !e.unsent));
+    if let Some(i) = slot {
+        s.overrides[i] = ShardOverride {
             shard,
             prg,
-            active: true,
+            active: !clear,
+            unsent: true,
         };
     }
+}
+
+/// Take a committed migration record as the cutover it stands for.
+///
+/// The shards change hands where the ACTIVE record sits in the log, and
+/// nowhere else: every node applies it there, in order with the override
+/// records around it. Reading the cutover off the migration's current
+/// phase instead would miss it whenever ACTIVE and a later phase are
+/// drained together, which is the ordinary case on replay. A phase past
+/// ACTIVE says the same thing, for a log that no longer holds ACTIVE.
+fn cut_over(s: &mut ModuleState, record: &[u8]) {
+    let Some((id, phase, _source, target, _epoch, shard_count, _deadline, base_shard)) =
+        wire::decode_migration_record(record)
+    else {
+        return;
+    };
+    if !(wire::MIG_ACTIVE..=wire::MIG_DONE).contains(&phase) || id == s.cutover_migration {
+        return;
+    }
+    // `migration::begin` refuses a larger batch; the bound here is what
+    // keeps a malformed record from scanning past the table.
+    for k in 0..shard_count.min(wire::SHARD_MAP_MAX_ENTRIES as u16) {
+        mirror_override(s, base_shard.wrapping_add(u32::from(k)), target);
+    }
+    s.cutover_migration = id;
+    s.cutovers = s.cutovers.wrapping_add(1);
 }
 
 /// The PRG that owns `shard` under the committed map: the override if
@@ -325,7 +317,8 @@ fn owner_prg(s: &ModuleState, shard: u32) -> u16 {
     wire::baseline_prg(shard, placement::prg_count(&s.placement))
 }
 
-/// Publish one shard's owning PRG on the ROUTING stream.
+/// Send every override still owed to the ROUTING stream. True when none
+/// is left; false when the channel filled, and the rest go next step.
 ///
 /// The same channel the placement update goes out on, not a separate
 /// edge, because the two answer one question between them — "who owns
@@ -337,23 +330,47 @@ fn owner_prg(s: &ModuleState, shard: u32) -> u16 {
 /// namespaces: `prg_count` comes from the node count while
 /// `num_partitions` is a graph parameter, and treating one as the other
 /// sends a shard's writes to a group holding none of its history.
-unsafe fn emit_shard_map(s: &mut ModuleState, sys: &SyscallTable, shard: u32, prg: u16) {
+///
+/// # Safety
+/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
+/// `&SyscallTable` per the module ABI.
+unsafe fn send_overrides(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     let out = s.placement.out_routing;
-    if out < 0 || !wire_channels::writable(sys, out) {
-        return;
+    for i in 0..s.overrides.len() {
+        if !s.overrides[i].unsent {
+            continue;
+        }
+        // A graph that wires no routing stream has nobody to tell.
+        if out >= 0 {
+            let e = s.overrides[i];
+            let epoch = s.shard_map_epoch.saturating_add(1);
+            let mut buf = [0u8; wire::SHARD_MAP_HDR + wire::SHARD_MAP_ENTRY];
+            wire::encode_shard_map_header(&mut buf, epoch, 1);
+            wire::encode_shard_map_entry(&mut buf[wire::SHARD_MAP_HDR..], e.shard, e.prg);
+            if wire_channels::channel_write_msg(sys, out, wire::MSG_SHARD_MAP_UPDATE, &buf) <= 0 {
+                return false;
+            }
+            s.shard_map_epoch = epoch;
+            s.work = s.work.wrapping_add(1);
+        }
+        s.overrides[i].unsent = false;
     }
-    let mut buf = [0u8; wire::SHARD_MAP_HDR + wire::SHARD_MAP_ENTRY];
-    // One entry per frame: overrides arrive one admin command at a
-    // time, and batching would only matter for a bulk load the record
-    // class does not yet express.
-    // Through the shared encoders, not hand-written offsets: a private
-    // copy of a wire layout is how the committed-entry header came to
-    // have six of them and drift.
-    wire::encode_shard_map_header(&mut buf, s.shard_map_epoch, 1);
-    wire::encode_shard_map_entry(&mut buf[wire::SHARD_MAP_HDR..], shard, prg);
-    wire_channels::channel_write_msg(sys, out, wire::MSG_SHARD_MAP_UPDATE, &buf);
+    true
 }
 
+/// Apply committed control-plane records: the routing epoch, tenant
+/// quotas, shard overrides and migration phases.
+///
+/// A migration record the controller holds clears `record_pending`, the
+/// only thing that lets that phase's work begin (MIG-DURABLE). One it
+/// does not hold is an interrupted migration coming back on replay, or
+/// another node's: it is adopted, and resumes from the phase the log last
+/// recorded. Every other entry in the cluster arrives here too and is
+/// skipped by its magic.
+///
+/// # Safety
+/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
+/// `&SyscallTable` per the module ABI.
 unsafe fn drain_committed_records(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
     if s.in_committed < 0 {
         return;
@@ -376,7 +393,14 @@ unsafe fn drain_committed_records(s: &mut ModuleState, sys: &SyscallTable, now: 
     // steps as there were batches. The loop is bounded, so treating the
     // empty case as `continue` costs at most a few cheap `readable`
     // checks.
+    //
+    // Overrides are sent before the next record is read. A full routing
+    // stream therefore holds the log here rather than losing an override
+    // or letting a later record overtake it.
     for _ in 0..8 {
+        if !send_overrides(s, sys) {
+            return;
+        }
         let Some((_msg_type, plen)) =
             wire_channels::next_msg(sys, s.in_committed, &mut s.entry_buf)
         else {
@@ -452,9 +476,7 @@ unsafe fn drain_committed_records(s: &mut ModuleState, sys: &SyscallTable, now: 
             if let Some((shard, prg)) = wire::decode_shard_map_record(body) {
                 // Every node applies it, leader or not: the override is
                 // a ROUTING fact and a follower routes too.
-                s.shard_map_epoch = s.shard_map_epoch.saturating_add(1);
                 mirror_override(s, shard, prg);
-                emit_shard_map(s, sys, shard, prg);
                 dev_log(sys, 3, b"[cp] shard map".as_ptr(), 14);
                 s.shard_map_records_applied = s.shard_map_records_applied.wrapping_add(1);
                 if s.pending_shard_map == Some((shard, prg)) {
@@ -464,7 +486,13 @@ unsafe fn drain_committed_records(s: &mut ModuleState, sys: &SyscallTable, now: 
             }
             continue;
         }
+        if !wire::is_migration_record(body) {
+            continue;
+        }
         migration::on_committed(&mut s.migration, now, body);
+        let mut record = [0u8; wire::MIGRATION_RECORD_LEN];
+        record.copy_from_slice(&body[2..2 + wire::MIGRATION_RECORD_LEN]);
+        cut_over(s, &record);
     }
 }
 
@@ -743,6 +771,8 @@ pub unsafe extern "C" fn module_new(
         s.overrides = [ShardOverride::empty(); wire::SHARD_MAP_MAX_ENTRIES];
         s.migrations_refused_unowned = 0;
         s.shard_map_epoch = 0;
+        s.cutover_migration = 0;
+        s.cutovers = 0;
         s.tenant_records_proposed = 0;
         s.tenant_records_applied = 0;
         s.epoch_records_adopted = 0;
@@ -835,34 +865,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
-        // CUTOVER. Leaving FENCED is where the shards actually change
-        // hands, so it is where the overrides go out — before this, the
-        // source still serves them; after it, the target does.
-        //
-        // Emitted on EVERY node from the committed phase, not by the
-        // node that ran the command: an override held only where the
-        // command landed would have one node routing to the new owner
-        // while the rest still resolved the old one.
-        if migration::is_active(&s.migration)
-            && migration::phase(&s.migration) == wire::MIG_ACTIVE
-            && !migration::record_pending(&s.migration)
-            && s.cutover_migration != migration::id(&s.migration)
-        {
-            let base = migration::base_shard(&s.migration);
-            let count = migration::shard_count(&s.migration);
-            let target = migration::target_prg(&s.migration);
-            let mut sent = 0u16;
-            while sent < count {
-                let shard = base.wrapping_add(sent as u32);
-                emit_shard_map(s, sys, shard, target);
-                sent += 1;
-            }
-            // Latched on the migration id so the batch goes out once
-            // per migration rather than once per step while ACTIVE.
-            s.cutover_migration = migration::id(&s.migration);
-            s.cutovers = s.cutovers.wrapping_add(1);
-        }
-
         // Mirror the migration phase onto the placement fence
         // (EDGE-FENCE). The fence stands for exactly the FENCED phase:
         // the source PRG has stopped accepting and the target has not
@@ -875,8 +877,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // Done BEFORE placement::step so the phase entered on this tick
         // reaches the wire on this tick; a fence that lags its phase by
         // a step is a window in which ownership is split.
+        //
+        // The node running the migration enters ACTIVE before the record
+        // commits, and the shards have not changed hands until it does:
+        // the fence stands across that wait.
+        let phase = migration::phase(&s.migration);
         let fenced = migration::is_active(&s.migration)
-            && migration::phase(&s.migration) == wire::MIG_FENCED;
+            && (phase == wire::MIG_FENCED
+                || (phase == wire::MIG_ACTIVE && migration::record_pending(&s.migration)));
         placement::set_fence(
             &mut s.placement,
             migration::source_prg(&s.migration),
@@ -971,7 +979,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
-        placement::step(&mut s.placement, sys);
+        // The overrides go out first. Both travel on the routing stream,
+        // and a fence lifted ahead of them would reopen the source for
+        // shards it has just given up.
+        if send_overrides(s, sys) {
+            placement::step(&mut s.placement, sys);
+        }
 
         // 3. `migration` — the state machine's deadline check and
         //    its one durable record emit per step. Ordered after

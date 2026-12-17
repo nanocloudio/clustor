@@ -151,30 +151,8 @@ fn active_count(m: &Migration) -> usize {
 }
 
 /// Current phase, for callers that gate on it.
-/// First shard of the batch being moved; the set is
-/// `[base_shard, base_shard + shard_count)`.
-pub fn base_shard(m: &Migration) -> u32 {
-    m.base_shard
-}
-
-/// How many shards the batch covers.
-pub fn shard_count(m: &Migration) -> u16 {
-    m.shard_count
-}
-
 pub fn phase(m: &Migration) -> u8 {
     m.phase
-}
-
-/// The migration's id, zero when none is held.
-pub fn id(m: &Migration) -> u64 {
-    m.migration_id
-}
-
-/// The PRG GAINING the shards — the group a target node must bring up
-/// during PROVISIONING.
-pub fn target_prg(m: &Migration) -> u16 {
-    m.target_prg
 }
 
 /// True while the current phase's record has not committed. The phase's
@@ -445,11 +423,6 @@ pub fn on_committed(m: &mut Migration, now: u64, body: &[u8]) {
     m.target_prg = target_prg;
     m.epoch = epoch;
     m.shard_count = shard_count;
-    // Adopted with the rest, and load-bearing: a node that learns this
-    // migration from the LOG rather than from the command still has to
-    // emit the cutover overrides, and it cannot name the batch without
-    // this. Resuming without it would leave that node routing the moved
-    // shards to their old owner while the others moved on.
     m.base_shard = base_shard;
     // The record IS the durability proof — it just came off the log —
     // so the resumed phase is not pending. Re-arm the deadline from NOW

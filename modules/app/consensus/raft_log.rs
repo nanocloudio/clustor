@@ -575,9 +575,9 @@ pub(super) unsafe fn drain_wal_flushed(s: &mut Raft, sys: &SyscallTable) {
                 if full != s.wal_no_space {
                     s.wal_no_space = full;
                     if full {
-                        dev_log(sys, 1, b"[raft] wal full".as_ptr(), 15);
+                        dev_log(sys, 1, b"[raft] disk full".as_ptr(), 16);
                     } else {
-                        dev_log(sys, 2, b"[raft] wal space back".as_ptr(), 21);
+                        dev_log(sys, 2, b"[raft] disk space back".as_ptr(), 22);
                     }
                 }
             }

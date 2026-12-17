@@ -194,8 +194,8 @@ name = "flushed"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 8192
-# Envelope (3) + fsync ack (17).
-max_record = 20
+# Envelope (5) + fsync ack (17).
+max_record = 22
 rate_class_max = "transaction"
 
 [[ports]]
@@ -210,8 +210,8 @@ name = "entry_reply"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 8192
-# Envelope (3) + reply header (28) + entry body (2048).
-max_record = 2079
+# Envelope (5) + reply header (28) + entry body (2048).
+max_record = 2081
 rate_class_max = "transaction"
 
 [[ports]]

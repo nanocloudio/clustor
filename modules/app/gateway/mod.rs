@@ -137,6 +137,9 @@ fluxor_rt::module_facts! {
     records: [
         in 2 APPLIED_ACCEPTS_RECORD = abi::CHANNEL_BUFFER_SIZE,
         out 1 RESPONSES_MAX_RECORD = surface::RESPONSE_RECORD_MAX,
+        out 2 ADMIN_REQ_MAX_RECORD = wire::ENVELOPE_HDR + wal_frame::MAX_ENTRY_BODY,
+        out 3 PROPOSALS_TAGGED_MAX_RECORD = wire::ENVELOPE_HDR + wal_frame::MAX_ENTRY_BODY,
+        out 5 READS_MAX_RECORD = wire::ENVELOPE_HDR + wal_frame::MAX_ENTRY_BODY,
         out 6 CLIENT_RESPONSES_MAX_RECORD = surface::RESPONSE_RECORD_MAX,
     ],
 }

@@ -460,7 +460,34 @@ struct ModuleState {
 /// anything at all.
 const ARENA_BYTES: u32 = 256 * 1024;
 
-fluxor_rt::module_facts! { state: ModuleState, arena: ARENA_BYTES }
+#[cfg(not(feature = "volatile"))]
+fluxor_rt::module_facts! {
+    state: ModuleState,
+    arena: ARENA_BYTES,
+    records: [
+        out 0 FLUSHED_MAX_RECORD = FLUSHED_RECORD,
+        out 2 ENTRY_REPLY_MAX_RECORD = ENTRY_REPLY_RECORD,
+        out 4 QUORUM_DURABLE_MAX_RECORD = wire::ENVELOPE_HDR + wire::DURABILITY_PROOF_LEN,
+        out 8 APP_SNAPSHOT_CTL_MAX_RECORD = wire::PARTITIONED_HDR + wire::APP_SNAPSHOT_FRAME_MAX,
+    ],
+}
+// The volatile builds have no `quorum_durable` port.
+#[cfg(feature = "volatile")]
+fluxor_rt::module_facts! {
+    state: ModuleState,
+    arena: ARENA_BYTES,
+    records: [
+        out 0 FLUSHED_MAX_RECORD = FLUSHED_RECORD,
+        out 2 ENTRY_REPLY_MAX_RECORD = ENTRY_REPLY_RECORD,
+        out 8 APP_SNAPSHOT_CTL_MAX_RECORD = wire::PARTITIONED_HDR + wire::APP_SNAPSHOT_FRAME_MAX,
+    ],
+}
+
+/// The largest frame on `flushed`: an fsync ack, `[term][index][self]`.
+const FLUSHED_RECORD: usize = wire::PARTITIONED_HDR + 17;
+/// The largest on `entry_reply`: one entry read back.
+const ENTRY_REPLY_RECORD: usize =
+    wire::PARTITIONED_HDR + wire::WAL_ENTRY_REPLY_HDR + wal_frame::MAX_ENTRY_BODY;
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block

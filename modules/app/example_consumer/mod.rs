@@ -122,7 +122,13 @@ struct ModuleState {
     msg_buf: [u8; SCRATCH_BUF_BYTES],
 }
 
-fluxor_rt::module_facts! { state: ModuleState }
+fluxor_rt::module_facts! {
+    state: ModuleState,
+    records: [
+        out 0 SNAPSHOT_EXPORT_MAX_RECORD = wire::PARTITIONED_HDR + wire::APP_SNAPSHOT_HDR + 4,
+        out 1 INSTALL_ACK_MAX_RECORD = wire::PARTITIONED_HDR + committed_core::INSTALL_ACK_LEN,
+    ],
+}
 
 #[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_new"]

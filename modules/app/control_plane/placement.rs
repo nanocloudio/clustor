@@ -29,18 +29,11 @@
 use super::abi::SyscallTable;
 use super::{wire, wire_channels};
 
-/// Reason byte values for `MSG_PLACEMENT_EPOCH_EVENT`. The emission
-/// path selects `BOOTSTRAP` on the initial placement epoch and
-/// `ADMIN` on any subsequent transition. `REBALANCE` is wire-
-/// reserved for when the rebalance scheduler lands and needs to
-/// distinguish substrate-driven moves from operator-driven ones.
+/// Reason byte values for `MSG_PLACEMENT_EPOCH_EVENT`: `BOOTSTRAP` on the
+/// initial placement epoch, `ADMIN` on any later one. 2 is reserved for a
+/// move no operator asked for.
 const EPOCH_REASON_BOOTSTRAP: u8 = 0;
 const EPOCH_REASON_ADMIN: u8 = 1;
-#[allow(
-    dead_code,
-    reason = "wire-reserved; emitted when rebalance scheduler lands"
-)]
-const EPOCH_REASON_REBALANCE: u8 = 2;
 
 /// Default kpg_id for the single-kpg deployment. Downstream
 /// consumers that haven't migrated to per-kpg session tracking yet

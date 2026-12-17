@@ -41,6 +41,7 @@ max_record = 37
 name = "install_ack"
 direction = "output"
 content_type = "OctetStream"
+# Envelope (5) + applied index (8).
 max_record = 13
 
 [observability]

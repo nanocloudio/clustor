@@ -899,6 +899,7 @@ fluxor_rt::module_facts! {
     records: [
         out 1 REPLIES_MAX_RECORD = wire::ENVELOPE_HDR
             + max_usize(max_usize(8 + REPLY_MAX, TR_TOKEN_LEN + 1), ARM_VERDICT_LEN),
+        out 2 TIMING_STATE_MAX_RECORD = wire::ENVELOPE_HDR + wire::state::TIMING_STATE_LEN,
     ],
 }
 

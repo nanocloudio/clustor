@@ -577,6 +577,18 @@ path = "tests/rbac_identity.rs"
 name = "gateway_namespaces"
 path = "tests/gateway_namespaces.rs"
 
+# The whole partition_router module against a mock kernel whose channels
+# have a stated capacity: no proposal is lost between input and output.
+[[test]]
+name = "partition_router"
+path = "tests/partition_router.rs"
+
+# The whole control_plane module against the same mock kernel: shard
+# overrides follow the committed log however it is read.
+[[test]]
+name = "control_plane_replay"
+path = "tests/control_plane_replay.rs"
+
 # Host-side coverage for operations' HTTP surface as an exchange
 # provider: whole and collected requests, bounds refused with the
 # collector's status, the 408 body deadline, deferred /propose answers

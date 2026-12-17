@@ -114,8 +114,8 @@ name = "admin_req"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 8192
-# Envelope (3) + conn_id (2) + admin command body (up to 2043).
-max_record = 2048
+# Envelope (3) + conn_id (2) + admin command (up to 2046).
+max_record = 2051
 rate_class_max = "transaction"
 
 [[ports]]

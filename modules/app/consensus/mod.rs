@@ -536,9 +536,15 @@ fluxor_rt::module_facts! {
     state: ModuleState,
     arena: ARENA_BYTES,
     records: [
+        out 2 LOG_APPEND_MAX_RECORD =
+            wire::PARTITIONED_HDR + wal_frame::ENTRY_PROLOGUE + wal_frame::MAX_ENTRY_BODY,
+        out 3 PARTITION_STATE_MAX_RECORD =
+            wire::ENVELOPE_HDR + wire::state::PARTITION_STATE_LEN,
+        out 6 ADMIN_APPLIED_MAX_RECORD = wire::ENVELOPE_HDR + 5,
         out 12 COMMITTED_ENTRIES_MAX_RECORD =
             wire::ENVELOPE_HDR + wire::COMMITTED_ENTRY_HDR + wal_frame::MAX_ENTRY_BODY,
-        out 13 APPLIED_MAX_RECORD = 64,
+        out 13 APPLIED_MAX_RECORD = wire::ENVELOPE_HDR + wire::CLIENT_REJECT_INTERNAL_LEN,
+        out 15 DURABLE_HORIZON_MAX_RECORD = wire::ENVELOPE_HDR + wire::DURABILITY_PROOF_LEN,
     ],
 }
 

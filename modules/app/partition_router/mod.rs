@@ -34,9 +34,16 @@
 //! untagged proposals (raft side: `proposals_partitioned`) and
 //! `proposals_tagged_out_p<i>` for tagged proposals (raft side:
 //! `proposals_partitioned_tagged`). With four partitions per router
-//! instance that's eight output ports total — exactly the fluxor
-//! 8-port-per-direction budget. Larger fan-out needs a `consensus`
+//! instance that's eight output ports. Larger fan-out needs a `consensus`
 //! instance hosting more groups, or a tree of partition_routers.
+//!
+//! ## No proposal is lost here
+//!
+//! One that its output has no room for stays at the head of its input, and
+//! those behind it wait ([`forward`]). A tagged one whose partition has no
+//! output at all is answered on `refused` (`NOT_LEADER`, no leader known),
+//! which goes where `consensus.proposal_assigned` does. An untagged one has
+//! no answer channel: it is dropped, counted and logged.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -47,6 +54,8 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+use wire_channels::Read;
+
 #[path = "../../common/chan_seam.rs"]
 pub mod chan_seam;
 #[path = "../../common/wal_frame.rs"]
@@ -56,10 +65,21 @@ pub mod wire;
 #[path = "../../common/wire_channels.rs"]
 pub mod wire_channels;
 
-/// Proposal scratch, sized to the shared WAL entry-body cap — the one
-/// value every proposal-carrying buffer in the graph must agree on
-/// (modules/common/wal_frame.rs).
-const PROPOSAL_BUF: usize = wal_frame::MAX_ENTRY_BODY;
+/// Proposal scratch: the largest entry body behind both prefixes a proposal
+/// can carry here.
+const PROPOSAL_BUF: usize =
+    wire::KEYED_PROPOSAL_HDR + wire::TAGGED_PROPOSAL_HDR + wal_frame::MAX_ENTRY_BODY;
+
+/// The largest record forwarded: the envelope and all the scratch can hold.
+/// The outputs declare it, so a ring that could never take one is refused
+/// when the graph is built, not waited on for good.
+const FORWARDED_RECORD: usize = wire::PARTITIONED_HDR + PROPOSAL_BUF;
+
+/// Proposals taken from one port in a step.
+const PROPOSALS_PER_STEP: usize = 16;
+
+/// `MSG_PROPOSAL_REFUSED`'s leader id when none is known.
+const NO_LEADER: u8 = 0xFF;
 
 /// Per-partition OUTPUT PORTS this router declares. With one untagged +
 /// one tagged port per partition that is 2N output channels against
@@ -91,6 +111,7 @@ struct ModuleState {
     in_proposals_tagged: i32, // in[1]: tagged MSG_CLIENT_PROPOSAL (payload starts with correlation_id)
     out_untagged: [i32; MAX_LOCAL_PARTITIONS], // out[0..N]:  partitioned untagged
     out_tagged: [i32; MAX_LOCAL_PARTITIONS], // out[N..2N]: partitioned tagged
+    out_refused: i32,         // out[2N]: MSG_PROPOSAL_REFUSED, to the tagged proposer
 
     // ── Params ─────────────────────────────────────────────────
     num_partitions: u16,
@@ -110,7 +131,20 @@ struct ModuleState {
     msg_buf: [u8; PROPOSAL_BUF],
 }
 
-fluxor_rt::module_facts! { state: ModuleState }
+fluxor_rt::module_facts! {
+    state: ModuleState,
+    records: [
+        out 0 PROPOSALS_P0_MAX_RECORD = FORWARDED_RECORD,
+        out 1 PROPOSALS_P1_MAX_RECORD = FORWARDED_RECORD,
+        out 2 PROPOSALS_P2_MAX_RECORD = FORWARDED_RECORD,
+        out 3 PROPOSALS_P3_MAX_RECORD = FORWARDED_RECORD,
+        out 4 PROPOSALS_TAGGED_P0_MAX_RECORD = FORWARDED_RECORD,
+        out 5 PROPOSALS_TAGGED_P1_MAX_RECORD = FORWARDED_RECORD,
+        out 6 PROPOSALS_TAGGED_P2_MAX_RECORD = FORWARDED_RECORD,
+        out 7 PROPOSALS_TAGGED_P3_MAX_RECORD = FORWARDED_RECORD,
+        out 8 REFUSED_MAX_RECORD = wire::ENVELOPE_HDR + wire::PROPOSAL_REFUSED_LEN,
+    ],
+}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
@@ -151,8 +185,8 @@ pub unsafe extern "C" fn module_new(
 
         // Untagged outputs occupy out[0..N], tagged outputs out[N..2N].
         // Any output port that the graph leaves unwired stays -1; the
-        // router falls back to the closest wired sibling rather than
-        // dropping silently.
+        // router falls back to out[0] of the same family, and refuses
+        // when that is unwired too.
         s.out_untagged[0] = out_chan;
         for i in 1..MAX_LOCAL_PARTITIONS {
             s.out_untagged[i] = dev_channel_port(sys, 1, i as u8);
@@ -161,6 +195,7 @@ pub unsafe extern "C" fn module_new(
             let port_idx = (MAX_LOCAL_PARTITIONS + i) as u8;
             s.out_tagged[i] = dev_channel_port(sys, 1, port_idx);
         }
+        s.out_refused = dev_channel_port(sys, 1, 2 * MAX_LOCAL_PARTITIONS as u8);
 
         set_defaults(s);
         if !params.is_null() && params_len >= 4 {
@@ -228,24 +263,164 @@ fn pick_chan(table: &[i32; MAX_LOCAL_PARTITIONS], partition_id: u16) -> i32 {
     }
 }
 
+/// Where the proposal in `msg_buf[..len]` goes and how it was placed.
+struct Placed {
+    partition_id: u16,
+    /// Offset of what is forwarded: the payload past a keyed prefix.
+    off: usize,
+    keyed: bool,
+}
+
+/// Place one intake frame, or `None` for a frame that is no proposal.
+///
+/// Keyed: `[shard_id:u32 LE][rest]`. Unkeyed: `[rest]`. `rest` is the body,
+/// behind `[correlation_id:u64 LE]` on the tagged port. The correlation id
+/// is never hashed, so placement does not depend on how ids are allocated.
+fn place(s: &ModuleState, msg_type: u8, len: usize, tagged: bool) -> Option<Placed> {
+    let prefix = if tagged { wire::TAGGED_PROPOSAL_HDR } else { 1 };
+    let payload = &s.msg_buf[..len];
+    match msg_type {
+        wire::MSG_CLIENT_PROPOSAL_KEYED => {
+            let (shard_id, off) = wire::decode_keyed_proposal(payload)?;
+            (len >= off + prefix).then(|| Placed {
+                partition_id: shard_to_partition(s, shard_id),
+                off,
+                keyed: true,
+            })
+        }
+        wire::MSG_CLIENT_PROPOSAL => {
+            let body = if tagged { prefix } else { 0 };
+            (len >= prefix).then(|| {
+                let shard = wire::shard_for_key(wire::fnv1a_64(&payload[body..]));
+                Placed {
+                    partition_id: shard_to_partition(s, shard),
+                    off: 0,
+                    keyed: false,
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Answer a tagged proposal no output can take. `false` when the refusal
+/// port has no room now, so the proposal must wait for its answer.
+///
 /// # Safety
 ///
 /// Caller must supply a valid `&SyscallTable` per the module ABI.
-unsafe fn outputs_writable(
-    sys: &SyscallTable,
-    table: &[i32; MAX_LOCAL_PARTITIONS],
-    num_partitions: u16,
-) -> bool {
-    for pid in 0..num_partitions.max(1) {
-        let chan = pick_chan(table, pid);
-        if chan < 0 {
-            continue;
-        }
-        if !wire_channels::writable(sys, chan) {
-            return false;
-        }
+unsafe fn refuse(s: &ModuleState, sys: &SyscallTable, off: usize, len: usize) -> bool {
+    let Some((correlation_id, _)) = wire::decode_tagged_proposal(&s.msg_buf[off..len]) else {
+        return true;
+    };
+    if correlation_id == 0 || s.out_refused < 0 {
+        return true;
     }
-    true
+    let mut buf = [0u8; wire::PROPOSAL_REFUSED_LEN];
+    wire::encode_proposal_refused(
+        &mut buf,
+        correlation_id,
+        wire::CLIENT_REJECT_NOT_LEADER,
+        NO_LEADER,
+    );
+    wire_channels::channel_write_msg(sys, s.out_refused, wire::MSG_PROPOSAL_REFUSED, &buf) > 0
+}
+
+/// Forward up to [`PROPOSALS_PER_STEP`] proposals of one intake port. Whether
+/// any was taken off it.
+///
+/// A proposal leaves its input only once an output holds it, or it has been
+/// refused: peek, place, discard. An output with no room for the one at the
+/// head therefore holds back those behind it, whichever partition they are
+/// for. That is deliberate. The proposals of one key must stay in order, a
+/// router that read past the head would need a queue per partition, and the
+/// proposer feels the wait as a full channel, as it does with one partition.
+/// The tagged and untagged ports do not wait for each other.
+///
+/// # Safety
+///
+/// Caller must hold an exclusive `&mut ModuleState` and supply a valid
+/// `&SyscallTable` per the module ABI.
+unsafe fn forward(s: &mut ModuleState, sys: &SyscallTable, tagged: bool) -> bool {
+    let input = if tagged {
+        s.in_proposals_tagged
+    } else {
+        s.in_proposals
+    };
+    let mut worked = false;
+    for _ in 0..PROPOSALS_PER_STEP {
+        let (msg_type, plen) = match wire_channels::peek_msg(sys, input, &mut s.msg_buf) {
+            Read::Frame(msg_type, plen) => (msg_type, plen),
+            Read::Empty => break,
+            Read::Oversize(_) => {
+                worked = true;
+                drop_one(s, sys);
+                continue;
+            }
+        };
+        let len = plen as usize;
+        if let Some(p) = place(s, msg_type, len, tagged) {
+            let chan = pick_chan(
+                if tagged {
+                    &s.out_tagged
+                } else {
+                    &s.out_untagged
+                },
+                p.partition_id,
+            );
+            let wrote = if chan < 0 {
+                abi::answer::INVALID
+            } else {
+                wire_channels::channel_write_partitioned(
+                    sys,
+                    chan,
+                    p.partition_id,
+                    wire::MSG_CLIENT_PROPOSAL,
+                    &s.msg_buf[p.off..len],
+                )
+            };
+            if wrote > 0 {
+                let routed = if tagged {
+                    &mut s.proposals_routed_tagged
+                } else {
+                    &mut s.proposals_routed_untagged
+                };
+                *routed = routed.wrapping_add(1);
+                let placed = if p.keyed {
+                    &mut s.proposals_routed_keyed
+                } else {
+                    &mut s.proposals_body_hashed
+                };
+                *placed = placed.wrapping_add(1);
+            } else if wrote == 0 || wrote == abi::answer::RETRY {
+                // No room for this record yet.
+                break;
+            } else {
+                // Unwired, or the far end is gone: it never will be taken.
+                if tagged && !refuse(s, sys, p.off, len) {
+                    break;
+                }
+                drop_one(s, sys);
+            }
+        } else {
+            drop_one(s, sys);
+        }
+        wire_channels::discard_msg(sys, input, plen);
+        worked = true;
+    }
+    worked
+}
+
+/// Count a frame that reached no partition, and say so the first time.
+///
+/// # Safety
+///
+/// Caller must supply a valid `&SyscallTable` per the module ABI.
+unsafe fn drop_one(s: &mut ModuleState, sys: &SyscallTable) {
+    if s.proposals_dropped == 0 {
+        dev_log(sys, 2, b"[prtn] proposal dropped".as_ptr(), 23);
+    }
+    s.proposals_dropped = s.proposals_dropped.saturating_add(1);
 }
 
 #[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
@@ -260,148 +435,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
-        // Any proposal consumed: the step's effect for the pacer.
-        let mut worked = false;
-
-        // Untagged proposals (in[0]) — payload is the bare body.
-        for _ in 0..16 {
-            // Writability gate BEFORE consume — see outputs_writable.
-            if !outputs_writable(sys, &s.out_untagged, s.num_partitions) {
-                break;
-            }
-            let Some((msg_type, plen)) =
-                wire_channels::next_msg(sys, s.in_proposals, &mut s.msg_buf)
-            else {
-                break;
-            };
-            worked = true;
-            let plen = plen as usize;
-
-            // Keyed: [shard_id:u32 LE][body]. Unkeyed: [body].
-            // Both forward as a plain MSG_CLIENT_PROPOSAL, so consensus
-            // sees one shape.
-            let (partition_id, fwd_off) = match msg_type {
-                wire::MSG_CLIENT_PROPOSAL_KEYED => {
-                    let Some((shard_id, off)) = wire::decode_keyed_proposal(&s.msg_buf[..plen])
-                    else {
-                        continue;
-                    };
-                    if plen == off {
-                        continue;
-                    }
-                    s.proposals_routed_keyed = s.proposals_routed_keyed.wrapping_add(1);
-                    (shard_to_partition(s, shard_id), off)
-                }
-                wire::MSG_CLIENT_PROPOSAL => {
-                    if plen == 0 {
-                        continue;
-                    }
-                    s.proposals_body_hashed = s.proposals_body_hashed.wrapping_add(1);
-                    let shard = wire::shard_for_key(wire::fnv1a_64(&s.msg_buf[..plen]));
-                    (shard_to_partition(s, shard), 0)
-                }
-                _ => continue,
-            };
-
-            let chan = pick_chan(&s.out_untagged, partition_id);
-            if chan < 0 {
-                s.proposals_dropped = s.proposals_dropped.wrapping_add(1);
-                continue;
-            }
-            let wrote = wire_channels::channel_write_partitioned(
-                sys,
-                chan,
-                partition_id,
-                wire::MSG_CLIENT_PROPOSAL,
-                &s.msg_buf[fwd_off..plen],
-            );
-            if wrote <= 0 {
-                // The pre-consume gate polled writable, but poll(OUT)
-                // only promises ">=1 byte free" and the atomic write
-                // refused. Residual, counted — never silent.
-                s.proposals_dropped = s.proposals_dropped.wrapping_add(1);
-                continue;
-            }
-            s.proposals_routed_untagged = s.proposals_routed_untagged.wrapping_add(1);
-        }
-
-        // Tagged proposals (in[1]) — payload is `[correlation_id:u64 LE][body]`.
-        // Hash the body (excluding the correlation prefix) so two
-        // clients tagging the same body land on the same partition,
-        // and the partition assignment is independent of the
-        // correlation_id allocation policy.
-        if s.in_proposals_tagged >= 0 {
-            for _ in 0..16 {
-                // Writability gate BEFORE consume — see outputs_writable.
-                if !outputs_writable(sys, &s.out_tagged, s.num_partitions) {
-                    break;
-                }
-                let Some((msg_type, plen)) =
-                    wire_channels::next_msg(sys, s.in_proposals_tagged, &mut s.msg_buf)
-                else {
-                    break;
-                };
-                worked = true;
-                let plen = plen as usize;
-
-                // Keyed: [shard_id:u32][correlation_id:u64][body].
-                // Unkeyed: [correlation_id:u64][body]. Both forward as a
-                // plain MSG_CLIENT_PROPOSAL whose payload still starts
-                // with the correlation_id, which consensus strips on
-                // the way into its batch.
-                let (partition_id, fwd_off) = match msg_type {
-                    wire::MSG_CLIENT_PROPOSAL_KEYED => {
-                        let Some((shard_id, off)) = wire::decode_keyed_proposal(&s.msg_buf[..plen])
-                        else {
-                            continue;
-                        };
-                        if plen < off + wire::TAGGED_PROPOSAL_HDR {
-                            continue;
-                        }
-                        s.proposals_routed_keyed = s.proposals_routed_keyed.wrapping_add(1);
-                        (shard_to_partition(s, shard_id), off)
-                    }
-                    wire::MSG_CLIENT_PROPOSAL => {
-                        if plen < wire::TAGGED_PROPOSAL_HDR {
-                            continue;
-                        }
-                        s.proposals_body_hashed = s.proposals_body_hashed.wrapping_add(1);
-                        let shard = wire::shard_for_key(wire::fnv1a_64(
-                            &s.msg_buf[wire::TAGGED_PROPOSAL_HDR..plen],
-                        ));
-                        (shard_to_partition(s, shard), 0)
-                    }
-                    _ => continue,
-                };
-
-                let chan = pick_chan(&s.out_tagged, partition_id);
-                if chan < 0 {
-                    s.proposals_dropped = s.proposals_dropped.wrapping_add(1);
-                    continue;
-                }
-                // Forward the tagged payload as-is (correlation_id +
-                // body), wrapped in the partitioned envelope. The
-                // recipient (consensus.proposals_partitioned_tagged)
-                // strips the correlation prefix on the way into its
-                // batch.
-                let wrote = wire_channels::channel_write_partitioned(
-                    sys,
-                    chan,
-                    partition_id,
-                    wire::MSG_CLIENT_PROPOSAL,
-                    &s.msg_buf[fwd_off..plen],
-                );
-                if wrote <= 0 {
-                    // Residual: gate polled writable but the atomic
-                    // write refused (poll(OUT) = ">=1 byte free").
-                    s.proposals_dropped = s.proposals_dropped.wrapping_add(1);
-                    continue;
-                }
-                s.proposals_routed_tagged = s.proposals_routed_tagged.wrapping_add(1);
-            }
-        }
-
-        if worked {
+        let untagged = forward(s, sys, false);
+        let tagged = forward(s, sys, true);
+        // Any proposal taken: the step's effect for the pacer.
+        if untagged || tagged {
             dev_report_step_effect(sys, step_effect::WORK_DONE);
         }
         StepReturn::Continue

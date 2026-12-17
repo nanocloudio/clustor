@@ -188,7 +188,31 @@ struct ModuleState {
     ring: ring_metrics::RingClock,
 }
 
-fluxor_rt::module_facts! { state: ModuleState }
+#[cfg(feature = "http")]
+fluxor_rt::module_facts! {
+    state: ModuleState,
+    records: [
+        out 0 RESPONSES_MAX_RECORD = wire::ENVELOPE_HDR + admin::ANSWER_LEN,
+        out 3 RAFT_COMMANDS_MAX_RECORD = wire::PARTITIONED_HDR + admin::ENV_BUF,
+        out 4 RAFT_PROPOSAL_MAX_RECORD = wire::ENVELOPE_HDR + admin::CMD_MAX - 1,
+        out 7 PROPOSAL_MAX_RECORD = wire::ENVELOPE_HDR + http::CORR_ID_LEN + http::MAX_EXT_BODY,
+        out 8 AUTHORIZED_MAX_RECORD = wire::ENVELOPE_HDR + admin::ENV_BUF,
+        out 9 RESPONSE_OUT_MAX_RECORD = abi::contracts::exchange::RECORD_MAX,
+        out 11 ADMIN_ANSWERS_MAX_RECORD = wire::ENVELOPE_HDR + admin::ANSWER_LEN,
+    ],
+}
+// The headless build has no `proposal` or `response_out` port.
+#[cfg(not(feature = "http"))]
+fluxor_rt::module_facts! {
+    state: ModuleState,
+    records: [
+        out 0 RESPONSES_MAX_RECORD = wire::ENVELOPE_HDR + admin::ANSWER_LEN,
+        out 3 RAFT_COMMANDS_MAX_RECORD = wire::PARTITIONED_HDR + admin::ENV_BUF,
+        out 4 RAFT_PROPOSAL_MAX_RECORD = wire::ENVELOPE_HDR + admin::CMD_MAX - 1,
+        out 8 AUTHORIZED_MAX_RECORD = wire::ENVELOPE_HDR + admin::ENV_BUF,
+        out 11 ADMIN_ANSWERS_MAX_RECORD = wire::ENVELOPE_HDR + admin::ANSWER_LEN,
+    ],
+}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block

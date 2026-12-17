@@ -468,7 +468,8 @@ pub(super) unsafe fn flush_proposal_batch(s: &mut Raft, sys: &SyscallTable) {
     wire::encode_term_index(&mut wal_buf, s.current_term, new_index);
     wal_buf[16..16 + batch_len].copy_from_slice(&s.proposal_batch[..batch_len]);
 
-    let written = if deliver_quorum_config(s, sys) {
+    let configured = deliver_quorum_config(s, sys);
+    let written = if configured {
         wire_channels::channel_write_partitioned(
             sys,
             s.out_log,
@@ -483,7 +484,12 @@ pub(super) unsafe fn flush_proposal_batch(s: &mut Raft, sys: &SyscallTable) {
         if !s.flush_deferred {
             s.flush_deferred = true;
             s.flushes_deferred = s.flushes_deferred.saturating_add(1);
-            dev_log(sys, 3, b"[raft] wal full".as_ptr(), 15);
+            // Neither is a full disk: that is `[raft] disk full`.
+            if configured {
+                dev_log(sys, 3, b"[raft] append waits".as_ptr(), 19);
+            } else {
+                dev_log(sys, 3, b"[raft] append waits cfg".as_ptr(), 23);
+            }
         }
         return;
     }
