@@ -5,8 +5,14 @@ use super::*;
 
 /// Whether replica `id`'s log is close enough to the leader's tip to take
 /// a voter's or a leader's part (`catchup_lag_max`).
+///
+/// One this leadership has had no match from is not, however short the log
+/// is: it may not be running. Made a voter, it would cost the leader its
+/// quorum, and with an empty log it belongs to no cluster epoch and answers
+/// no candidate of a later one, so no leader could follow.
 pub(super) fn caught_up(s: &Raft, id: u8) -> bool {
-    s.last_log_index.saturating_sub(s.peer_match[id as usize]) <= s.catchup_lag_max
+    let matched = s.peer_match[id as usize];
+    matched > 0 && s.last_log_index.saturating_sub(matched) <= s.catchup_lag_max
 }
 
 /// Offer `MSG_MEMBERSHIP_STATE` when it differs from the last one written.

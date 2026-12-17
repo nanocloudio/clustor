@@ -67,9 +67,20 @@ target has its whole log, then send it `MSG_TIMEOUT_NOW`. The target starts
 a real election at once: a pre-vote would be refused by every replica that
 still hears the leader. The leader leads until the target's term deposes
 it, and takes writes again if that has not happened within one election
-timeout. There is no lease mechanism and no RTT-adaptive timeout: leadership changes are
-driven entirely by election timeouts, higher terms, and explicit
-transfer.
+timeout.
+
+A leader no quorum has answered for one election timeout leaves office
+(`[raft] quorum lost`, counter `raft_quorum_losses`). It is judged by the
+rule that elected it: both sets of a joint configuration, enough sites,
+learners not counted. Any answer to an AppendEntries counts, a refusal or
+`busy` included, so a leader with slow followers stays. The term, the vote
+and the log are kept. What it had appended may still commit under the next
+leader, so nothing is said about it; a batch not yet appended is refused
+`NOT_LEADER`. A leader that was itself paused starts its count again.
+
+There is no lease mechanism and no RTT-adaptive timeout: leadership changes
+are driven entirely by election timeouts, higher terms, a lost quorum, and
+explicit transfer.
 
 ---
 
@@ -82,6 +93,27 @@ backpressure gates hold proposal intake: the log may not run more than
 not more than 256 entries ahead of the node's own durable index
 (`MAX_WAL_UNACKED`). When either gate closes, proposals queue upstream
 in their channels and the admission throttle backpressures.
+
+**A partition that takes nothing.** Groups hosted by one instance share its
+proposal channels, so one that has stopped taking proposals is in the way of
+the others. It may hold the head of a channel for two election timeouts
+(`STALL_TIMEOUTS`), which an ordinary election is well inside. After that
+its tagged proposals are refused as they arrive, `NOT_LEADER` with no leader
+known and `THROTTLED` otherwise, until it takes one again (counter
+`raft_proposals_stalled`). None of them was appended or forwarded. The log
+says `[raft] proposals stalled p=<partition> tagged=<0|1>` once per stall.
+An instance that hosts one partition does the same, so the router in front
+of it is not held either.
+
+Untagged proposals have no answer to give, so past the same limit they are
+dropped and counted (`raft_proposals_dropped_stalled`, and
+`untagged_dropped=` on `[raft] eng`): those already waiting, and those that
+arrive until the partition takes proposals again. The limit runs from the
+first one that waits, and covers every reason a replica takes none: no
+leader, a leader that cannot commit, a full disk, a log still replaying, or a
+follower that does not relay (`forward_proposals` off). A partition that
+takes any proposal at all within the limit is busy, not stalled, and drops
+none.
 
 The replicator ships one entry per AppendEntries RPC, each carrying
 `(prev_log_index, prev_log_term)` for log matching. Followers apply
@@ -364,7 +396,10 @@ strict fallback), `TOO_LARGE` — all never appended — and
 `FWD_DEADLINE_MS` (4 s). At most `FWD_WINDOW` (16) writes are in flight
 per follower and group; the rest wait on their channel. Untagged
 (fire-and-forget) proposals are relayed only with consensus's
-`forward_proposals` param on.
+`forward_proposals` param on; a follower without it drops them past the stall
+limit, unless it wins office first. A relay lost on the way, or that the
+leader could not append, is counted on the node that lost it
+(`raft_forwards_dropped`).
 
 **Permits.** The admission module's proof cache classifies
 control-plane proof age into Fresh / Cached / Stale / Expired

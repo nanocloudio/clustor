@@ -155,6 +155,11 @@ impl PeerState {
     }
 }
 
+/// Take the peers that answered this term's leader since the last call.
+pub fn take_answered(s: &mut Repl) -> NodeSet {
+    core::mem::replace(&mut s.answered_out, NodeSet::empty())
+}
+
 /// How far behind a non-voting peer is allowed to be before it
 /// auto-promotes to voting. Aggressive (small) values let the joint
 /// transition complete quickly; large values bias toward "the new
@@ -302,6 +307,9 @@ pub struct Repl {
     /// Drained by the dispatch table into `raft::on_peer_term` so a
     /// deposed leader steps down.
     pub term_hint_out: Option<Term>,
+    /// Peers that answered an AppendEntries of the current term since the
+    /// dispatch table last took this (`raft::on_answered`).
+    answered_out: NodeSet,
     /// Most recent peer that requested a snapshot install — the
     /// forward target for snapshot chunks (broadcast only when unknown).
     snapshot_target: Option<u8>,
@@ -410,6 +418,7 @@ pub fn init(s: &mut Repl) {
     s.commit_hint = 0;
     s.log_tip = 0;
     s.term_hint_out = None;
+    s.answered_out = NodeSet::empty();
     s.snapshot_target = None;
     s.fwd_held = false;
     s.import_held = false;
@@ -809,6 +818,11 @@ unsafe fn process_acks(s: &mut Repl, sys: &SyscallTable) {
                 // node led with then.
                 if term < s.current_term {
                     continue;
+                }
+                // Ack, nack and busy alike: the peer is there, and takes
+                // this node for its leader.
+                if (replica as usize) < MAX_NODES {
+                    s.answered_out.insert(replica);
                 }
 
                 // Forward the follower's `local_wal_durable_index` to

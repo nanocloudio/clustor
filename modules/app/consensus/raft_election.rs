@@ -324,6 +324,11 @@ pub(super) unsafe fn become_follower(s: &mut Raft, sys: &SyscallTable, term: Ter
 /// adoption into its single grant-gated persist).
 pub(super) fn become_follower_mem(s: &mut Raft, term: Term) {
     let count = s.proposal_batch_count as usize;
+    // Nobody is known to lead a term until its leader is heard, and this
+    // node no longer does.
+    if term > s.current_term || s.leader_id == s.self_id as i8 {
+        s.leader_id = REPLICA_NONE;
+    }
     s.current_term = term;
     s.role = ROLE_FOLLOWER;
     s.voted_for = REPLICA_NONE;
@@ -355,6 +360,59 @@ pub(super) fn step_down_same_term(s: &mut Raft) {
     s.voted_for = voted;
 }
 
+/// Whether this leader has gone an election timeout without answers from a
+/// quorum. Judged by the rule that elected it (`set_majority`): both
+/// configurations during a joint change, enough sites, learners not
+/// counted. A group of one always has its quorum.
+///
+/// Answers add up until they make a quorum, and the time starts again
+/// there. Any answer counts, a refusal or `busy` included.
+pub(super) fn quorum_lost(s: &mut Raft, now: u64) -> bool {
+    let timeout = s.election_timeout_ms as u64;
+    let paused = now.saturating_sub(s.quorum_check_ms) >= timeout / 2;
+    s.quorum_check_ms = now;
+    let mut answered = s.answered;
+    answered.insert(s.self_id);
+    // After a pause of this node's own, answers may be waiting unread.
+    if paused
+        || set_majority(
+            answered,
+            s.current_voters,
+            s.joint_voters,
+            s.joint_active,
+            s.sites,
+        )
+    {
+        s.answered.clear();
+        s.quorum_ms = now;
+        return false;
+    }
+    now.saturating_sub(s.quorum_ms) >= timeout
+}
+
+/// Give up office in the current term, for want of a quorum. The vote and
+/// the log are kept: what was appended may still commit, under whoever
+/// leads next, so nothing is answered for it. Only a batch not yet
+/// appended is refused.
+///
+/// # Safety
+///
+/// Caller must hold an exclusive `&mut Raft` and supply a valid
+/// `&SyscallTable` per the module ABI.
+pub(super) unsafe fn leave_office(s: &mut Raft, sys: &SyscallTable, now: u64) {
+    step_down_same_term(s);
+    reset_election_deadline(s, now);
+    s.quorum_losses = s.quorum_losses.saturating_add(1);
+    log_p(
+        sys,
+        2,
+        b"[raft] quorum lost p=",
+        s.partition_id,
+        (b" t=", s.current_term.min(u32::MAX as u64) as u32),
+        (b" last=", s.last_log_index.min(u32::MAX as u64) as u32),
+    );
+}
+
 /// # Safety
 ///
 /// Caller must hold an exclusive `&mut Raft` (or shared
@@ -380,6 +438,10 @@ pub(super) unsafe fn become_leader(s: &mut Raft, sys: &SyscallTable, now: u64) {
     s.votes_rejected.clear();
     s.pre_vote_active = false;
     s.last_heartbeat_ms = now;
+    s.no_leader_since_ms = 0;
+    s.answered.clear();
+    s.quorum_ms = now;
+    s.quorum_check_ms = now;
     let count = s.proposal_batch_count as usize;
     s.proposal_batch_len = 0;
     s.proposal_batch_count = 0;

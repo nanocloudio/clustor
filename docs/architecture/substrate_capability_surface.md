@@ -56,7 +56,9 @@ keep-alives, anything whose protocol-level ACK is not gated on
 durability.
 **Substrate guarantees.** If accepted, the body reaches every
 node's committed-entry stream in commit order. No durability ack
-to the proposer (it didn't ask for one).
+to the proposer (it didn't ask for one). At most once: a body for a
+partition that has stopped taking proposals is dropped and counted. Use
+`proposals_tagged` if the loss matters.
 
 ### 2. `proposals_tagged` (tagged)
 
@@ -75,8 +77,8 @@ wal_index)` tuple the echo carries.
 
 **Direction.** Substrate → consumer.
 **Shape.** `MSG_PROPOSAL_ASSIGNED`,
-`[correlation_id:u64 LE][partition_id:u16 LE][wal_index:u64 LE]`
-— `PROPOSAL_ASSIGNED_LEN = 18` bytes.
+`[correlation_id:u64 LE][partition_id:u16 LE][wal_index:u64 LE][term:u64 LE]`
+— `PROPOSAL_ASSIGNED_LEN = 26` bytes.
 **Used by.** Consumer-side correlation tables binding
 `correlation_id` → consumer-private metadata (session slot, packet
 id, op type) before durability lands.

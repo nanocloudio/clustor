@@ -162,8 +162,8 @@ fluxor_rt::define_params! {
     // misroute.
     // Relay UNTAGGED (fire-and-forget: MQTT QoS 0, Kafka acks=0) client
     // proposals from a follower to the leader. Default off: off, one
-    // landing on a non-leader is never drained and stalls in its
-    // channel. Response-owed (tagged) proposals do not depend on this:
+    // landing on a non-leader waits out the stall limit, unless the node
+    // wins office first, and is dropped. Response-owed (tagged) proposals do not depend on this:
     // a follower always forwards them to the leader of its term and
     // answers each one — the assignment, or `MSG_PROPOSAL_REFUSED`.
     // Applies to every slot: with K>1 each group elects its own leader,
@@ -334,6 +334,11 @@ struct PrgSlot {
     voter_count: u8,
     partition_id: u16,
 
+    /// How long untagged proposals have waited on this group
+    /// (`drop_stalled_untagged`), and how long it has held the tagged
+    /// proposal channel (`demux_partitioned`).
+    holds: [slot_route::HoldClock; 2],
+
     raft: raft::Raft,
     repl: replicator::Repl,
     commit: commit::Commit,
@@ -477,7 +482,7 @@ struct ModuleState {
     rpc_dropped_full: u32,
     /// Frames taken off the shared rpc channel since the last accounting
     /// line, and when that line last went out. `[raft] eng rpc=N
-    /// dropped=N misrouted=N … fwd_dropped=N` once a second, so a link that goes quiet
+    /// dropped=N misrouted=N …` once a second, so a link that goes quiet
     /// shows up at the engine's door, not only as a follower timeout.
     rpc_demuxed: u32,
     /// Proposal frames (partitioned, tagged, forwarded) routed to a slot
@@ -488,6 +493,9 @@ struct ModuleState {
     /// it.
     prop_demuxed: u32,
     prop_held: u32,
+    /// How long untagged proposals have waited on the port that names no
+    /// partition, whose frames any hosted group may take.
+    direct_hold: slot_route::HoldClock,
     last_engine_log_ms: u64,
 
     /// Groups brought up at runtime by `MSG_SLOT_ACTIVATE`.
@@ -593,6 +601,7 @@ pub unsafe extern "C" fn module_new(
         s.rpc_demuxed = 0;
         s.prop_demuxed = 0;
         s.prop_held = 0;
+        s.direct_hold = slot_route::HoldClock::default();
         s.last_engine_log_ms = 0;
         s.slots[0].self_id = 0;
         s.slots[0].voter_count = 1;
@@ -1026,6 +1035,17 @@ fn inbox_for(
     }
 }
 
+/// A shared partitioned channel and where its frames go.
+#[derive(Clone, Copy)]
+struct Intake {
+    chan: i32,
+    /// Names the channel (0 rpc, 1 proposals, 2 tagged proposals, …) for its
+    /// counters, its hold clock and the forward inbox.
+    idx: usize,
+    on_full: OnFull,
+    inbox: fn(&mut PrgSlot) -> &mut inbox::Inbox,
+}
+
 /// Route one shared partitioned channel's frames into the owning slots'
 /// inboxes.
 ///
@@ -1033,8 +1053,11 @@ fn inbox_for(
 /// placed, dropped or found to have no owner. A frame whose owner is full
 /// on a `Hold` channel stays at the channel head, so the producer feels
 /// backpressure in delivery order and no frame is held off-channel.
-/// `chan_idx` names the channel (0 rpc, 1 proposals, 2 tagged proposals,
-/// …) for its counters and the forward inbox.
+///
+/// Every group on the channel waits behind that frame, so a group may hold
+/// one only so long (`slot_route::HoldClock`): past it a tagged proposal is
+/// refused, an untagged one is dropped and counted, and the channel moves
+/// on. The stall is logged, naming the group.
 ///
 /// # Safety
 ///
@@ -1042,12 +1065,16 @@ fn inbox_for(
 unsafe fn demux_partitioned(
     s: &mut ModuleState,
     sys: &SyscallTable,
-    chan: i32,
-    chan_idx: usize,
+    from: Intake,
     budget: usize,
-    on_full: OnFull,
-    which: fn(&mut PrgSlot) -> &mut inbox::Inbox,
+    now: u64,
 ) {
+    let Intake {
+        chan,
+        idx: chan_idx,
+        on_full,
+        inbox: which,
+    } = from;
     if chan < 0 {
         return;
     }
@@ -1085,6 +1112,11 @@ unsafe fn demux_partitioned(
             if placed {
                 wire_channels::discard_partitioned(sys, chan, plen);
                 count_demuxed(s, chan_idx);
+                // An untagged proposal in the inbox still waits on the
+                // group, so its clock is not this one's to reset.
+                if chan_idx == 2 {
+                    s.slots[slot].holds[TAGGED_HOLD].placed();
+                }
                 continue;
             }
             // Room, but the arena is exhausted: treat it as full.
@@ -1120,15 +1152,107 @@ unsafe fn demux_partitioned(
                     dev_log(sys, 2, line.as_ptr(), pos);
                 }
             }
-            Disposition::Hold(_) | Disposition::Place(_) => {
+            Disposition::Hold(slot) | Disposition::Place(slot) => {
                 // The owner (or its arena) is backed up: the frame stays
                 // at the channel head and the channel waits for it.
-                if chan_idx == 1 || chan_idx == 2 {
-                    s.prop_held = s.prop_held.wrapping_add(1);
+                let Some(at) = proposal_hold(chan_idx, msg_type) else {
+                    break;
+                };
+                s.prop_held = s.prop_held.wrapping_add(1);
+                let (buf, sl) = (&s.msg_buf, &mut s.slots[slot]);
+                if !stalled(sys, &mut sl.holds[at], now, &sl.raft, at == TAGGED_HOLD) {
+                    break;
                 }
-                break;
+                if at == UNTAGGED_HOLD {
+                    raft::count_stalled_drop(&mut sl.raft);
+                } else if !raft::refuse_stalled(&mut sl.raft, sys, msg_type, &buf[..len]) {
+                    break;
+                }
+                wire_channels::discard_partitioned(sys, chan, plen);
+                count_demuxed(s, chan_idx);
             }
         }
+    }
+}
+
+/// `PrgSlot::holds` of untagged proposals.
+const UNTAGGED_HOLD: usize = 0;
+/// `PrgSlot::holds` of the tagged proposal channel.
+const TAGGED_HOLD: usize = 1;
+
+/// Which of its slot's `holds` a frame at a channel head runs, for the
+/// proposals that may wait there only so long. A tagged proposal a follower
+/// relayed runs none: its origin holds it to a deadline and answers it.
+fn proposal_hold(chan_idx: usize, msg_type: u8) -> Option<usize> {
+    match (chan_idx, msg_type) {
+        (1, _) | (0, wire::MSG_PROPOSAL_FORWARD) => Some(UNTAGGED_HOLD),
+        (2, _) => Some(TAGGED_HOLD),
+        _ => None,
+    }
+}
+
+/// Proposals wait on `group`, and have since `clock` was last reset. True
+/// once that is a stall and not backpressure; the first time, it is logged.
+///
+/// # Safety
+///
+/// Caller must supply a valid `&SyscallTable` per the module ABI.
+unsafe fn stalled(
+    sys: &SyscallTable,
+    clock: &mut slot_route::HoldClock,
+    now: u64,
+    group: &raft::Raft,
+    tagged: bool,
+) -> bool {
+    let limit = slot_route::STALL_TIMEOUTS * raft::election_timeout_ms(group);
+    if !clock.held(now, limit) {
+        return false;
+    }
+    if clock.first_report() {
+        let mut line = [0u8; 64];
+        let tag = b"[raft] proposals stalled p=";
+        let mut pos = log_fmt::log_field(&mut line, 0, tag, u32::from(group.partition_id));
+        pos = log_fmt::log_field(&mut line, pos, b" tagged=", u32::from(tagged));
+        dev_log(sys, 2, line.as_ptr(), pos);
+    }
+    true
+}
+
+/// Drop and count the untagged proposals held by a group that has stopped
+/// taking any.
+///
+/// They have no answer, so nobody learns of a wait, and those of other
+/// groups queue behind them on the shared channel. The clock starts when
+/// one waits and is reset when the group takes proposals, so a group that is
+/// only busy, or between leaders, loses none; once it has run out, what
+/// arrives is dropped at once, until the group takes proposals again. Runs
+/// after every group has stepped, so what still waits was not wanted.
+///
+/// # Safety
+///
+/// Caller must supply a valid `&SyscallTable` per the module ABI.
+unsafe fn drop_stalled_untagged(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
+    let direct_waits = wire_channels::readable(sys, s.slots[0].raft.in_proposals);
+    let direct = direct_waits || s.direct_hold.running();
+    let mut any_takes = false;
+    for sl in &mut s.slots[..s.active_slots as usize] {
+        let clock = &mut sl.holds[UNTAGGED_HOLD];
+        if !direct && !clock.running() && !raft::holds_untagged(&sl.raft) {
+            continue;
+        }
+        if raft::takes_untagged(&mut sl.raft, sys) {
+            clock.placed();
+            any_takes = true;
+        } else if raft::holds_untagged(&sl.raft) && stalled(sys, clock, now, &sl.raft, false) {
+            raft::drop_held_untagged(&mut sl.raft, sys);
+        }
+    }
+    // The port that names no partition: only a frame no group takes waits.
+    let first = &mut s.slots[0].raft;
+    if any_takes {
+        s.direct_hold.placed();
+    } else if direct_waits && stalled(sys, &mut s.direct_hold, now, first, false) {
+        raft::drop_direct_untagged(first, sys);
     }
 }
 
@@ -1208,7 +1332,7 @@ unsafe fn route_durability_proofs(s: &mut ModuleState, sys: &SyscallTable) {
 /// # Safety
 ///
 /// Caller must supply a valid `&SyscallTable` per the module ABI.
-unsafe fn intake_demux(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn intake_demux(s: &mut ModuleState, sys: &SyscallTable, now: u64) {
     // Intake budgets scale with the number of hosted groups.
     //
     // These were per-ENGINE constants sized when an engine hosted one
@@ -1228,42 +1352,78 @@ unsafe fn intake_demux(s: &mut ModuleState, sys: &SyscallTable) {
     let per = |base: usize| (base * k).min(base * 16);
 
     let rpc = s.slots[0].raft.in_rpc;
-    demux_partitioned(s, sys, rpc, 0, per(8), OnFull::Drop, |sl| {
-        &mut sl.raft.inbox_rpc
-    });
+    let from = Intake {
+        chan: rpc,
+        idx: 0,
+        on_full: OnFull::Drop,
+        inbox: |sl| &mut sl.raft.inbox_rpc,
+    };
+    demux_partitioned(s, sys, from, per(8), now);
     let pp = s.slots[0].raft.in_proposals_partitioned;
-    demux_partitioned(s, sys, pp, 1, per(16), OnFull::Hold, |sl| {
-        &mut sl.raft.inbox_prop_p
-    });
+    let from = Intake {
+        chan: pp,
+        idx: 1,
+        on_full: OnFull::Hold,
+        inbox: |sl| &mut sl.raft.inbox_prop_p,
+    };
+    demux_partitioned(s, sys, from, per(16), now);
     let ppt = s.slots[0].raft.in_proposals_partitioned_tagged;
-    demux_partitioned(s, sys, ppt, 2, per(16), OnFull::Hold, |sl| {
-        &mut sl.raft.inbox_prop_pt
-    });
+    let from = Intake {
+        chan: ppt,
+        idx: 2,
+        on_full: OnFull::Hold,
+        inbox: |sl| &mut sl.raft.inbox_prop_pt,
+    };
+    demux_partitioned(s, sys, from, per(16), now);
     let fl = s.slots[0].raft.in_wal_flushed;
-    demux_partitioned(s, sys, fl, 3, per(16), OnFull::Hold, |sl| {
-        &mut sl.raft.inbox_flushed
-    });
+    let from = Intake {
+        chan: fl,
+        idx: 3,
+        on_full: OnFull::Hold,
+        inbox: |sl| &mut sl.raft.inbox_flushed,
+    };
+    demux_partitioned(s, sys, from, per(16), now);
     let rp = s.slots[0].raft.in_wal_replay_complete;
-    demux_partitioned(s, sys, rp, 4, per(4), OnFull::Hold, |sl| {
-        &mut sl.raft.inbox_replay
-    });
+    let from = Intake {
+        chan: rp,
+        idx: 4,
+        on_full: OnFull::Hold,
+        inbox: |sl| &mut sl.raft.inbox_replay,
+    };
+    demux_partitioned(s, sys, from, per(4), now);
     let sn = s.slots[0].raft.in_snapshot_installed;
-    demux_partitioned(s, sys, sn, 5, per(4), OnFull::Hold, |sl| {
-        &mut sl.raft.inbox_snap
-    });
+    let from = Intake {
+        chan: sn,
+        idx: 5,
+        on_full: OnFull::Hold,
+        inbox: |sl| &mut sl.raft.inbox_snap,
+    };
+    demux_partitioned(s, sys, from, per(4), now);
     let ack = s.slots[0].repl.in_ack;
-    demux_partitioned(s, sys, ack, 6, per(8), OnFull::Drop, |sl| {
-        &mut sl.repl.inbox_ack
-    });
+    let from = Intake {
+        chan: ack,
+        idx: 6,
+        on_full: OnFull::Drop,
+        inbox: |sl| &mut sl.repl.inbox_ack,
+    };
+    demux_partitioned(s, sys, from, per(8), now);
     // Held, not dropped: a gap in an install's stream costs all of it.
     let srx = s.slots[0].repl.in_snapshot_rx;
-    demux_partitioned(s, sys, srx, 8, per(4), OnFull::Hold, |sl| {
-        &mut sl.repl.inbox_snap_rx
-    });
+    let from = Intake {
+        chan: srx,
+        idx: 8,
+        on_full: OnFull::Hold,
+        inbox: |sl| &mut sl.repl.inbox_snap_rx,
+    };
+    demux_partitioned(s, sys, from, per(4), now);
     let adm = s.slots[0].raft.in_admin;
-    demux_partitioned(s, sys, adm, 7, per(4), OnFull::Hold, |sl| {
-        &mut sl.raft.inbox_admin
-    });
+    let from = Intake {
+        chan: adm,
+        idx: 7,
+        on_full: OnFull::Hold,
+        inbox: |sl| &mut sl.raft.inbox_admin,
+    };
+    demux_partitioned(s, sys, from, per(4), now);
 
     route_durability_proofs(s, sys);
 }
@@ -1391,10 +1551,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         //     K groups can share a channel without one consuming
         //     another's frames. Runs before every component step so a
         //     frame that arrived this tick is drainable this tick.
-        intake_demux(s, sys);
+        intake_demux(s, sys, now);
         if now.wrapping_sub(s.last_engine_log_ms) >= 1000 {
             s.last_engine_log_ms = now;
-            let mut line = [0u8; 128];
+            let mut line = [0u8; 160];
             let mut pos = log_fmt::log_field(&mut line, 0, b"[raft] eng rpc=", s.rpc_demuxed);
             pos = log_fmt::log_field(&mut line, pos, b" dropped=", s.rpc_dropped_full);
             pos = log_fmt::log_field(&mut line, pos, b" misrouted=", s.frames_misrouted);
@@ -1405,6 +1565,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 .iter()
                 .fold(0u32, |n, slot| n.saturating_add(slot.raft.forwards_dropped));
             pos = log_fmt::log_field(&mut line, pos, b" fwd_dropped=", fwd);
+            // Untagged proposals dropped because their group had stalled.
+            let untagged = s.slots[..s.active_slots as usize]
+                .iter()
+                .fold(0u32, |n, slot| {
+                    n.saturating_add(slot.raft.proposals_dropped_stalled)
+                });
+            pos = log_fmt::log_field(&mut line, pos, b" untagged_dropped=", untagged);
             dev_log(sys, 3, line.as_ptr(), pos);
             s.rpc_demuxed = 0;
             s.prop_demuxed = 0;
@@ -1598,6 +1765,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // 3. replicator — drains raft's E1 AE outbox.
             let t0 = if timed { dev_micros(sys) } else { 0 };
             replicator::step(&mut s.slots[i].repl, &mut s.slots[i].raft.outbox_ae, sys);
+            let answered = replicator::take_answered(&mut s.slots[i].repl);
+            raft::on_answered(&mut s.slots[i].raft, answered);
             if timed {
                 s.comp_step[1].record(dev_micros(sys).wrapping_sub(t0));
             }
@@ -1730,6 +1899,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // scheduler forgives the one-shot overrun instead of letting it
             // delay the heartbeat that keeps this leader elected.
         }
+
+        drop_stalled_untagged(s, sys, now);
 
         if now.wrapping_sub(s.last_lag_ms) >= lag_shape::LAG_SIGNAL_PERIOD_MS {
             s.last_lag_ms = now;

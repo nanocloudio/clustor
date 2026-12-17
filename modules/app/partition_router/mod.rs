@@ -40,7 +40,11 @@
 //! ## No proposal is lost here
 //!
 //! One that its output has no room for stays at the head of its input, and
-//! those behind it wait ([`forward`]). A tagged one whose partition has no
+//! those behind it wait ([`forward`]). The wait has no limit here because it
+//! has one where it arises: `consensus` empties its proposal channels past a
+//! partition that has stopped taking any, refusing what is tagged and
+//! dropping what is not, so an output is full only for as long as that
+//! takes. A tagged one whose partition has no
 //! output at all is answered on `refused` (`NOT_LEADER`, no leader known),
 //! which goes where `consensus.proposal_assigned` does. An untagged one has
 //! no answer channel: it is dropped, counted and logged.

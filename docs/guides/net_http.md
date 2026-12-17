@@ -27,10 +27,11 @@ bare metal. One network-module instance serves both anchors:
 accepting local port, and each anchor claims only connections
 accepted on its own listen port.
 
-```
-curl ──tcp──▶ net module ──▶ http (wave) ──request_out──▶ operations.request_in
-curl ◀──tcp── net module ◀── http (wave) ◀──response_in── operations.response_out
-```
+<p align="center">
+  <img src="../diagrams/http-path.svg"
+       alt="A client reaches the network module over TCP. The network module exchanges bytes with the wave http module on net_in and net_out, and http exchanges one record per request and answer with operations, over request_out to request_in and response_out to response_in."
+       width="920">
+</p>
 
 The graph carries four edges (the "HTTP diagnostic surface" group in
 every diag config under `configs/`):

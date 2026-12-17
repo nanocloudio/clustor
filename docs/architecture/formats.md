@@ -74,9 +74,11 @@ Each store directory holds one, written when the store is created. Its
 name never changes and its format id does, so a build that keeps records
 under other names is noticed instead of finding an empty store.
 
-```
-[magic "CLSM"][format:u16 = 1][reserved:6][crc32c:u32]          16 bytes
-```
+<p align="center">
+  <img src="../diagrams/store-marker.svg"
+       alt="The 16-byte store marker: magic CLSM at byte 0, format u16 of 1 at 4, six reserved bytes at 6, crc32c at 12."
+       width="920">
+</p>
 
 The CRC covers bytes 0 to 11. What each state does to boot is in
 [compatibility](compatibility.md#the-store-markers).
@@ -86,9 +88,11 @@ The CRC covers bytes 0 to 11. What each state does to boot is in
 Append-only files, numbered from 1, closed at `segment_bytes` (default
 64 MiB). A segment has no header, trailer or index. It is a run of frames:
 
-```
-[entry_len:u32][crc32c:u32][term:u64][index:u64][body]
-```
+<p align="center">
+  <img src="../diagrams/wal-segment.svg"
+       alt="A segment is a run of frames ended by a zero entry_len, with stale bytes after it. A frame is entry_len u32 at byte 0, crc32c u32 at 4, term u64 at 8, index u64 at 16 and the body at 24."
+       width="920">
+</p>
 
 `entry_len` counts everything after the CRC, 16 to `MAX_ENTRY_LEN` (2,064)
 bytes, so a body is at most `MAX_ENTRY_BODY` (2,048). The CRC covers those
@@ -119,9 +123,11 @@ stops after 16 in a row are missing (`REPLAY_GAP_TOLERANCE`).
 
 Where replay starts looking, since compaction deletes the first segments.
 
-```
-[floor:u32][replay_start:u32]                                    8 bytes
-```
+<p align="center">
+  <img src="../diagrams/segment-floor.svg"
+       alt="The 8-byte segment floor: floor u32 at byte 0, replay_start u32 at 4."
+       width="920">
+</p>
 
 `floor` is the oldest segment compaction kept. `replay_start` is the one
 holding the latest snapshot's index: segments between the two are kept for
@@ -139,13 +145,11 @@ compacted. See [lifecycle](lifecycle.md).
 
 ## Snapshot files
 
-```
-[magic "SNAP":u32 = 0x534E4150][partition:u16][format:u16 = 1]
-[term:u64][last_index:u64][last_term:u64]
-[dek_epoch:u32][body_len:u32][membership:24]                     64 bytes
-[body: body_len bytes]
-[crc32c:u32][end magic:u32 = 0x534E4445]                          8 bytes
-```
+<p align="center">
+  <img src="../diagrams/snapshot-file.svg"
+       alt="A snapshot file: a 64-byte header (magic, partition, format, term, last_index, last_term, dek_epoch, body_len, membership), the body, then crc32c and the end magic."
+       width="920">
+</p>
 
 `term` is the term the snapshot was taken in and `last_term` that of its
 last entry. `membership` is the configuration as of that entry, in the layout
@@ -154,17 +158,19 @@ and the body. The file is written in one pass with
 one fsync at its end, so a file without a good trailer was never finished,
 and is not used. A snapshot without application state has an empty body.
 
-The body is the application's. Snapshots cross between nodes as chunks and
-a manifest, which are messages, not files: see [wire](wire.md).
+The body is the application's. Snapshots cross between nodes as
+install frames, which are messages, not files: see
+[concepts](concepts.md#6-snapshot).
 
 ## Snapshot pointer slots
 
 Which snapshot to boot from.
 
-```
-[magic "SPTR":u32 = 0x52545053][format:u16 = 1][pad:u16]
-[generation:u64][index:u64][reserved:u32][crc32c:u32]            32 bytes
-```
+<p align="center">
+  <img src="../diagrams/snapshot-pointer.svg"
+       alt="The 32-byte pointer slot: magic SPTR at byte 0, format u16 of 1 at 4, pad at 6, generation u64 at 8, index u64 at 16, reserved at 24, crc32c at 28."
+       width="920">
+</p>
 
 The CRC covers bytes 0 to 27. Slots are classified as
 [raft's](#raft-metadata-slots) are. A slot another build wrote, two damaged
@@ -175,21 +181,13 @@ and checks out.
 
 ## Raft metadata slots
 
-```
-[magic:u32 = 0x4D544652][format:u16 = 1][pad:u16][generation:u64]
-[current_term:u64][voted_for:i8][pad:3]
-[durable_index:u64][durable_term:u64][membership:24]
-[cluster_epoch:u32][reserved:4][crc32c:u32]                      80 bytes
-```
+<p align="center">
+  <img src="../diagrams/raft-metadata.svg"
+       alt="The 80-byte metadata slot: magic, format, generation, current_term, voted_for, durable_index, durable_term, membership, cluster_epoch and crc32c. Membership expands to voters, joint_voters, learners and frozen, one byte each, then epoch, config_index and config_term."
+       width="920">
+</p>
 
-`membership` is a group's configuration:
-
-```
-[voters:u8][joint_voters:u8][learners:u8][frozen:u8][epoch:u32]
-[config_index:u64][config_term:u64]                              24 bytes
-```
-
-The sets have one bit per replica id, and `joint_voters` is empty outside
+`membership` is a group's configuration. The sets have one bit per replica id, and `joint_voters` is empty outside
 a change. `frozen` is 1 while a `FREEZE` is in force and 0 otherwise; any
 other value is refused. `config_index` and `config_term` name the log entry
 that made the configuration (a membership change, `FREEZE` or `THAW`), so replay passes over the entries up to it. Both are 0 for
@@ -236,12 +234,11 @@ here, are as above.
 
 **WAL frame.** Follows the segment rules above, in place of the plain frame.
 
-```
-[0xA5][reserved:3][frame_len:u32][epoch:u32][incarnation:16]
-[sequence:u64][ct_len:u32]                                       40 bytes
-[ciphertext of term, index, body: ct_len bytes]
-[tag:16][crc32c:u32]                                             20 bytes
-```
+<p align="center">
+  <img src="../diagrams/sealed-wal-frame.svg"
+       alt="A sealed WAL frame: a 40-byte header (0xA5, reserved, frame_len, epoch, incarnation, sequence, ct_len), the ciphertext, then a 16-byte tag and crc32c."
+       width="920">
+</p>
 
 `frame_len` counts from `epoch` to the end. The CRC covers everything
 before it. A failing CRC is a torn frame, as above. A frame whose CRC holds
@@ -251,23 +248,21 @@ stops the node: it is not the result of a crash.
 **Snapshot body.** The file's header and trailer are unchanged. The body is
 a run of chunks, each of at most 4,096 bytes of plaintext:
 
-```
-[magic "FXSC"][epoch:u32][generation:16][chunk:u64][flags:u8]
-[reserved:3][ct_len:u32]                                         40 bytes
-[ciphertext][tag:16]
-```
+<p align="center">
+  <img src="../diagrams/sealed-snapshot-chunk.svg"
+       alt="A sealed snapshot chunk: a 40-byte header (magic FXSC, epoch, generation, chunk, flags, reserved, ct_len), the ciphertext, then a 16-byte tag."
+       width="920">
+</p>
 
 Bit 0 of `flags` marks the last chunk. A body without one is refused.
 
 **Allocator slots.** Which key epoch and nonce ranges have been used.
 
-```
-[magic "CLWS"][reserved:u32][generation:u64][epoch:u32][suite:u16]
-[reserved:u16][reserved_through:u64][cluster:16][partition:u64]
-[replica:u64][oldest_epoch:u32][mark_count:u32]
-[8 x (epoch:u32, first_segment:u32)][reserved:u64][hmac-sha256:32]
-                                                                176 bytes
-```
+<p align="center">
+  <img src="../diagrams/seal-allocator.svg"
+       alt="The 176-byte allocator slot: magic CLWS, generation, epoch, suite, reserved_through, cluster, partition, replica, oldest_epoch, mark_count and eight marks of an epoch and its first segment, then an HMAC-SHA256 at byte 144."
+       width="920">
+</p>
 
 The HMAC covers bytes 0 to 143. Each mark names a key epoch still in use
 and the first segment under it. A slot naming another cluster, partition or

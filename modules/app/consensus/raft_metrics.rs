@@ -201,5 +201,21 @@ pub fn samples(s: &Raft) -> [ring_metrics::Sample; METRICS] {
         // machine is fed from it and the snapshot carries none of its state.
         // Rising means the log only grows: wire the app snapshot ports.
         ring_metrics::counter("raft_trims_refused", i64::from(s.trims_refused)),
+        // Times this node left office because no quorum answered it for an
+        // election timeout. Rising means its links to the other voters fail.
+        ring_metrics::counter("raft_quorum_losses", i64::from(s.quorum_losses)),
+        // Tagged proposals refused because the partition had stopped taking
+        // them and was holding up the channel it shares with others.
+        ring_metrics::counter("raft_proposals_stalled", i64::from(s.proposals_stalled)),
+        // Untagged proposals dropped because the partition had stopped taking
+        // them: no leader, or none that can append. They have no answer, so
+        // this is the record of the loss.
+        ring_metrics::counter(
+            "raft_proposals_dropped_stalled",
+            i64::from(s.proposals_dropped_stalled),
+        ),
+        // Untagged proposals lost between a follower and its leader: the link
+        // refused the relay, or the node it reached could not append it.
+        ring_metrics::counter("raft_forwards_dropped", i64::from(s.forwards_dropped)),
     ]
 }

@@ -577,6 +577,12 @@ path = "tests/rbac_identity.rs"
 name = "gateway_namespaces"
 path = "tests/gateway_namespaces.rs"
 
+# The whole consensus module, two groups on one proposal channel: the one
+# that cannot commit does not hold up the other.
+[[test]]
+name = "consensus_stall"
+path = "tests/consensus_stall.rs"
+
 # The whole partition_router module against a mock kernel whose channels
 # have a stated capacity: no proposal is lost between input and output.
 [[test]]

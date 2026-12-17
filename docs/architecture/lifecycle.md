@@ -141,7 +141,8 @@ slot. The persist gates the actions that must never outlive a crash
 unrecorded: a vote is granted, and an election started, only after the
 prospective `(term, vote)` record is on stable storage. Write first,
 adopt in memory second, so there is no rollback path. A
-same-term step-down changes neither field and writes nothing. The one
+same-term step-down (a lost quorum, or a candidate that hears the term's
+leader) changes neither field and writes nothing. The one
 deliberate exception is adopting a *higher observed term*, which takes
 effect in memory even if its persist fails, because refusing to
 observe a term wedges the cluster; the failure is counted. Any hard
@@ -454,8 +455,8 @@ same way.
 Vote responses and probe confirmations from nodes outside the active
 voter set(s) never move a tally — the guard against an ex-voter's
 ballot electing a second leader after a downsize. A voter joins only
-as a learner that has caught up to within `catchup_lag_max` of the
-leader's tip; one change is in flight at a time; and under a multi-site
+as a learner that has answered the leader and caught up to within
+`catchup_lag_max` of its tip; one change is in flight at a time; and under a multi-site
 map a change whose new voters span fewer than `min_sites` sites is
 refused ([multi_site.md](multi_site.md)). There is no finalise window
 or rollback entry: the joint entry commits under both configurations
@@ -532,8 +533,9 @@ an open segment, and space failures leave neither.
 Consensus hears the state as `MSG_WAL_NO_SPACE` on the `flushed` edge
 (on each change, and each second while full). A full **leader** refuses
 tagged writes `CLIENT_REJECT_NO_SPACE`, its own and forwarded ones
-(HTTP `/propose` answers 507), and leaves untagged proposals on their
-channels as backpressure. A full follower keeps forwarding; its leader's
+(HTTP `/propose` answers 507), and takes no untagged ones, which are dropped
+and counted once they have waited out the stall limit
+([replication.md](replication.md)). A full follower keeps forwarding; its leader's
 disk takes the write. A full leader does not step down: its own durable
 index gates commit, so the group stalls for writes until it recovers.
 

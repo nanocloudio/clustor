@@ -63,12 +63,55 @@ pub fn activation_for<T>(
     Activation::Activate(active)
 }
 
+/// How long a group may hold up a shared proposal channel, or an untagged
+/// proposal wait on it, in its election timeouts. Within it a wait is
+/// backpressure, and past it a stall. An ordinary election is over well inside it.
+pub const STALL_TIMEOUTS: u64 = 2;
+
+/// How long proposals have waited on one group without it taking any. Runs
+/// from the first that waits until one is taken, so a group that takes
+/// anything at all, however slowly, has not stalled, and one that has is
+/// known to have until it does.
+#[derive(Clone, Copy, Default)]
+pub struct HoldClock {
+    /// 0 while nothing is held.
+    since_ms: u64,
+    /// Whether the stall has been reported (`first_report`).
+    said: bool,
+}
+
+impl HoldClock {
+    /// A proposal waits on the group. True once one has for `limit_ms`.
+    pub fn held(&mut self, now: u64, limit_ms: u64) -> bool {
+        if self.since_ms == 0 {
+            self.since_ms = now.max(1);
+        }
+        now.saturating_sub(self.since_ms) >= limit_ms
+    }
+
+    /// Whether a wait is being timed.
+    pub fn running(&self) -> bool {
+        self.since_ms != 0
+    }
+
+    /// The group took a proposal, or would.
+    pub fn placed(&mut self) {
+        *self = Self::default();
+    }
+
+    /// True the first time it is asked about a stall.
+    pub fn first_report(&mut self) -> bool {
+        !core::mem::replace(&mut self.said, true)
+    }
+}
+
 /// What to do with a frame whose group has no inbox room.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnFull {
     /// Keep it at the channel head until the group drains. Right for a
     /// stream the group's LOG depends on: a proposal held is a proposal
-    /// delivered later; a proposal dropped is a write lost.
+    /// delivered later; a proposal dropped is a write lost. A proposal is
+    /// held for [`STALL_TIMEOUTS`] at most.
     Hold,
     /// Discard it and count. Right for Raft RPCs, which the protocol
     /// retransmits: a heartbeat resends next interval, a vote request

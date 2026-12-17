@@ -65,7 +65,11 @@ pub(super) unsafe fn forward_proposals_to_leader(s: &mut Raft, sys: &SyscallTabl
     if s.frozen || s.strict_fallback {
         return;
     }
-    let target = s.leader_id as u8;
+    // With no leader to send to they wait, as long as the engine lets
+    // them (`drop_stalled_untagged`).
+    let Some(target) = forward_target(s) else {
+        return;
+    };
     // One inbox depth per step ACROSS the two sources: the leader
     // drains that many per step per group, so a burst relayed faster
     // than that only fills its inbox and stalls the shared channel
@@ -92,7 +96,7 @@ pub(super) unsafe fn forward_proposals_to_leader(s: &mut Raft, sys: &SyscallTabl
         if plen <= body_off {
             continue;
         }
-        rpc_send_on(
+        if rpc_send_on(
             sys,
             s.out_rpc,
             (s.partition_id, s.cluster_epoch),
@@ -100,7 +104,11 @@ pub(super) unsafe fn forward_proposals_to_leader(s: &mut Raft, sys: &SyscallTabl
             target,
             wire::MSG_PROPOSAL_FORWARD,
             &s.msg_buf[body_off..plen],
-        );
+        ) {
+            s.untagged_relayed = true;
+        } else {
+            s.forwards_dropped = s.forwards_dropped.saturating_add(1);
+        }
     }
 
     // Proposals that arrived through `partition_router`
@@ -121,7 +129,7 @@ pub(super) unsafe fn forward_proposals_to_leader(s: &mut Raft, sys: &SyscallTabl
             if msg_type != wire::MSG_CLIENT_PROPOSAL || plen == 0 {
                 continue;
             }
-            rpc_send_on(
+            if rpc_send_on(
                 sys,
                 s.out_rpc,
                 (s.partition_id, s.cluster_epoch),
@@ -129,7 +137,11 @@ pub(super) unsafe fn forward_proposals_to_leader(s: &mut Raft, sys: &SyscallTabl
                 target,
                 wire::MSG_PROPOSAL_FORWARD,
                 &s.msg_buf[..plen as usize],
-            );
+            ) {
+                s.untagged_relayed = true;
+            } else {
+                s.forwards_dropped = s.forwards_dropped.saturating_add(1);
+            }
         }
     }
 }
@@ -295,6 +307,111 @@ pub(super) unsafe fn forward_tagged_proposals(s: &mut Raft, sys: &SyscallTable, 
         if f.state != FW_WAIT {
             deliver_forward_outcome(s, sys, slot);
         }
+    }
+}
+
+/// Refuse the tagged proposal in `frame`, left at the head of the shared
+/// channel by a group that has stopped taking any. It was never appended
+/// or forwarded, so it is safe to retry: `NOT_LEADER` with no leader known,
+/// else `THROTTLED`. False when the refusal has no room, and the frame
+/// then stays. One that names no proposer to answer is dropped, as it is
+/// wherever a tagged proposal is read.
+///
+/// # Safety
+///
+/// Caller must hold an exclusive `&mut Raft` and supply a valid
+/// `&SyscallTable` per the module ABI.
+pub unsafe fn refuse_stalled(s: &mut Raft, sys: &SyscallTable, msg_type: u8, frame: &[u8]) -> bool {
+    let key_off = if msg_type == wire::MSG_CLIENT_PROPOSAL_KEYED {
+        wire::KEYED_PROPOSAL_HDR
+    } else {
+        0
+    };
+    let cid = frame
+        .get(key_off..)
+        .and_then(wire::decode_tagged_proposal)
+        .map_or(0, |(cid, _)| cid);
+    if cid != 0 && s.out_proposal_assigned >= 0 {
+        let status = if s.leader_id < 0 {
+            wire::CLIENT_REJECT_NOT_LEADER
+        } else {
+            wire::CLIENT_REJECT_THROTTLED
+        };
+        let mut buf = [0u8; wire::PROPOSAL_REFUSED_LEN];
+        wire::encode_proposal_refused(&mut buf, cid, status, refusal_leader(s));
+        let n = wire_channels::channel_write_msg(
+            sys,
+            s.out_proposal_assigned,
+            wire::MSG_PROPOSAL_REFUSED,
+            &buf,
+        );
+        if n <= 0 {
+            return false;
+        }
+    }
+    s.proposals_stalled = s.proposals_stalled.saturating_add(1);
+    true
+}
+
+/// Whether this replica takes untagged proposals: it appends them, relays
+/// them, or (frozen, or in strict fallback) drops them by its own rule; or
+/// it has taken a proposal since this was last asked. False is a group an
+/// untagged proposal waits on.
+///
+/// # Safety
+///
+/// Caller must supply a valid `&SyscallTable` per the module ABI.
+pub unsafe fn takes_untagged(s: &mut Raft, sys: &SyscallTable) -> bool {
+    let relayed = core::mem::take(&mut s.untagged_relayed);
+    let received = core::mem::replace(&mut s.untagged_seen, s.proposals_received);
+    if relayed || received != s.proposals_received {
+        return true;
+    }
+    if is_leader(s) {
+        return s.frozen || s.strict_fallback || (intake_open(s) && !s.wal_no_space);
+    }
+    s.forward_proposals
+        && !s.frozen
+        && !s.strict_fallback
+        && forward_target(s).is_some()
+        && wire_channels::writable(sys, s.out_rpc)
+}
+
+/// Whether untagged proposals routed to this replica are waiting in it.
+pub fn holds_untagged(s: &Raft) -> bool {
+    !s.inbox_prop_p.is_empty()
+}
+
+/// Count one untagged proposal dropped because the group had stopped
+/// taking any.
+pub fn count_stalled_drop(s: &mut Raft) {
+    s.proposals_dropped_stalled = s.proposals_dropped_stalled.saturating_add(1);
+}
+
+/// Drop and count the untagged proposals waiting in this replica.
+///
+/// # Safety
+///
+/// Caller must supply a valid `&SyscallTable` per the module ABI.
+pub unsafe fn drop_held_untagged(s: &mut Raft, sys: &SyscallTable) {
+    while !s.inbox_prop_p.is_empty() {
+        s.inbox_prop_p.next(sys, &mut s.msg_buf);
+        count_stalled_drop(s);
+    }
+}
+
+/// Drop and count what waits on the untagged port no partition is named
+/// on, up to an inbox's depth.
+///
+/// # Safety
+///
+/// Caller must supply a valid `&SyscallTable` per the module ABI.
+pub unsafe fn drop_direct_untagged(s: &mut Raft, sys: &SyscallTable) {
+    for _ in 0..inbox::INBOX_DEPTH {
+        if wire_channels::next_msg(sys, s.in_proposals, &mut s.msg_buf).is_none() {
+            break;
+        }
+        count_stalled_drop(s);
     }
 }
 

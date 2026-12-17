@@ -881,8 +881,8 @@ pub const MSG_WAL_REJECT: u8 = 0x2F;
 /// space. Payload `[full:u8]` (`WAL_NO_SPACE_LEN`), 1 = full, 0 = space
 /// again. Sent on every change and re-sent each second while full, since
 /// one frame can be lost across the bridge. A full leader refuses tagged
-/// writes `CLIENT_REJECT_NO_SPACE` and leaves untagged ones on their
-/// channel (backpressure).
+/// writes `CLIENT_REJECT_NO_SPACE` and takes no untagged ones: they wait
+/// out the stall limit and are dropped.
 pub const MSG_WAL_NO_SPACE: u8 = 0x35;
 /// `MSG_WAL_NO_SPACE` payload length.
 pub const WAL_NO_SPACE_LEN: usize = 1;

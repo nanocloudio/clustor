@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="500" viewBox="0 0 920 500"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">The write path across execution domains</title>
+  <desc id="d">Four domains, one per core. On core 3, apply holds gateway and admission. On core 1, consensus holds the consensus module, whose raft, replicator, commit and apply components run in one step, and durability. On core 2, network holds peer_router, tls, ip and the NIC driver. On core 0, ops holds operations and control_plane. A write goes from gateway to consensus, step 1, across cores. Consensus appends it to durability, step 2, and sends it to peer_router and the peers, step 3. durability reports the quorum durable, step 4. Consensus applies the entry and answers gateway, step 5, across cores, and gateway passes the response to peer_router, step 6.</desc>
+  <style>
+    /* Diagram palette. Every diagram paints its own white background (.bg), so it reads the same
+       on any page and in any viewer. Text is one neutral ink; each box's border is a deeper shade
+       of its own fill; colour otherwise lives in fills, lines and marks. */
+
+    .bg    { fill: #ffffff; }
+
+    /* Text */
+    .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+    .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #1f2328; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #eaf5ff; stroke: #54aeff; }
+    .frame { fill: none; stroke: #1f2328; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #1f2328; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #0969da; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #d1d9e0; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #0969da; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #0969da; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink, edges and lines; fills unchanged. */
+    @media (prefers-contrast: more) {
+      .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+      .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #000000; }
+      .box, .core, .frame, .plat, .wire, .fail, .ring, .lead,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+      .live  { stroke: #023b95; }
+      .rule  { stroke: #59636e; }
+      .gut, .dot, .arrow { fill: #24292f; }
+      .dotl, .arrowl { fill: #023b95; }
+    }
+  </style>
+  <rect class="bg" width="100%" height="100%"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+
+  <!-- domains -->
+  <rect class="frame" x="40" y="70" width="170" height="300" rx="12"/>
+  <text class="band" x="125" y="352">CORE 3 · APPLY</text>
+  <rect class="frame" x="330" y="70" width="290" height="300" rx="12"/>
+  <text class="band" x="475" y="352">CORE 1 · CONSENSUS</text>
+  <rect class="frame" x="724" y="70" width="156" height="300" rx="12"/>
+  <text class="band" x="802" y="352">CORE 2 · NETWORK</text>
+  <rect class="box" x="56" y="110" width="138" height="96" rx="6"/>
+  <text class="name" x="125" y="154.5">GATEWAY</text>
+  <text class="sub" x="125" y="172.5">admits · answers</text>
+  <rect class="box" x="56" y="262" width="138" height="56" rx="6"/>
+  <text class="name" x="125" y="286.5">ADMISSION</text>
+  <text class="sub" x="125" y="304.5">credits</text>
+  <path class="wire" d="M125 262 L125 206" marker-end="url(#a)"/>
+  <rect class="core" x="346" y="110" width="258" height="96" rx="6"/>
+  <text class="corename" x="475" y="134">CONSENSUS</text>
+  <rect class="box" x="356" y="154" width="44" height="32" rx="5"/>
+  <text class="tag" x="378" y="174">raft</text>
+  <path class="wire" d="M400 170 L410 170" marker-end="url(#a)"/>
+  <rect class="box" x="410" y="154" width="68" height="32" rx="5"/>
+  <text class="tag" x="444" y="174">replicator</text>
+  <path class="wire" d="M478 170 L488 170" marker-end="url(#a)"/>
+  <rect class="box" x="488" y="154" width="52" height="32" rx="5"/>
+  <text class="tag" x="514" y="174">commit</text>
+  <path class="wire" d="M540 170 L550 170" marker-end="url(#a)"/>
+  <rect class="box" x="550" y="154" width="44" height="32" rx="5"/>
+  <text class="tag" x="572" y="174">apply</text>
+  <rect class="box" x="346" y="262" width="258" height="56" rx="6"/>
+  <text class="name" x="475" y="286.5">DURABILITY</text>
+  <text class="sub" x="475" y="304.5">wal · ledger · snapshot</text>
+  <rect class="box" x="734" y="110" width="136" height="96" rx="6"/>
+  <text class="name" x="802" y="154.5">PEER_ROUTER</text>
+  <text class="sub" x="802" y="172.5">peers · clients</text>
+  <rect class="box" x="734" y="262" width="136" height="56" rx="6"/>
+  <text class="name" x="802" y="286.5">TLS · IP</text>
+  <text class="sub" x="802" y="304.5">NIC driver</text>
+  <path class="wire" d="M800 206 L800 262" marker-end="url(#a)"/>
+  <path class="wire" d="M820 262 L820 206" marker-end="url(#a)"/>
+
+  <!-- the write path -->
+  <path class="wire" d="M194 136 L346 136" marker-end="url(#a)"/>
+  <text class="tag mono" x="270" y="128">proposals_tagged</text>
+  <rect class="core" x="261" y="145" width="18" height="18" rx="9"/>
+  <text class="chip" x="270.5" y="158">1</text>
+  <path class="wire" d="M456 206 L456 262" marker-end="url(#a)"/>
+  <text class="keyr mono" x="428" y="238">log_append</text>
+  <rect class="core" x="431" y="225" width="18" height="18" rx="9"/>
+  <text class="chip" x="440.5" y="238">2</text>
+  <path class="wire" d="M604 136 L734 136" marker-end="url(#a)"/>
+  <text class="tag" x="672" y="128">AppendEntries</text>
+  <rect class="core" x="663" y="145" width="18" height="18" rx="9"/>
+  <text class="chip" x="672.5" y="158">3</text>
+  <path class="wire" d="M480 262 L480 206" marker-end="url(#a)"/>
+  <text class="key mono" x="509" y="238">quorum_durable</text>
+  <rect class="core" x="487" y="225" width="18" height="18" rx="9"/>
+  <text class="chip" x="496.5" y="238">4</text>
+  <path class="wire" d="M346 186 L194 186" marker-end="url(#a)"/>
+  <text class="tag mono" x="270" y="204">applied</text>
+  <rect class="core" x="261" y="209" width="18" height="18" rx="9"/>
+  <text class="chip" x="270.5" y="222">5</text>
+  <path class="wire" d="M734 186 L604 186" marker-end="url(#a)"/>
+  <text class="tag" x="672" y="204">peer answers</text>
+  <path class="wire" d="M125 110 L125 40 L810 40 L810 110" marker-end="url(#a)"/>
+  <text class="tag mono" x="475" y="32">responses</text>
+  <rect class="core" x="466" y="45" width="18" height="18" rx="9"/>
+  <text class="chip" x="475.5" y="58">6</text>
+
+  <!-- ops -->
+  <rect class="frame" x="40" y="400" width="840" height="76" rx="12"/>
+  <text class="lab" x="60" y="442">CORE 0 · OPS</text>
+  <rect class="box" x="330" y="412" width="140" height="52" rx="6"/>
+  <text class="name" x="400" y="443">OPERATIONS</text>
+  <rect class="box" x="480" y="412" width="160" height="52" rx="6"/>
+  <text class="name" x="560" y="443">CONTROL_PLANE</text>
+  <text class="key" x="662" y="442">off the write path</text>
+</svg>

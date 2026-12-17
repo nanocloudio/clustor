@@ -268,26 +268,26 @@ pub(super) unsafe fn step_meta_refused(s: &mut Raft, sys: &SyscallTable, now: u6
         for ib in [
             &mut s.inbox_rpc,
             &mut s.inbox_fwd,
-            &mut s.inbox_prop_p,
             &mut s.inbox_flushed,
             &mut s.inbox_replay,
             &mut s.inbox_snap,
         ] {
-            if ib.next(sys, &mut s.msg_buf).is_some() {
+            if let Some((msg_type, _)) = ib.next(sys, &mut s.msg_buf) {
                 any = true;
                 dropped += 1;
+                if msg_type == wire::MSG_PROPOSAL_FORWARD {
+                    s.forwards_dropped = s.forwards_dropped.saturating_add(1);
+                }
             }
         }
         if !any {
             break;
         }
     }
-    if s.in_proposals >= 0 {
-        while dropped < 64 && wire_channels::next_msg(sys, s.in_proposals, &mut s.msg_buf).is_some()
-        {
-            dropped += 1;
-        }
-    }
+    let untagged = s.proposals_dropped_stalled;
+    drop_held_untagged(s, sys);
+    drop_direct_untagged(s, sys);
+    dropped += s.proposals_dropped_stalled - untagged;
     s.meta_refused_drops = s.meta_refused_drops.wrapping_add(dropped);
 }
 

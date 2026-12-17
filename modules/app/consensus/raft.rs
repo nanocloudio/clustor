@@ -49,7 +49,7 @@ mod reads;
 use admin::*;
 pub use config::*;
 use election::*;
-use forward::*;
+pub use forward::*;
 use log_tail::*;
 pub use meta::*;
 pub use propose::append_entry;
@@ -685,10 +685,9 @@ pub struct Raft {
     /// the voter set.
     learner_mode: bool,
     /// Opt-in (param 20). When set, a FOLLOWER relays untagged client
-    /// proposals to the leader instead of leaving them to stall in the
-    /// channel. Default off: without it `drain_proposals` runs only from
-    /// `step_leader`, so a proposal that lands on a follower is never
-    /// drained at all.
+    /// proposals to the leader. Default off: without it only a leader
+    /// takes them, and one that lands on a follower is dropped once it has
+    /// waited out the stall limit.
     pub forward_proposals: bool,
 
     // ── Election ────────────────────────────────────────────
@@ -745,8 +744,8 @@ pub struct Raft {
     truncate_pending: bool,
     /// The WAL is out of disk space (`MSG_WAL_NO_SPACE`). A leader in
     /// this state refuses tagged writes `CLIENT_REJECT_NO_SPACE` and
-    /// leaves untagged ones on their channel; a follower forwards as
-    /// usual, since its leader's disk is the one that takes the write.
+    /// takes no untagged ones; a follower forwards as usual, since its
+    /// leader's disk is the one that takes the write.
     wal_no_space: bool,
     /// Keep-through index of the pending request.
     truncate_keep: Index,
@@ -778,6 +777,26 @@ pub struct Raft {
     pub feeds_app: bool,
     /// Trims refused for that reason.
     pub trims_refused: u32,
+    /// Peers that answered this leadership since the last time they made a
+    /// quorum, and when that was (`quorum_lost`).
+    answered: NodeSet,
+    quorum_ms: u64,
+    /// When `quorum_lost` last ran, so that time this node did not run in
+    /// is not held against its peers.
+    quorum_check_ms: u64,
+    /// Times this node gave up office for want of a quorum.
+    pub quorum_losses: u32,
+    /// Tagged proposals refused because the group had stopped taking any
+    /// (`refuse_stalled`).
+    pub proposals_stalled: u32,
+    /// Untagged proposals dropped because the group had stopped taking any
+    /// (`takes_untagged`).
+    pub proposals_dropped_stalled: u32,
+    /// `proposals_received` when `takes_untagged` last read it.
+    untagged_seen: u32,
+    /// An untagged proposal went to the leader since `takes_untagged` last
+    /// asked.
+    untagged_relayed: bool,
     /// A committed admin op whose `MSG_ADMIN_APPLIED` status the channel
     /// has not taken yet. The op is already applied by the time the ack
     /// is written, so this is not re-applied — it is re-ANNOUNCED, and
@@ -1333,6 +1352,14 @@ pub fn init(s: &mut Raft) {
     s.compact_before_next = 0;
     s.feeds_app = false;
     s.trims_refused = 0;
+    s.answered = NodeSet::empty();
+    s.quorum_ms = 0;
+    s.quorum_check_ms = 0;
+    s.quorum_losses = 0;
+    s.proposals_stalled = 0;
+    s.proposals_dropped_stalled = 0;
+    s.untagged_seen = 0;
+    s.untagged_relayed = false;
     s.admin_ack_pending = false;
     s.snapshot_owed = false;
     s.snapshot_port_wired = false;
@@ -1593,6 +1620,10 @@ pub fn is_leader(s: &Raft) -> bool {
     s.role == ROLE_LEADER
 }
 
+pub fn election_timeout_ms(s: &Raft) -> u64 {
+    u64::from(s.election_timeout_ms)
+}
+
 /// The local log tip (`last_log_index`), for the dispatch table's
 /// relaxed-mode self-match seed into commit: with no durability
 /// barrier, "self has the entry" is exactly "self appended the entry".
@@ -1623,6 +1654,11 @@ pub fn on_match(s: &mut Raft, replica: u8, index: Index) {
     if i < MAX_NODES && index > s.peer_match[i] {
         s.peer_match[i] = index;
     }
+}
+
+/// Peers that answered this leadership (`replicator::take_answered`).
+pub fn on_answered(s: &mut Raft, peers: NodeSet) {
+    s.answered = NodeSet(s.answered.0 | peers.0);
 }
 
 /// # Safety
@@ -2069,7 +2105,7 @@ unsafe fn step_follower(s: &mut Raft, sys: &SyscallTable, now: u64) {
     // Response-owed writes are always forwarded (and refused when no
     // leader appears); the fire-and-forget relay is opt-in.
     forward_tagged_proposals(s, sys, now);
-    if s.forward_proposals && s.leader_id >= 0 {
+    if s.forward_proposals {
         forward_proposals_to_leader(s, sys);
     }
     // Learner-mode followers (self removed from voter set via
@@ -2094,6 +2130,13 @@ unsafe fn step_follower(s: &mut Raft, sys: &SyscallTable, now: u64) {
 /// `&SyscallTable` whose function pointers reach live kernel
 /// routines per the module ABI in `fluxor_abi`.
 unsafe fn step_leader(s: &mut Raft, sys: &SyscallTable, now: u64) {
+    // A leader no quorum answers can commit nothing. It leaves office, so
+    // that writes are refused rather than taken and held.
+    if quorum_lost(s, now) {
+        leave_office(s, sys, now);
+        return;
+    }
+
     // 0. Joint-consensus completeness: if a C_old,new entry has
     //    committed (apply_config_change set `pending_new_voters_set`),
     //    or this leader took office in a joint configuration
@@ -2155,38 +2198,8 @@ unsafe fn step_leader(s: &mut Raft, sys: &SyscallTable, now: u64) {
         append_noop(s, sys);
     }
 
-    // 1. Drain proposals into batch — gated by two durability-backpressure
-    //    conditions:
-    //    (a) not holding a WAL-deferred batch (`flush_deferred`): a prior
-    //        flush couldn't write to `out_log`; reading more would coalesce
-    //        onto the held index or drop it.
-    //    (b) the uncommitted-inflight window is under `MAX_UNCOMMITTED_INFLIGHT`:
-    //        the log must not run too far ahead of quorum-durable
-    //        `commit_index`, or the WAL group-fsync path lets raft race past
-    //        what commits, overflowing the observer fanout / apply buffer.
-    //    When either gate is closed, proposals stay queued in their input
-    //    channels and the upstream proposer (throttle / injector)
-    //    backpressures — a plateau at commit throughput, not a cliff.
-    //    (c) not holding for boot-time recovery resume (`awaiting_replay`):
-    //        until the WAL hands us its exact on-disk high-water we'd append
-    //        at a STALE persisted hint and collide with the replayed index
-    //        space. Proposals stay queued upstream until the signal lands.
-    //    (d) no unacknowledged truncation (`truncate_pending`): the tip is
-    //        still the pre-truncation one and the WAL is about to shorten
-    //        the segment under it, so a new entry would be appended into
-    //        the region being discarded.
-    //    (e) no answers owed to tagged proposers (`answers_owed`): they
-    //        hold the batch's id arrays until they are sent.
-    //    (f) no leadership transfer under way: the target must hold the
-    //        whole log, and an entry it lacks would lose it the election.
-    let inflight = s.last_log_index.saturating_sub(s.commit_index);
-    if !s.flush_deferred
-        && !handing_over
-        && !answers_owed(s)
-        && !s.awaiting_replay
-        && !s.truncate_pending
-        && inflight < MAX_UNCOMMITTED_INFLIGHT
-    {
+    // 1. Drain proposals into the batch, while intake is open.
+    if intake_open(s) {
         drain_proposals(s, sys, now);
     }
 
@@ -2298,4 +2311,4 @@ pub fn on_fallback(s: &mut Raft, msg: &[u8], plen: u16) {
 // ── Metrics ─────────────────────────────────────────────────
 
 /// Readings in [`samples`].
-pub const METRICS: usize = 41;
+pub const METRICS: usize = 45;

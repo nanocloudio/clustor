@@ -248,11 +248,11 @@ hosted by one engine interleave on the port.
 
 The fanout chain is interior to `consensus` up to the last hop:
 
-```
-raft ──body ring──► apply
-commit ──horizon latch──► apply
-                            consensus.committed_entries ──► consumer
-```
+<p align="center">
+  <img src="../diagrams/committed-stream.svg"
+       alt="Inside consensus, raft passes each appended entry to apply on the body ring and to durability on log_append, and commit tells apply how far entries are committed. apply sends committed entries to the consumer on committed_entries, and keeps and offers again any the consumer refuses."
+       width="920">
+</p>
 
 The raft component writes every appended entry to `log_append` (to
 `durability`, durability-load-bearing) and, in the same step, into

@@ -17,18 +17,27 @@ The partitioned pair `proposals_partitioned` (in[4]) and
 behind a 5-byte `[partition_id:u16][msg_type:u8][len:u16]` envelope
 for multi-Raft graphs.
 
-Untagged producers work unchanged: `operations` bridges replicable
-admin ops onto `proposals`, for instance. Wiring the tagged port is
+`operations` puts an operator's `ADMIN_OP_PROPOSE` body on `proposals`, for
+instance, and `control_plane` its records, each proposed again until it is
+seen to commit. Wiring the tagged port is
 opt-in; clustor's own client path takes it, since the gateway's
 codec component needs the assignment feedback to route responses.
 
+## The exchange
+
+<p align="center">
+  <img src="../diagrams/proposal-correlation.svg"
+       alt="The proposer sends MSG_CLIENT_PROPOSAL, a correlation_id and the body, on proposals_tagged. Consensus answers with MSG_PROPOSAL_ASSIGNED, the correlation_id, partition_id, wal_index and term, or with MSG_PROPOSAL_REFUSED, the correlation_id, a status and leader_id."
+       width="920">
+</p>
+
+All integers are little-endian.
+
 ## Forward envelope (proposer → consensus)
 
-```
-MSG_CLIENT_PROPOSAL on proposals_tagged:
-  [correlation_id : u64 LE]   non-zero, opaque to raft
-  [body           : bytes  ]   identical to the untagged form
-```
+`MSG_CLIENT_PROPOSAL` on `proposals_tagged` is the 8-byte
+`correlation_id`, opaque to raft, then the same body an untagged proposal
+carries.
 
 The body lands in the WAL exactly as it does for untagged proposals —
 the correlation header is stripped before batching, so the appliers
@@ -44,14 +53,12 @@ Helper: `wire::encode_tagged_proposal(dst, correlation_id, body)`.
 
 ## Backward envelope (consensus → proposer)
 
-```
-MSG_PROPOSAL_ASSIGNED on proposal_assigned:
-  [correlation_id : u64 LE]   echoed from the inbound proposal
-  [partition_id   : u16 LE]   the accepting partition slot
-  [wal_index      : u64 LE]   leader-assigned log index (NOT yet durable)
-```
+`MSG_PROPOSAL_ASSIGNED` on `proposal_assigned` echoes the
+`correlation_id` and names where the entry went: the accepting
+`partition_id`, the `wal_index` the leader gave it, which is not yet
+durable, and the `term` it was appended in.
 
-`PROPOSAL_ASSIGNED_LEN = 18`. The `(partition_id, wal_index)` tuple
+`PROPOSAL_ASSIGNED_LEN = 26`. The `(partition_id, wal_index)` tuple
 — not `wal_index` alone — is the canonical key, because one consumer
 process may host replicas of several partitions.
 
@@ -97,12 +104,9 @@ Helpers: `wire::encode_proposal_assigned`, `wire::decode_proposal_assigned`.
   `MSG_PROPOSAL_ASSIGNED` (the index names the entry only with its term —
   match both, a leader change can put another entry there), or
 
-  ```
-  MSG_PROPOSAL_REFUSED on proposal_assigned:
-    [correlation_id : u64 LE]
-    [status         : u8    ]   CLIENT_REJECT_* (errors.md)
-    [leader_id      : u8    ]   0xFF = none known
-  ```
+  `MSG_PROPOSAL_REFUSED`, whose `status` is a `CLIENT_REJECT_*` code
+  ([errors.md](../architecture/errors.md)) and whose `leader_id` is
+  `0xFF` when no leader is known.
 
   `NOT_LEADER`, `THROTTLED`, `FALLBACK` and `TOO_LARGE` mean never
   appended (safe to retry); `OUTCOME_UNKNOWN` means the leader went
@@ -115,9 +119,19 @@ Helpers: `wire::encode_proposal_assigned`, `wire::decode_proposal_assigned`.
 
 What consensus promises, by port:
 
-- **Untagged** (`proposals`): at most once. A follower holds an untagged
-  write unless `forward_proposals` is set, and nothing tells the proposer
-  whether it was appended.
+- **Untagged** (`proposals`, `proposals_partitioned`): at most once, and
+  nothing tells the proposer whether it was appended. Ordinary backpressure
+  holds it: a channel that is full while its partition goes on taking
+  proposals loses nothing. When the partition is stalled it is dropped and
+  counted (`raft_proposals_dropped_stalled`, and `untagged_dropped=` on
+  `[raft] eng`), so it never holds up another partition's writes for longer
+  than the stall limit of two election timeouts
+  ([replication.md](../architecture/replication.md)). A follower takes
+  untagged writes only with `forward_proposals` set, and is stalled for them
+  without it. With it set, a relay that is lost or that the leader cannot
+  take is dropped and counted (`raft_forwards_dropped`, `fwd_dropped=`). Use
+  the tagged port if the loss matters, or propose again until the entry is
+  seen to commit.
 - **Tagged** (`proposals_tagged`): exactly one answer for every proposal
   consensus takes off the port. The answer is `MSG_PROPOSAL_ASSIGNED`,
   after which the entry either commits or another term's entry takes its

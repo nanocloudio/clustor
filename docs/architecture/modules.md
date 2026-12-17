@@ -436,7 +436,7 @@ and the example consumer are driver-side.
 |--------|-------------|
 | `session_directory` | Session directory / reservation authority: single-writer session bindings, quorum-committed counter-block grants, wrapped-key custody, fence ordering, and unsafe-recovery voiding, as a replicated consumer over `modules/common/session_registry.rs`. Replies only from the committed-entry stream. See [session_directory.md](session_directory.md). |
 | `directory_front` | One directory namespace behind a consumer's own port pair — the broker and egress surfaces: `rs/` egress block and address-range reservations, `att/` attachment boundaries, `op/` operation records (`op_kind: evacuation` for a failure-domain controller's). Tags each request with an id of its own, resends one unanswered after `retry_ms` (the command's operation id makes it a retry), streams an `op/` REPLAY, skips other requesters' replies and refuses what is not its namespace or kind. Logic in `modules/common/directory_front_core.rs`. See [session_directory.md](session_directory.md#fronts-the-broker-and-egress-surfaces). |
-| `partition_router` | Places each proposal on a raft partition — by the proposer's shard id, or by a hash of the body — and writes it to that partition's output with the correlation prefix kept. A proposal leaves its input only when its output has taken it whole. One full output therefore holds back its input port for every partition, so that a key's proposals stay in order and the proposer sees the wait; the tagged and untagged ports do not hold each other. A partition that has lost its quorum stops taking proposals, so it holds up the others until it recovers: give partitions that must not share that fate a router each. A tagged proposal whose partition has no output is answered `MSG_PROPOSAL_REFUSED` (`NOT_LEADER`) on `refused`, which a graph wires where `consensus.proposal_assigned` goes; an untagged one is dropped and logged, `[prtn] proposal dropped`. |
+| `partition_router` | Places each proposal on a raft partition — by the proposer's shard id, or by a hash of the body — and writes it to that partition's output with the correlation prefix kept. A proposal leaves its input only when its output has taken it whole. One full output therefore holds back its input port for every partition, so that a key's proposals stay in order and the proposer sees the wait; the tagged and untagged ports do not hold each other. A partition that cannot commit holds up the others for at most two election timeouts; `consensus` then refuses its tagged proposals as they arrive, and drops and counts its untagged ones ([replication.md](replication.md)). The router keeps no clock of its own. A tagged proposal whose partition has no output is answered `MSG_PROPOSAL_REFUSED` (`NOT_LEADER`) on `refused`, which a graph wires where `consensus.proposal_assigned` goes; an untagged one is dropped and logged, `[prtn] proposal dropped`. |
 | `consensus_bench` | Load injector for the consensus path (bench graphs only). |
 | `nvme_bench` | Device-floor and WAL-path storage driver (bench graphs only). |
 | `example_consumer` | The reference state machine, built on `modules/common/committed_core.rs`: applies `consensus.committed_entries` in order (peek, apply, discard), installs images from `durability.app_snapshot_ctl` and acknowledges them, and answers capture requests (local and portable) on `snapshot_export`, labelled with its own applied position. One instance serves every partition the group hosts. Logs `[example] p=<n> acc=<hex> idx=<n>` for each, each second. `configs/example-consumer-3node-volatile.yaml` wires it, and `configs/example-consumer-3node-2p.yaml` over two partitions on disk; `tests/example_consumer_e2e.rs` checks the replicas agree after a restart and after a follower is rebuilt from an image. See [consumer_facade.md](consumer_facade.md#applying-the-committed-stream). |
@@ -483,31 +483,11 @@ flush → durable → commit) and `consensus ⇄ peer_router`
 raft election and commit-feedback cycles are in-module control
 flow, not graph edges.
 
-```mermaid
-graph LR
-  net[linux_net] <--> pr[peer_router]
-  net <--> ops[operations]
-  pr -->|cleartext| gw[gateway]
-  pr -->|raft_rpc, peer_rx| cons[consensus]
-  gw -->|proposals_tagged, reads| cons
-  gw -->|responses| pr
-  gw -->|admin_req| ops
-  cons -->|proposal_assigned, leader_state, applied| gw
-  cons -->|rpc_out, net_out| pr
-  cons -->|log_append, entry_request, cross_durability_ack, snapshot_import| dur[durability]
-  dur -->|flushed, replay_complete, quorum_durable, entry_reply, export_chunks, installed_local| cons
-  dur -->|manifest_auth| pr
-  cons -->|lag_signal| adm[admission]
-  cp[control_plane] -->|proof| adm
-  cp -->|routing| gw
-  adm -->|cache_state, strict_fallback, permits| cons
-  adm -->|credits| gw
-  ops -->|raft_commands, raft_proposal| cons
-  ops -->|proposal| gw
-  cons -->|admin_applied| ops
-  ops -->|denied, responses| gw
-  cons -->|partition_state| ops
-```
+<p align="center">
+  <img src="../diagrams/module-graph.svg"
+       alt="The module graph. The network module feeds peer_router and the wave http module. peer_router exchanges client bytes with gateway and raft frames with consensus. consensus, in the middle, exchanges log entries and acknowledgements with durability, proposals and answers with gateway, read gating with admission, and commands and state with operations. control_plane feeds gateway and admission."
+       width="920">
+</p>
 
 ---
 
@@ -531,17 +511,14 @@ domain currently fails the boot/readiness gate on this firmware.
 
 In this layout, edges between domains use CrossCore mailbox
 channels with SEV/WFE hardware wake signalling. The write commit
-path crosses two domain boundaries:
+path crosses between `apply` and `consensus` twice, once in (1) and
+once out (5):
 
-```
-client request (apply) →[cross-core]→ consensus (consensus domain)
-                                       ↓ interior dispatch
-                                       raft → replicator → commit → apply
-                                       ↓ one channel hop
-                                       durability (consensus domain)
-                                       →[cross-core]→ gateway (apply)
-                                                       → peer_router (network)
-```
+<p align="center">
+  <img src="../diagrams/core-layout.svg"
+       alt="The write path across the domains. 1: gateway on core 3 sends the proposal to consensus on core 1. 2: consensus appends it to durability on the same core. 3: it sends AppendEntries to peer_router on core 2. 4: durability reports the quorum durable. 5: consensus answers gateway. 6: gateway passes the response to peer_router. Core 0 runs operations and control_plane, off the path."
+       width="920">
+</p>
 
 The two crossings cost mailbox-wake latency, small against the
 fsync and network legs of the same path.

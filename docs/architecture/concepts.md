@@ -27,7 +27,7 @@ application. Sources: `modules/app/consensus/commit.rs`,
 
 | Term | Definition |
 |---|---|
-| `wal_index` | The log index the leader assigns to a proposal when it appends the entry. For tagged proposals the assignment is reported back to the proposer via `MSG_PROPOSAL_ASSIGNED` (`[correlation_id:u64][partition_id:u16][wal_index:u64]`). |
+| `wal_index` | The log index the leader assigns to a proposal when it appends the entry. For tagged proposals the assignment is reported back to the proposer via `MSG_PROPOSAL_ASSIGNED` (`[correlation_id:u64][partition_id:u16][wal_index:u64][term:u64]`). |
 | `durable_index` (replica-local) | The highest index whose WAL bytes have been written and fsynced on this replica. The local WAL component reports it as a `FsyncAck`; followers also stamp it into every AppendEntriesResponse so the leader can track peer durability without a separate ack stream. |
 | `wal_committed_index` (quorum-durable index) | Leader-side. The largest index durable on a quorum of voters, computed by the durability ledger from per-replica `FsyncAck` evidence and emitted as a `DurabilityProof`. Followers only ever see their own slot advance and therefore never emit a proof. |
 | `commit_index` | The Raft commit index (`committed_index` in `commit.rs`). Under strict and group_fsync it advances to the minimum of the replication quorum match and the quorum-durable index from the latest `DurabilityProof`; under relaxed it advances on replication match alone. The current-term fence applies: a prior-term entry commits only transitively, once a current-term entry commits above it. |
@@ -238,16 +238,17 @@ two pointer slots ([format](formats.md#snapshot-pointer-slots)). A graph
 whose state machine does not take part in snapshots writes files with no
 body, which only bound how much log is kept.
 
-Between nodes it travels as `MSG_SNAPSHOT_CHUNK` frames, each with an 8-byte
-`[seq:u32][len:u32]` prefix, then a 32-byte manifest that completes it
-(`build_manifest` in `modules/common/replica_facade.rs`):
+Between nodes it travels in pieces, each a `MSG_INSTALL_SNAPSHOT` frame
+that repeats the position and the configuration the snapshot stands for:
 
-```
-[magic:u32 = 0x534E4150 "SNAP"][partition_id:u16][reserved:u16]
-[term:u64][base_index:u64][dek_epoch:u32][reserved:u32]
-```
+<p align="center">
+  <img src="../diagrams/install-frame.svg"
+       alt="An install frame: a 57-byte header of term, last_included_index, last_included_term and offset, each u64, then done u8 and 24 bytes of membership, followed by a piece of the snapshot body."
+       width="920">
+</p>
 
-Manifests are not signed and not JSON.
+`offset` places the data in the body, and `done` is 1 on the last piece.
+Frames are not signed.
 
 ### 7) Timing entries
 

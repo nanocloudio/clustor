@@ -16,10 +16,11 @@ per-partition consensus instances (`modules/app/peer_router/mod.rs`).
 `configs/multi-3node-mtls.yaml` is the mutually authenticated
 composition:
 
-```
-linux_net ↔ tls (server, verify_peer) ↔ peer_router.net_*   accepted links
-linux_net ↔ tls (client)              ↔ peer_router.dial_*  dialled links
-```
+<p align="center">
+  <img src="../diagrams/mtls-links.svg"
+       alt="The network module exchanges ciphertext with two tls modules. The server one verifies peers and carries accepted links to peer_router on net_in and net_out. The client one carries dialled links on dial_in and dial_out. Both report the peer identity on tls_identity."
+       width="920">
+</p>
 
 Each `tls` holds the one role it is built for, and peer_router keeps
 their connections apart. Graphs that wire `peer_router` straight to the

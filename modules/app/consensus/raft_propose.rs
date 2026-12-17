@@ -44,13 +44,43 @@ pub(super) unsafe fn drain_proposals_gated(s: &mut Raft, sys: &SyscallTable, now
     }
 }
 
+/// Whether a leader takes proposals into its log now. While it does not
+/// they stay queued in their input channels and the upstream proposer
+/// (throttle / injector) feels the wait: a plateau at commit throughput,
+/// not a cliff. It takes none while:
+///
+/// - a batch is held because the WAL refused it (`flush_deferred`): reading
+///   more would coalesce onto the held index or drop it;
+/// - a leadership transfer is under way: the target must hold the whole
+///   log, and an entry it lacks would lose it the election;
+/// - answers are owed to tagged proposers (`answers_owed`): they occupy the
+///   batch's id arrays until they are sent;
+/// - boot-time recovery is unresolved (`awaiting_replay`): until the WAL
+///   hands over its exact on-disk high-water an append would land at a stale
+///   persisted hint and collide with the replayed index space;
+/// - a truncation is unacknowledged (`truncate_pending`): the tip is still
+///   the one before it, and the WAL is about to shorten the segment under a
+///   new entry;
+/// - the log is `MAX_UNCOMMITTED_INFLIGHT` ahead of the quorum-durable
+///   `commit_index`: further, and raft outruns what commits, overflowing the
+///   observer fanout and apply's buffer.
+pub(super) fn intake_open(s: &Raft) -> bool {
+    !s.flush_deferred
+        && s.pending_transfer_to == NO_TRANSFER
+        && !answers_owed(s)
+        && !s.awaiting_replay
+        && !s.truncate_pending
+        && s.last_log_index.saturating_sub(s.commit_index) < MAX_UNCOMMITTED_INFLIGHT
+}
+
 pub(super) unsafe fn drain_proposals(s: &mut Raft, sys: &SyscallTable, now: u64) {
     if s.frozen || s.strict_fallback {
         drain_proposals_gated(s, sys, now);
         return;
     }
     // Out of disk: tagged writes are answered NO_SPACE; untagged ones,
-    // which cannot be answered, stay on their channels (backpressure).
+    // which cannot be answered, stay on their channels until the engine
+    // calls it a stall and drops them (`drop_stalled_untagged`).
     if s.wal_no_space {
         forward_tagged_proposals(s, sys, now);
         return;

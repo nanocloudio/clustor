@@ -535,7 +535,9 @@ pub(super) unsafe fn apply_admin_op(
                 //    has never replicated to has no progress to judge.
                 // 2. Its match index must be within `catchup_lag_max` of
                 //    the leader's tip, so promotion happens at the end of
-                //    catch-up rather than at the start of it.
+                //    catch-up rather than at the start of it, and it must
+                //    have one: a replica that has never answered is not
+                //    caught up with a short log.
                 if !s.learners.contains(target) {
                     return wire::ADMIN_STATUS_REJECTED;
                 }
