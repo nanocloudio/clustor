@@ -90,6 +90,11 @@ impl Walk {
 
 /// Longest request target: `/admin/remove-learner?partition=65533` is 37.
 const TARGET_MAX: usize = 48;
+/// Request-body bytes a HEAD carries inline: the one replica byte, the whole
+/// of every body this client sends. `request_out` declares it as its own
+/// `inline_body` fact, so the composer refuses a provider taking fewer
+/// inline rather than this client sending bytes it never consented to.
+pub const INLINE_BODY: usize = 1;
 
 /// One verb's exchanges with the node, one at a time.
 #[derive(Clone, Copy)]
@@ -576,7 +581,7 @@ fn ask(
         resp_credit: ANSWER_MAX as u32,
         body: if posts { &body } else { &[] },
     };
-    let Some(n) = write_request_head::<Http>(&head, &mut s.bin) else {
+    let Some(n) = write_request_head::<Http>(&head, INLINE_BODY, &mut s.bin) else {
         return fail(s, b"error: the request does not fit a record\n");
     };
     if ch.write(&s.bin[..n]) == n as i32 {

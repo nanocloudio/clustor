@@ -58,6 +58,9 @@ max_record   = 8192
 # The requests carry HTTP methods as their verbs.
 [ports.facts]
 binding = ["http"]
+# Every body is the one replica byte, inline (`INLINE_BODY` in online.rs):
+# the composer refuses a provider that takes fewer inline.
+inline_body = 1
 
 # http.response_out →: the node's answer.
 [[ports]]
