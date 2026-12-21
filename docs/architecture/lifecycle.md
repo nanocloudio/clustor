@@ -334,7 +334,7 @@ external `trigger` port accepts `MSG_SNAPSHOT_TRIGGER` from admin
 tooling or coordinators; and the replicator requests an install
 (`MSG_SNAPSHOT_INSTALL_REQUEST`) when a follower's `next_index` falls
 below the leader's WAL retention floor. That request is held open per
-follower for `SNAPSHOT_REQUEST_HOLD` steps: the follower's read-backs
+follower for `SNAPSHOT_REQUEST_HOLD_MS`: the follower's read-backs
 pause while it stands, a successful ack releases it, and the hold
 expiring re-raises it, so an unreachable follower costs one routed
 manifest per hold rather than one per step. The request carries the

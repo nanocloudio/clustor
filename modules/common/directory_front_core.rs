@@ -264,6 +264,22 @@ impl FrontCore {
         None
     }
 
+    /// When the next request falls due (see [`due`](Self::due)): `0` for
+    /// one never sent, else the earliest unanswered send plus `retry_ms`.
+    pub fn next_due_at(&self) -> Option<u64> {
+        self.pending
+            .iter()
+            .filter(|p| p.used)
+            .map(|p| {
+                if p.sent {
+                    p.sent_ms.saturating_add(self.retry_ms)
+                } else {
+                    0
+                }
+            })
+            .min()
+    }
+
     /// Slot `i`'s request went out at `now`.
     pub fn sent(&mut self, i: usize, now: u64) {
         let p = &mut self.pending[i];

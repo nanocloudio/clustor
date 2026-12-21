@@ -54,8 +54,11 @@ pub mod replica_facade;
 #[path = "../../common/committed_core.rs"]
 pub mod committed_core;
 
+#[path = "../../common/wake.rs"]
+pub mod wake;
 #[path = "../../common/wal_frame.rs"]
 pub mod wal_frame;
+use wake::Wake;
 
 use committed_core::{Capture, CommittedCore, Install, Next};
 use wire_channels::Read;
@@ -113,8 +116,6 @@ struct ModuleState {
     used: usize,
 
     applied_count: u32,
-    /// Steps a gap held the stream (an image may still close it).
-    gap_steps: u32,
     installs: u32,
     snapshot_chunks_out: u32,
     last_heartbeat_ms: u64,
@@ -164,7 +165,6 @@ pub extern "C" fn module_new(
         s.parts = [NO_PART; MAX_PARTITIONS];
         s.used = 0;
         s.applied_count = 0;
-        s.gap_steps = 0;
         s.installs = 0;
         s.snapshot_chunks_out = 0;
         s.last_heartbeat_ms = 0;
@@ -209,11 +209,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
-        let mut worked = false;
-
         // 1) Images and capture requests first: an image that closes a
         //    gap lets the held entry apply in this same step.
-        worked |= drain_snapshot_ctl(s, sys);
+        drain_snapshot_ctl(s, sys);
         answer(s, sys);
 
         // 2) Committed entries: peek, judge, apply, then take the frame.
@@ -246,12 +244,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     s.applied_count = s.applied_count.saturating_add(1);
                 }
                 Ok(Next::Duplicate { .. }) => {}
-                Ok(Next::Gap { .. }) => {
-                    // Leave it: an image may be on its way. Counted per
-                    // step so a stream that truly lost entries shows.
-                    s.gap_steps = s.gap_steps.saturating_add(1);
-                    take = false;
-                }
+                // Leave it: an image may be on its way.
+                Ok(Next::Gap { .. }) => take = false,
                 Ok(Next::Hold { .. }) => take = false,
                 // A frame no partition can place, or a producer that
                 // broke order: drop it and say so.
@@ -261,24 +255,23 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 break;
             }
             wire_channels::discard_msg(sys, s.in_entries, plen);
-            worked = true;
         }
 
+        // The state line is this module's output (the replicas are compared
+        // by it), so its clock runs whether or not telemetry is collected.
         heartbeat(s, sys);
-
-        if worked {
-            dev_report_step_effect(sys, step_effect::WORK_DONE);
-        }
+        let mut w = Wake::new(dev_millis(sys));
+        w.after(s.last_heartbeat_ms, HEARTBEAT_INTERVAL_MS);
+        w.arm(sys);
         StepReturn::Continue
     }
 }
 
-/// Drain image frames and capture requests. True when a frame was taken.
+/// Drain image frames and capture requests.
 ///
 /// # Safety
 /// `sys` must reach live kernel routines.
-unsafe fn drain_snapshot_ctl(s: &mut ModuleState, sys: &SyscallTable) -> bool {
-    let mut worked = false;
+unsafe fn drain_snapshot_ctl(s: &mut ModuleState, sys: &SyscallTable) {
     for _ in 0..4 {
         // A partition's state must not change under a capture it owes, so
         // the next frame waits for that, unless its image is half-fed: the
@@ -300,7 +293,6 @@ unsafe fn drain_snapshot_ctl(s: &mut ModuleState, sys: &SyscallTable) -> bool {
                 Read::Empty => break,
                 Read::Oversize(_) => continue,
             };
-        worked = true;
         let Some(i) = part(s, pid) else {
             dev_log(sys, 1, b"[example] too many partitions".as_ptr(), 29);
             continue;
@@ -339,7 +331,6 @@ unsafe fn drain_snapshot_ctl(s: &mut ModuleState, sys: &SyscallTable) -> bool {
             Err(_) => dev_log(sys, 1, b"[example] bad image".as_ptr(), 19),
         }
     }
-    worked
 }
 
 /// Send what each partition owes durability: a capture, the whole state in

@@ -79,7 +79,7 @@ use super::abi::contracts::exchange::{
 use super::abi::contracts::exchange_http as eh;
 use super::abi::SyscallTable;
 use super::ExchangeOutbox;
-use super::{dev_log, dev_millis, dev_report_step_effect, step_effect};
+use super::{dev_log, dev_millis};
 use super::{health, http_admin, ring_metrics, wire, wire_channels};
 
 /// Bound on the `/status` text: some ten partitions' lines.
@@ -302,6 +302,10 @@ pub struct Http {
     req_frame: [u8; RECORD_MAX],
     resp_frame: [u8; RECORD_MAX],
     outbox: ExchangeOutbox,
+    /// The answer a record `out_response` can never carry was refused
+    /// with; 0 when none was. Nothing more is answered once it is set, and
+    /// the step fails with it.
+    refused: i32,
 
     /// Sequence stamped as the conn id of HTTP-origin admin envelopes
     /// (`[conn_id:u16 LE]`); the admin component answers on it, and
@@ -359,6 +363,7 @@ pub unsafe fn init(h: &mut Http) {
     h.requests = Requests::new();
     h.awaiting = [AwaitBody::empty(); REQ_SLOTS];
     h.outbox = ExchangeOutbox::new();
+    h.refused = 0;
     h.admin_seq = 0;
     h.admin_slots = [AdminSlot::empty(); ADMIN_INFLIGHT];
     h.bodies_refused = 0;
@@ -391,10 +396,22 @@ pub unsafe fn init(h: &mut Http) {
 /// Caller must hold an exclusive `&mut Http` and a valid
 /// `&SyscallTable` per the module ABI.
 pub unsafe fn ready_to_answer(h: &mut Http, sys: &SyscallTable) -> bool {
-    if h.out_response < 0 {
+    if h.out_response < 0 || h.refused != 0 {
         return false;
     }
-    h.outbox.flush(sys, h.out_response, &h.resp_frame)
+    match h.outbox.flush(sys, h.out_response, &h.resp_frame) {
+        Ok(clear) => clear,
+        Err(rc) => {
+            h.refused = rc;
+            false
+        }
+    }
+}
+
+/// The answer a record `out_response` can never carry was refused with,
+/// or 0. The step fails with it.
+pub fn refused(h: &Http) -> i32 {
+    h.refused
 }
 
 /// Consume the burst flag: whether this component advanced a
@@ -405,9 +422,15 @@ pub fn take_worked(h: &mut Http) -> bool {
     w
 }
 
-/// Place the `len`-byte record composed in `resp_frame`, or hold it.
+/// Place the `len`-byte record composed in `resp_frame`, or hold it. One
+/// that can never land is recorded in `refused`.
 unsafe fn place(h: &mut Http, sys: &SyscallTable, len: usize) {
-    h.outbox.send(sys, h.out_response, &h.resp_frame, len);
+    if h.refused != 0 {
+        return;
+    }
+    if let Err(rc) = h.outbox.send(sys, h.out_response, &h.resp_frame, len) {
+        h.refused = rc;
+    }
     h.worked = 1;
 }
 
@@ -837,6 +860,32 @@ pub unsafe fn next_applied(h: &mut Http, sys: &SyscallTable) -> Feedback {
     Feedback::Handled
 }
 
+/// The earliest deadline [`expire_step`] acts on: an admin outcome, a
+/// proposal or commit, or a request body still arriving.
+pub fn next_expiry_at(h: &Http) -> Option<u64> {
+    let admin = h
+        .admin_slots
+        .iter()
+        .filter(|a| a.live)
+        .map(|a| a.started_ms.saturating_add(ADMIN_TIMEOUT_MS));
+    let corr = h
+        .correlations
+        .iter()
+        .filter(|c| c.correlation_id != 0)
+        .map(|c| c.started_ms.saturating_add(HTTP_PROPOSAL_TIMEOUT_MS));
+    let idx = h
+        .indices
+        .iter()
+        .filter(|i| i.index != 0)
+        .map(|i| i.started_ms.saturating_add(HTTP_PROPOSAL_TIMEOUT_MS));
+    let body = h
+        .awaiting
+        .iter()
+        .filter(|a| a.id != ExchangeId::NONE)
+        .map(|a| a.started_ms.saturating_add(REQ_BODY_TIMEOUT_MS));
+    admin.chain(corr).chain(idx).chain(body).min()
+}
+
 /// One expiry check per step (a corr timeout, an index timeout, else a
 /// request body still arriving).
 /// The dispatch table gates the call on [`ready_to_answer`].
@@ -972,7 +1021,6 @@ pub unsafe fn on_request(
         }
         h.requests_handled = h.requests_handled.saturating_add(1);
         h.worked = 1;
-        dev_report_step_effect(sys, step_effect::WORK_DONE);
         return ReqOut::Done;
     }
 
@@ -986,7 +1034,6 @@ pub unsafe fn on_request(
             finish(h, sys, id, 400, b"query takes partition=<id>");
             h.requests_handled = h.requests_handled.saturating_add(1);
             h.worked = 1;
-            dev_report_step_effect(sys, step_effect::WORK_DONE);
             return ReqOut::Done;
         };
         let out = match http_admin::admin_op_code(op_name) {
@@ -1025,7 +1072,6 @@ pub unsafe fn on_request(
         };
         h.requests_handled = h.requests_handled.saturating_add(1);
         h.worked = 1;
-        dev_report_step_effect(sys, step_effect::WORK_DONE);
         return out;
     }
 
@@ -1037,7 +1083,6 @@ pub unsafe fn on_request(
         };
         h.requests_handled = h.requests_handled.saturating_add(1);
         h.worked = 1;
-        dev_report_step_effect(sys, step_effect::WORK_DONE);
         return match from {
             Some(from) => ReqOut::Status { from },
             None => {
@@ -1057,7 +1102,6 @@ pub unsafe fn on_request(
     }
     h.requests_handled = h.requests_handled.saturating_add(1);
     h.worked = 1;
-    dev_report_step_effect(sys, step_effect::WORK_DONE);
     ReqOut::Done
 }
 

@@ -161,8 +161,6 @@ pub struct Codec {
     // State
     placement_epoch: types::Epoch,
     leader_id: u8, // 0xFF = unknown
-    requests_parsed: u32,
-    responses_sent: u32,
     reads_rejected: u32,
     /// Requests refused as larger than one log entry carries.
     too_large_rejected: u32,
@@ -206,8 +204,6 @@ pub unsafe fn init(c: &mut Codec) {
     c.min_epoch = 0;
     c.placement_epoch = 0;
     c.leader_id = LEADER_UNKNOWN;
-    c.requests_parsed = 0;
-    c.responses_sent = 0;
     c.reads_rejected = 0;
     c.too_large_rejected = 0;
     c.stale_epoch_rejected = 0;
@@ -241,10 +237,6 @@ pub unsafe fn init(c: &mut Codec) {
             origin: Origin::Wire,
         };
     }
-}
-
-pub fn work_count(c: &Codec) -> u32 {
-    c.requests_parsed.wrapping_add(c.responses_sent)
 }
 
 /// Per-step bound: placement/leader drains latest-wins (≤8 each),
@@ -288,6 +280,26 @@ unsafe fn expire_stale(c: &mut Codec, sys: &SyscallTable) {
     }
 }
 
+/// When the TTL sweep next has an entry to reclaim: the oldest live
+/// entry's expiry, no sooner than the sweep's own interval allows. `None`
+/// while no entry is live.
+pub fn next_expiry_at(c: &Codec) -> Option<u64> {
+    let corr = c
+        .corr_ring
+        .iter()
+        .filter(|e| e.corr_id != 0)
+        .map(|e| e.born_ms);
+    let idx = c
+        .idx_ring
+        .iter()
+        .filter(|e| e.wal_index != 0)
+        .map(|e| e.born_ms);
+    let born = corr.chain(idx).min()?;
+    // The sweep reclaims strictly past the TTL.
+    let expiry = born.saturating_add(CORR_TTL_MS + 1);
+    Some(expiry.max(c.last_ttl_sweep_ms.saturating_add(CORR_SWEEP_INTERVAL_MS)))
+}
+
 /// Purge every correlation entry bound to a closed wire connection —
 /// the dispatch table calls this on the surface's
 /// [`super::surface::Inbound::ConnClosed`] notice. peer_router reuses
@@ -305,13 +317,6 @@ pub fn purge_conn(c: &mut Codec, conn_id: u16) {
             slot.wal_index = 0;
         }
     }
-}
-
-/// Count one response actually written by the surface on this
-/// codec's behalf — the dispatch table reports the send outcome back
-/// so `work_count` keeps its meaning.
-pub fn note_response_sent(c: &mut Codec) {
-    c.responses_sent += 1;
 }
 
 unsafe fn drain_placement(c: &mut Codec, sys: &SyscallTable) {
@@ -658,7 +663,6 @@ pub unsafe fn on_request(
                 ));
             }
             put_corr(c, corr_id, conn_id, origin, dev_millis(sys));
-            c.requests_parsed += 1;
             Route::Done
         }
         // Default: treat as a write proposal.
@@ -705,7 +709,6 @@ pub unsafe fn on_request(
             put_corr(c, corr_id, conn_id, origin, dev_millis(sys));
             proposal_out[0..8].copy_from_slice(&corr_id.to_le_bytes());
             proposal_out[8..total].copy_from_slice(&body[..body_len]);
-            c.requests_parsed += 1;
             Route::Propose(total)
         }
     }

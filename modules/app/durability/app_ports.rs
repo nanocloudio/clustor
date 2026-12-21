@@ -229,3 +229,18 @@ unsafe fn drain_bodies<T: Hosted>(
     }
     false
 }
+
+/// When a transfer chunk blocked at the head of the body port is given up
+/// (`EXPORT_BLOCK_MS`), or `None` while none is.
+#[must_use]
+pub fn next_due(p: &AppPorts) -> Option<u64> {
+    let since = p.blocked_since_ms.filter(|_| p.capture.held.is_some())?;
+    Some(since.saturating_add(EXPORT_BLOCK_MS + 1))
+}
+
+/// A mark over whose turns the app's ports are, for the engine's.
+#[must_use]
+pub fn mark(p: &AppPorts) -> u64 {
+    let turn = |t: &Turn| u64::from(t.held.map_or(0xFF, |i| i)) | u64::from(t.next) << 8;
+    turn(&p.capture) | turn(&p.export) << 16 | u64::from(p.blocked_since_ms.is_some()) << 32
+}

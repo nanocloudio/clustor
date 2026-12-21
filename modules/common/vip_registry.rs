@@ -759,6 +759,18 @@ impl SeedPacer {
         }
     }
 
+    /// When [`next`](Self::next) gives up on a proposal raft never placed:
+    /// the in-flight `SEED`, else the in-flight barrier.
+    pub fn retry_at(&self) -> Option<u64> {
+        if self.seed_corr != 0 {
+            (self.seed_idx == 0).then(|| self.seed_ms.saturating_add(VB_SEED_RETRY_MS + 1))
+        } else if self.barrier_corr != 0 && self.barrier_idx == 0 {
+            Some(self.barrier_ms.saturating_add(VB_SEED_RETRY_MS + 1))
+        } else {
+            None
+        }
+    }
+
     /// The barrier went out under correlation `corr` at `now_ms`.
     pub fn barrier_proposed(&mut self, corr: u64, now_ms: u64) {
         self.barrier_corr = corr;

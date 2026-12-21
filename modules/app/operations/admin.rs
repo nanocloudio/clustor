@@ -43,7 +43,7 @@
 
 use super::abi::SyscallTable;
 use super::partitions::{self, Partitions};
-use super::{dev_log, dev_micros, dev_report_step_effect, step_effect};
+use super::{dev_log, dev_micros};
 use super::{wire, wire_channels};
 
 const CMD_RING: usize = 16;
@@ -383,17 +383,14 @@ pub unsafe fn on_command(
                 emit_admin_response(a, sys, conn_id, wire::ADMIN_STATUS_REJECTED, origin);
                 return;
             }
-            if a.out_proposal >= 0
-                && cmd.len() > 1
-                && wire_channels::writable(sys, a.out_proposal)
-                && wire_channels::channel_write_msg(
+            if a.out_proposal >= 0 && cmd.len() > 1 && wire_channels::writable(sys, a.out_proposal)
+            {
+                let _ = wire_channels::channel_write_msg(
                     sys,
                     a.out_proposal,
                     wire::MSG_CLIENT_PROPOSAL,
                     &cmd[1..],
-                ) > 0
-            {
-                dev_report_step_effect(sys, step_effect::WORK_DONE);
+                );
             }
             return;
         }

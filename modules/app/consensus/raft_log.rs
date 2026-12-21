@@ -649,7 +649,7 @@ pub(super) unsafe fn drain_wal_flushed(s: &mut Raft, sys: &SyscallTable) {
     // it that the log once reached further (`replay_lost`), so it is kept
     // in either layout.
     if s.persist_meta != 0
-        && s.meta_backoff_steps == 0
+        && dev_millis(sys) >= s.meta_backoff_until_ms
         && s.local_durable_index >= s.meta_persisted_durable.wrapping_add(META_PERSIST_STRIDE)
     {
         save_metadata(s, sys);

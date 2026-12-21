@@ -439,12 +439,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
-        let untagged = forward(s, sys, false);
-        let tagged = forward(s, sys, true);
-        // Any proposal taken: the step's effect for the pacer.
-        if untagged || tagged {
-            dev_report_step_effect(sys, step_effect::WORK_DONE);
-        }
+        forward(s, sys, false);
+        forward(s, sys, true);
         StepReturn::Continue
     }
 }

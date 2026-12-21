@@ -117,6 +117,15 @@ impl<const LEN: usize> CheckBarrier<LEN> {
         Assigned::Held
     }
 
+    /// When the oldest held check expires (strictly past [`CHECK_TTL_MS`]).
+    pub fn next_expiry_at(&self) -> Option<u64> {
+        self.slots
+            .iter()
+            .flatten()
+            .map(|h| h.born_ms.saturating_add(CHECK_TTL_MS + 1))
+            .min()
+    }
+
     /// Drop every check older than [`CHECK_TTL_MS`] at `now_ms`; the
     /// number dropped.
     pub fn expire(&mut self, now_ms: u64) -> u32 {

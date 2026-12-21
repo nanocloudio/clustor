@@ -60,8 +60,6 @@ pub struct Surface {
     /// wire clients.
     pub client_replies_unread: bool,
 
-    requests_routed: u32,
-    responses_sent: u32,
     /// One-slot retry stash: a fully-built response frame whose atomic
     /// `channel_write` refused AFTER the backing correlation entry was
     /// already retired (poll(OUT) only promises ">=1 byte free").
@@ -91,16 +89,10 @@ pub unsafe fn init(su: &mut Surface) {
     su.out_responses = -1;
     su.out_client_responses = -1;
     su.client_replies_unread = false;
-    su.requests_routed = 0;
-    su.responses_sent = 0;
     su.retry_len = 0;
     su.retry_port = -1;
     su.responses_dropped = 0;
     su.client_replies_discarded = 0;
-}
-
-pub fn work_count(su: &Surface) -> u32 {
-    su.requests_routed.wrapping_add(su.responses_sent)
 }
 
 /// Pull ONE inbound request off the `requests` port and route it by
@@ -186,7 +178,6 @@ pub unsafe fn next_request(su: &mut Surface, sys: &SyscallTable, out: &mut [u8; 
             // Raft's own traffic comes from peers, through `peer_router`;
             // a client's is dropped here, or the arm below would take it
             // for a proposal.
-            su.requests_routed += 1;
             Inbound::Handled
         }
         wire::MSG_ADMIN_COMMAND => {
@@ -195,7 +186,6 @@ pub unsafe fn next_request(su: &mut Surface, sys: &SyscallTable, out: &mut [u8; 
                 // correlate responses back to this connection.
                 let mut framed = [0u8; 2048];
                 if payload_end - payload_start > framed.len() - 2 {
-                    su.requests_routed += 1;
                     return Inbound::Oversize { conn_id };
                 }
                 framed[..2].copy_from_slice(&conn_id.to_le_bytes());
@@ -207,7 +197,6 @@ pub unsafe fn next_request(su: &mut Surface, sys: &SyscallTable, out: &mut [u8; 
                     msg_type,
                     &framed[..2 + pl],
                 );
-                su.requests_routed += 1;
             }
             Inbound::Handled
         }
@@ -222,13 +211,11 @@ pub unsafe fn next_request(su: &mut Surface, sys: &SyscallTable, out: &mut [u8; 
                 _ => wire::MSG_CLIENT_PROPOSAL,
             };
             if payload_end - payload_start > out.len() - 2 {
-                su.requests_routed += 1;
                 return Inbound::Oversize { conn_id };
             }
             out[..2].copy_from_slice(&conn_id.to_le_bytes());
             let pl = payload_end - payload_start;
             out[2..2 + pl].copy_from_slice(&su.msg_buf[payload_start..payload_start + pl]);
-            su.requests_routed += 1;
             Inbound::Client {
                 msg_type: routed_type,
                 len: 2 + pl,
@@ -376,7 +363,6 @@ pub unsafe fn send_response(
         0
     };
     if wrote == total as i32 {
-        su.responses_sent += 1;
         return true;
     }
     // The atomic write landed NOTHING and the correlation entry
@@ -412,7 +398,6 @@ unsafe fn flush_retry(su: &mut Surface, sys: &SyscallTable) -> bool {
     let wrote = wire_channels::write_record(sys, port, &su.retry_frame[..total]);
     if wrote == total as i32 {
         su.retry_len = 0;
-        su.responses_sent += 1;
         true
     } else {
         false

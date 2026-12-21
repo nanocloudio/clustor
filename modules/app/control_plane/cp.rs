@@ -109,6 +109,12 @@ pub fn set_tenant_quota(c: &mut Cp, tenant_id: u32, max_rate: u32) {
     c.tenants_dropped = c.tenants_dropped.wrapping_add(1);
 }
 
+/// When the next proof is due. One a full `out_proof` refused waits for
+/// that port to drain.
+pub fn next_fetch_at(c: &Cp) -> u64 {
+    c.last_fetch_ms.saturating_add(c.refresh_interval_ms)
+}
+
 /// Per-step bound: at most one proof + one tenant record + one
 /// capability manifest, on the refresh tick only.
 ///

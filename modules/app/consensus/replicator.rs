@@ -64,27 +64,65 @@ const MAX_PENDING_WAL_REQS: usize = 16;
 /// bounding what a NACK re-ships.
 const CATCHUP_WINDOW: u8 = 8;
 
-/// Steps a peer may owe an answer for what it was sent before the leader
-/// goes back to the last position the peer reported and sends again from
-/// there. Past a healthy round trip; a lost entry that anything follows is
-/// found sooner, by the peer's NACK.
-const UNANSWERED_STEPS: u16 = 100;
+/// How long, in ms, a peer may owe an answer for what it was sent before
+/// the leader goes back to the last position the peer reported and sends
+/// again from there. Past a healthy round trip, a follower's fsync
+/// included; a lost entry that anything follows is found sooner, by the
+/// peer's NACK.
+const UNANSWERED_MS: u32 = 400;
 
-/// Steps a peer's answers must have stood still before its NACK means the
-/// next entry was lost. A heartbeat names the leader's tip and travels on
-/// another channel than the entries, so one that overtakes them is denied
-/// by a peer that lacks nothing; under load that is every other step.
-const DENIED_STEPS: u16 = 20;
+/// How long, in ms, a peer's answers must have stood still before its NACK
+/// means the next entry was lost. A heartbeat names the leader's tip and
+/// travels on another channel than the entries, so one that overtakes them
+/// is denied by a peer that lacks nothing; under load that is most of them,
+/// so the wait spans a round trip with the follower's fsync in it.
+const DENIED_MS: u32 = 100;
+
+/// How long, in ms, a catch-up ship may go unacknowledged before its
+/// `inflight` slot is given back: comfortably past a healthy ack round
+/// trip.
+const INFLIGHT_DECAY_MS: u32 = 500;
+
+/// How often, in ms, a leader with peers asks the WAL for its tip + 1
+/// (see `Repl::tip_probe_at`).
+const TIP_PROBE_MS: u32 = 500;
+
+/// The replicator's clock: `dev_millis` as wrapping `u32` ms, never 0, which
+/// marks a clock that is not running.
+fn stamp(now: u64) -> u32 {
+    (now as u32).max(1)
+}
+
+/// Whether the clock read `now` has reached `at`.
+fn ms_due(now: u64, at: u32) -> bool {
+    (now as u32).wrapping_sub(at) as i32 >= 0
+}
+
+/// Milliseconds since `at` at `now`.
+fn ms_since(now: u64, at: u32) -> u32 {
+    (now as u32).wrapping_sub(at)
+}
+
+/// `at` (a [`stamp`]) on the module's `u64` millisecond clock read `now`:
+/// `now` once it has passed.
+fn ms_abs(now: u64, at: u32) -> u64 {
+    let ahead = at.wrapping_sub(now as u32) as i32;
+    if ahead <= 0 {
+        now
+    } else {
+        now + ahead as u64
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PeerState {
-    /// Steps since the last catch-up ship without an ack. Transit is
-    /// lossy (a momentarily-full consumer channel drops the frame and
-    /// no ack ever comes), so `inflight` must decay or the catch-up
-    /// gate deadlocks. ~500 steps ≈ 0.5 s at the 1 kHz metadata
-    /// domain, comfortably past a healthy ack round-trip.
-    inflight_age: u16,
+    /// When `inflight` last stood unanswered from (a [`stamp`]; 0 while
+    /// none is, or until the next step starts it). Transit is lossy (a
+    /// momentarily-full consumer channel drops the frame and no ack ever
+    /// comes), so `inflight` must decay after [`INFLIGHT_DECAY_MS`] or the
+    /// catch-up gate deadlocks.
+    inflight_at: u32,
     /// The next entry to send: it moves when an entry is sent, not when
     /// the peer answers, so an entry on its way is not read back and sent
     /// again. An answer that denies it (`rewind`) moves it back.
@@ -94,9 +132,9 @@ struct PeerState {
     /// Every live entry from here to `Repl::live_tip` was written to this
     /// peer, in order, since it last denied one; 0 before any was.
     stream_from: Index,
-    /// Steps `next_index` has been ahead of `answered_next` with no
-    /// answer that moved it.
-    unanswered: u16,
+    /// Since when `next_index` has been ahead of `answered_next` with no
+    /// answer that moved it (a [`stamp`]; 0 while it is not).
+    unanswered_at: u32,
     match_index: Index,
     /// Catch-up AppendEntries shipped and not yet answered, capped at
     /// `CATCHUP_WINDOW`.
@@ -113,14 +151,15 @@ struct PeerState {
     /// via WAL read-back or by recording the per-batch tip.
     prev_log_index: Index,
     prev_log_term: Term,
-    /// Steps left on an outstanding snapshot install request. Non-zero
-    /// holds this peer's WAL read-backs: the WAL has already said it no
+    /// When an outstanding snapshot install request's hold ends (a
+    /// [`stamp`]; 0 with none outstanding). Non-zero holds this peer's WAL
+    /// read-backs: the WAL has already said it no
     /// longer serves the peer's `next_index`, so re-asking every step
     /// only turns each NOT_FOUND into another install request and
     /// another manifest on the wire. A successful ack clears it; the
     /// countdown re-arms the request for a peer whose link is down or
     /// whose install was lost.
-    snapshot_hold: u16,
+    snapshot_hold_until: u32,
     /// When this peer last answered an AppendEntries (ack, nack or
     /// busy), in `dev_millis`; 0 before it has. An install is asked for
     /// only for a peer heard within `Repl::peer_silent_ms`.
@@ -141,15 +180,15 @@ impl PeerState {
             next_index: 0,
             answered_next: 0,
             stream_from: 0,
-            unanswered: 0,
+            unanswered_at: 0,
             match_index: 0,
             inflight: 0,
-            inflight_age: 0,
+            inflight_at: 0,
             active: false,
             voting: false,
             prev_log_index: 0,
             prev_log_term: 0,
-            snapshot_hold: 0,
+            snapshot_hold_until: 0,
             heard_ms: 0,
         }
     }
@@ -177,11 +216,12 @@ struct PendingWalReq {
     peer: u8,
     /// Index requested (= peer.next_index - 1 at issue time).
     wal_index: u64,
-    /// Steps this request has been outstanding. The WAL round-trip can
-    /// span several steps (module scheduling is not same-step), so an
-    /// in-flight slot must keep its `request_id` stable until the reply
-    /// arrives or the TTL expires — see `issue_wal_request`.
-    age: u16,
+    /// When this request went out (a [`stamp`]; 0 until the step's TTL
+    /// sweep starts it). The WAL round-trip can span several steps
+    /// (module scheduling is not same-step), so an in-flight slot must keep
+    /// its `request_id` stable until the reply arrives or the TTL expires —
+    /// see `issue_wal_request`.
+    born_at: u32,
 }
 
 impl PendingWalReq {
@@ -190,24 +230,24 @@ impl PendingWalReq {
             request_id: 0,
             peer: 0xFF,
             wal_index: 0,
-            age: 0,
+            born_at: 0,
         }
     }
 }
 
-/// Steps before an unanswered WAL request slot is freed for reissue.
+/// Milliseconds before an unanswered WAL request slot is freed for reissue.
 /// Covers a lost round-trip (request or reply dropped on a full
 /// channel) without letting the per-step catch-up renudge invalidate a
 /// reply that is merely still in transit. Matches the inflight-decay
-/// horizon (`PeerState::inflight_age`).
-const PENDING_WAL_REQ_TTL: u16 = 500;
+/// horizon ([`INFLIGHT_DECAY_MS`]).
+const PENDING_WAL_REQ_TTL_MS: u32 = 500;
 
-/// Steps a snapshot install request stays outstanding for a peer
+/// Milliseconds a snapshot install request stays outstanding for a peer
 /// before the next NOT_FOUND may raise another. One manifest per hold
 /// per lagging peer is the ceiling on install traffic; a peer that
 /// installs acks well inside it, and one that cannot be reached costs
 /// one routed frame per hold instead of one per step.
-const SNAPSHOT_REQUEST_HOLD: u16 = 500;
+const SNAPSHOT_REQUEST_HOLD_MS: u32 = 500;
 
 /// Compile-time bound on `Repl`, held once per hosted group.
 /// The kernel allocates module state from its declared size and no linker
@@ -337,11 +377,15 @@ pub struct Repl {
     /// is no re-emit), so `last_emitted_index` can freeze behind the
     /// WAL. A periodic read-back for tip+1 against the local WAL
     /// advances the tip from the durable source instead.
-    tip_probe_cooldown: u16,
+    tip_probe_at: u32,
     /// Consecutive leader steps that bailed out because `last_emitted_index`
     /// is still 0 — i.e. the WAL has never answered a tip probe, so this
     /// leader is replicating nothing. Reset the moment a tip resolves.
     tip_unresolved: u32,
+    /// Since when the tip has been unresolved (a [`stamp`]; 0 while it is
+    /// resolved), and whether the alarm for it has been raised.
+    tip_unresolved_at: u32,
+    tip_alarmed: bool,
     /// Snapshot-install escalations that could not be emitted because
     /// `snapshot_request` is unwired. Non-zero means some follower is beyond
     /// this WAL's read-back retention and CANNOT be recovered by this graph.
@@ -432,8 +476,10 @@ pub fn init(s: &mut Repl) {
     s.rpcs_sent = 0;
     s.acks_received = 0;
     s.nacks_received = 0;
-    s.tip_probe_cooldown = 0;
+    s.tip_probe_at = 0;
     s.tip_unresolved = 0;
+    s.tip_unresolved_at = 0;
+    s.tip_alarmed = false;
     s.snapshot_escalations_dropped = 0;
     s.peer_silent_ms = 450;
     s.backpressure_responses = 0;
@@ -511,10 +557,10 @@ fn forget_progress(s: &mut Repl) {
         p.next_index = 0;
         p.answered_next = 0;
         p.stream_from = 0;
-        p.unanswered = 0;
+        p.unanswered_at = 0;
         p.inflight = 0;
-        p.inflight_age = 0;
-        p.snapshot_hold = 0;
+        p.inflight_at = 0;
+        p.snapshot_hold_until = 0;
     }
     s.live_tip = 0;
     s.match_out = [0; MAX_NODES];
@@ -531,7 +577,7 @@ fn note_answer(p: &mut PeerState, live_tip: Index, index: Index) {
     let next = index.saturating_add(1);
     if next > p.answered_next {
         p.answered_next = next;
-        p.unanswered = 0;
+        p.unanswered_at = 0;
     }
     p.next_index = p.next_index.max(next);
     if p.stream_from != 0 && p.stream_from <= next {
@@ -545,19 +591,20 @@ fn rewind(p: &mut PeerState, live_tip: Index, next: Index) {
     p.next_index = next;
     p.answered_next = next;
     p.stream_from = live_tip.saturating_add(1);
-    p.unanswered = 0;
+    p.unanswered_at = 0;
 }
 
 /// The peer denied an append, its log ending before `next`. True when the
 /// entries from there are to be sent again: they never were, or the peer
-/// gave up ground, or it has stood still for `DENIED_STEPS` since.
-fn note_denied(p: &mut PeerState, live_tip: Index, next: Index) -> bool {
+/// gave up ground, or it has stood still for `DENIED_MS` since.
+fn note_denied(p: &mut PeerState, live_tip: Index, next: Index, now: u64) -> bool {
     if next > p.answered_next {
-        p.unanswered = 0;
+        p.unanswered_at = 0;
         p.answered_next = next;
     }
     let on_its_way = p.next_index > next && next == p.answered_next;
-    if on_its_way && p.unanswered < DENIED_STEPS {
+    let stood = p.unanswered_at != 0 && ms_since(now, p.unanswered_at) >= DENIED_MS;
+    if on_its_way && !stood {
         return false;
     }
     rewind(p, live_tip, next);
@@ -613,7 +660,8 @@ pub unsafe fn step(s: &mut Repl, ae: &mut SeamRing<8192>, sys: &SyscallTable) {
     replicate_entries(s, sys, ae);
 
     // 2. Process ack responses from peers
-    process_acks(s, sys);
+    let now = dev_millis(sys);
+    process_acks(s, sys, now);
 
     // 3. WAL read-back replies are delivered by the dispatch table's
     //    entry_reply demux via `on_wal_reply` (bit-31-clear request-id
@@ -626,7 +674,7 @@ pub unsafe fn step(s: &mut Repl, ae: &mut SeamRing<8192>, sys: &SyscallTable) {
     //     targeted read-backs; driving them here (not just on ack events)
     //     keeps catch-up converging even when a follower's acks stall
     //     under load. Deduped by the pending table, so this can't pile up.
-    drive_catchup(s, sys);
+    drive_catchup(s, sys, now);
 
     // 4. Forward snapshot chunks
     forward_snapshots(s, sys);
@@ -732,7 +780,7 @@ unsafe fn replicate_entries(s: &mut Repl, sys: &SyscallTable, ae: &mut SeamRing<
 /// `&Repl` where the signature uses one) and supply a valid
 /// `&SyscallTable` whose function pointers reach live kernel
 /// routines per the module ABI in `fluxor_abi`.
-unsafe fn process_acks(s: &mut Repl, sys: &SyscallTable) {
+unsafe fn process_acks(s: &mut Repl, sys: &SyscallTable, now: u64) {
     if s.in_ack < 0 {
         return;
     }
@@ -868,11 +916,11 @@ unsafe fn process_acks(s: &mut Repl, sys: &SyscallTable) {
                         if peer.inflight > 0 {
                             peer.inflight -= 1;
                         }
-                        peer.inflight_age = 0;
+                        peer.inflight_at = 0;
                         // A successful ack places the peer: whatever
                         // install was outstanding is either done or
                         // no longer the shortest path forward.
-                        peer.snapshot_hold = 0;
+                        peer.snapshot_hold_until = 0;
                         if index > peer.match_index {
                             peer.match_index = index;
                         }
@@ -922,7 +970,7 @@ unsafe fn process_acks(s: &mut Repl, sys: &SyscallTable) {
                         if peer.inflight > 0 {
                             peer.inflight -= 1;
                         }
-                        peer.inflight_age = 0;
+                        peer.inflight_at = 0;
                         if peer.next_index > index.saturating_add(1) {
                             rewind(peer, s.live_tip, index.saturating_add(1));
                         }
@@ -943,14 +991,14 @@ unsafe fn process_acks(s: &mut Repl, sys: &SyscallTable) {
                         if peer.inflight > 0 {
                             peer.inflight -= 1;
                         }
-                        peer.inflight_age = 0;
+                        peer.inflight_at = 0;
                         s.nacks_received = s.nacks_received.saturating_add(1);
                         let new_next = index.saturating_add(1).max(1);
                         // Read back the entry the follower is MISSING — the one
                         // at next_index (the first it doesn't have), NOT
                         // next_index-1 (an entry it already holds, which would
                         // replay idempotently and never advance it).
-                        if note_denied(peer, s.live_tip, new_next) {
+                        if note_denied(peer, s.live_tip, new_next, now) {
                             issue_wal_request(s, sys, replica, new_next);
                         }
                     }
@@ -1000,7 +1048,7 @@ unsafe fn process_acks(s: &mut Repl, sys: &SyscallTable) {
 /// Caller must hold an exclusive `&mut Repl` and supply a
 /// `&SyscallTable` whose function pointers reach live kernel routines per
 /// `fluxor_abi`.
-unsafe fn drive_catchup(s: &mut Repl, sys: &SyscallTable) {
+unsafe fn drive_catchup(s: &mut Repl, sys: &SyscallTable, now: u64) {
     // TTL sweep: free request slots whose round-trip evidently died
     // (request or reply dropped on a full channel) so the renudge below
     // can reissue them. In-transit replies keep their slot — and its
@@ -1008,27 +1056,29 @@ unsafe fn drive_catchup(s: &mut Repl, sys: &SyscallTable) {
     // age even while no peer is active.
     for slot in s.pending.iter_mut() {
         if slot.peer != 0xFF {
-            slot.age = slot.age.saturating_add(1);
-            if slot.age >= PENDING_WAL_REQ_TTL {
+            if slot.born_at == 0 {
+                slot.born_at = stamp(now);
+            } else if ms_since(now, slot.born_at) >= PENDING_WAL_REQ_TTL_MS {
                 *slot = PendingWalReq::zero();
             }
         }
     }
 
-    // Inflight decay (see PeerState::inflight_age). Must run before every
+    // Inflight decay (see PeerState::inflight_at). Must run before every
     // early return below, or a slot left at inflight >= 1 across an
     // unresolved tip or a leadership change never ages out and blocks that
     // peer's catch-up.
     for i in 0..MAX_NODES {
         if s.peers[i].inflight > 0 {
-            s.peers[i].inflight_age = s.peers[i].inflight_age.saturating_add(1);
-            if s.peers[i].inflight_age >= 500 {
+            if s.peers[i].inflight_at == 0 {
+                s.peers[i].inflight_at = stamp(now);
+            } else if ms_since(now, s.peers[i].inflight_at) >= INFLIGHT_DECAY_MS {
                 s.peers[i].inflight = 0;
-                s.peers[i].inflight_age = 0;
+                s.peers[i].inflight_at = 0;
             }
         }
-        if s.peers[i].snapshot_hold > 0 {
-            s.peers[i].snapshot_hold -= 1;
+        if s.peers[i].snapshot_hold_until != 0 && ms_due(now, s.peers[i].snapshot_hold_until) {
+            s.peers[i].snapshot_hold_until = 0;
         }
     }
 
@@ -1048,13 +1098,11 @@ unsafe fn drive_catchup(s: &mut Repl, sys: &SyscallTable) {
         return;
     }
 
-    // Tip probe (see `tip_probe_cooldown`): every ~500 steps ask the WAL
-    // for tip+1. PROBE_PEER replies advance the tip; the true tip is
-    // answered "not here yet" and costs one small round-trip.
-    if s.tip_probe_cooldown > 0 {
-        s.tip_probe_cooldown -= 1;
-    } else {
-        s.tip_probe_cooldown = 500;
+    // Tip probe (see `tip_probe_at`): every TIP_PROBE_MS ask the WAL for
+    // tip+1. PROBE_PEER replies advance the tip; the true tip is answered
+    // "not here yet" and costs one small round-trip.
+    if s.tip_probe_at == 0 || ms_due(now, s.tip_probe_at) {
+        s.tip_probe_at = stamp(now.saturating_add(u64::from(TIP_PROBE_MS)));
         let probe_idx = s.last_emitted_index.saturating_add(1);
         issue_wal_request(s, sys, PROBE_PEER, probe_idx);
     }
@@ -1066,7 +1114,11 @@ unsafe fn drive_catchup(s: &mut Repl, sys: &SyscallTable) {
         // never answered my probe" are distinguishable, and say so once it
         // is clearly not a cold start.
         s.tip_unresolved = s.tip_unresolved.saturating_add(1);
-        if s.tip_unresolved == TIP_UNRESOLVED_ALARM {
+        if s.tip_unresolved_at == 0 {
+            s.tip_unresolved_at = stamp(now);
+        }
+        if !s.tip_alarmed && ms_since(now, s.tip_unresolved_at) >= TIP_UNRESOLVED_ALARM_MS {
+            s.tip_alarmed = true;
             dev_log(
                 sys,
                 1,
@@ -1077,6 +1129,8 @@ unsafe fn drive_catchup(s: &mut Repl, sys: &SyscallTable) {
         return;
     }
     s.tip_unresolved = 0;
+    s.tip_unresolved_at = 0;
+    s.tip_alarmed = false;
     for i in 0..MAX_NODES {
         if i == s.self_id as usize {
             continue;
@@ -1086,13 +1140,15 @@ unsafe fn drive_catchup(s: &mut Repl, sys: &SyscallTable) {
         }
         let peer = &mut s.peers[i];
         if peer.next_index > peer.answered_next {
-            peer.unanswered = peer.unanswered.saturating_add(1);
-            if peer.unanswered >= UNANSWERED_STEPS && peer.answered_next != 0 {
+            if peer.unanswered_at == 0 {
+                peer.unanswered_at = stamp(now);
+            } else if ms_since(now, peer.unanswered_at) >= UNANSWERED_MS && peer.answered_next != 0
+            {
                 let from = peer.answered_next;
                 rewind(peer, s.live_tip, from);
             }
         } else {
-            peer.unanswered = 0;
+            peer.unanswered_at = 0;
         }
         nudge_catchup(s, sys, i as u8);
     }
@@ -1135,10 +1191,11 @@ unsafe fn nudge_catchup(s: &mut Repl, sys: &SyscallTable, peer: u8) {
 /// Pseudo peer id for tip probes (never a real replica slot).
 const PROBE_PEER: u8 = 0xFE;
 
-/// Consecutive tip-unresolved leader steps before we log. Probes are issued
-/// every ~500 steps, so this is several probe intervals — well past any cold
-/// start, and only reached when the WAL genuinely never replies.
-const TIP_UNRESOLVED_ALARM: u32 = 2000;
+/// Milliseconds the tip may stay unresolved on a leader before we log.
+/// Probes go out every [`TIP_PROBE_MS`], so this is several probe intervals
+/// — well past any cold start, and only reached when the WAL genuinely
+/// never replies.
+const TIP_UNRESOLVED_ALARM_MS: u32 = 2000;
 
 unsafe fn issue_wal_request(s: &mut Repl, sys: &SyscallTable, peer: u8, wal_index: u64) {
     if s.out_wal_request < 0 || wal_index == 0 {
@@ -1150,7 +1207,7 @@ unsafe fn issue_wal_request(s: &mut Repl, sys: &SyscallTable, peer: u8, wal_inde
     // the acks round-trip. Probes are exempt (they don't ship).
     if peer != PROBE_PEER && (peer as usize) < MAX_NODES {
         let state = &s.peers[peer as usize];
-        if state.inflight >= CATCHUP_WINDOW || state.snapshot_hold > 0 {
+        if state.inflight >= CATCHUP_WINDOW || state.snapshot_hold_until != 0 {
             return;
         }
     }
@@ -1190,7 +1247,7 @@ unsafe fn issue_wal_request(s: &mut Repl, sys: &SyscallTable, peer: u8, wal_inde
         request_id,
         peer,
         wal_index,
-        age: 0,
+        born_at: 0,
     };
 
     if !wire_channels::writable(sys, s.out_wal_request) {
@@ -1248,15 +1305,15 @@ pub unsafe fn on_voter_set(
                 next_index: s.last_emitted_index.max(1),
                 answered_next: s.last_emitted_index.max(1),
                 stream_from: 0,
-                unanswered: 0,
+                unanswered_at: 0,
                 match_index: 0,
                 inflight: 0,
-                inflight_age: 0,
+                inflight_at: 0,
                 active: true,
                 voting: false,
                 prev_log_index: 0,
                 prev_log_term: 0,
-                snapshot_hold: 0,
+                snapshot_hold_until: 0,
                 heard_ms: 0,
             };
             dev_log(sys, 3, b"[repl] new peer".as_ptr(), 15);
@@ -1426,10 +1483,12 @@ pub unsafe fn on_wal_reply(s: &mut Repl, sys: &SyscallTable, msg: &[u8], plen: u
     // next append at the tip repairs it. An empty BODY with a real term
     // is a leader-election no-op entry and ships like any other.
     if term == 0 {
-        if index <= s.last_emitted_index && s.peers[peer as usize].snapshot_hold == 0 {
-            s.peers[peer as usize].snapshot_hold = SNAPSHOT_REQUEST_HOLD;
+        if index <= s.last_emitted_index && s.peers[peer as usize].snapshot_hold_until == 0 {
+            let now = dev_millis(sys);
+            s.peers[peer as usize].snapshot_hold_until =
+                stamp(now.saturating_add(u64::from(SNAPSHOT_REQUEST_HOLD_MS)));
             let heard = s.peers[peer as usize].heard_ms;
-            if heard != 0 && dev_millis(sys).saturating_sub(heard) < s.peer_silent_ms {
+            if heard != 0 && now.saturating_sub(heard) < s.peer_silent_ms {
                 request_snapshot_install(s, sys, peer);
             }
         }
@@ -1491,7 +1550,7 @@ pub unsafe fn on_wal_reply(s: &mut Repl, sys: &SyscallTable, msg: &[u8], plen: u
         s.catchup_sent = s.catchup_sent.saturating_add(1);
         s.rpcs_sent = s.rpcs_sent.saturating_add(1);
         s.peers[peer as usize].inflight = s.peers[peer as usize].inflight.saturating_add(1);
-        s.peers[peer as usize].inflight_age = 0;
+        s.peers[peer as usize].inflight_at = 0;
         let peer_state = &mut s.peers[peer as usize];
         if peer_state.next_index == index {
             peer_state.next_index = index.saturating_add(1);
@@ -1647,6 +1706,53 @@ pub fn samples(s: &Repl) -> [ring_metrics::Sample; METRICS] {
         // AppendEntries answers and snapshot installs.
         ring_metrics::counter("repl_epoch_refused", i64::from(s.epoch_refused)),
     ]
+}
+
+/// The earliest time a replicator step has timed work: an unacknowledged
+/// ship given back, a WAL request slot freed, a snapshot hold ended, a
+/// peer that went unanswered sent again, or the next tip probe. `None`
+/// while nothing waits on the clock.
+#[must_use]
+pub fn next_due(s: &Repl, now: u64) -> Option<u64> {
+    let mut at = u64::MAX;
+    let mut after = |from: u32, ms: u32| {
+        if from != 0 {
+            at = at.min(ms_abs(now, from.wrapping_add(ms)));
+        }
+    };
+    for slot in s.pending.iter().filter(|p| p.peer != 0xFF) {
+        after(slot.born_at, PENDING_WAL_REQ_TTL_MS);
+    }
+    let leading = s.is_leader && s.peers.iter().any(|p| p.active);
+    for peer in &s.peers {
+        if peer.inflight > 0 {
+            after(peer.inflight_at, INFLIGHT_DECAY_MS);
+        }
+        after(peer.snapshot_hold_until, 0);
+        if leading && peer.active && peer.answered_next != 0 {
+            after(peer.unanswered_at, UNANSWERED_MS);
+        }
+    }
+    if leading {
+        after(s.tip_probe_at, 0);
+        if !s.tip_alarmed {
+            after(s.tip_unresolved_at, TIP_UNRESOLVED_ALARM_MS);
+        }
+    }
+    (at != u64::MAX).then_some(at)
+}
+
+/// Whether the replicator holds work a step would take now: frames queued
+/// in its inboxes behind no refused write, a higher term to hand to raft,
+/// or a clock started lazily that the next step starts.
+#[must_use]
+pub fn wants_step(s: &Repl) -> bool {
+    let lazy = s.pending.iter().any(|p| p.peer != 0xFF && p.born_at == 0)
+        || s.peers.iter().any(|p| p.inflight > 0 && p.inflight_at == 0);
+    s.term_hint_out.is_some()
+        || lazy
+        || (!s.import_held && !s.inbox_ack.is_empty())
+        || (!s.fwd_held && !s.inbox_snap_rx.is_empty())
 }
 
 /// How many entries each replica is behind, as the group's leader sees it;

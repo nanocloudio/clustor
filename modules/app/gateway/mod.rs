@@ -65,12 +65,15 @@ pub mod ring_metrics;
 pub mod step_accounting;
 #[path = "../../common/types.rs"]
 pub mod types;
+#[path = "../../common/wake.rs"]
+pub mod wake;
 #[path = "../../common/wal_frame.rs"]
 pub mod wal_frame;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
 pub mod wire_channels;
+use wake::Wake;
 
 mod codec;
 mod surface;
@@ -231,10 +234,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
-        let work_before = surface::work_count(&s.surface)
-            .wrapping_add(codec::work_count(&s.codec))
-            .wrapping_add(throttle::work_count(&s.throttle));
-
         // Dispatch table — see the module header for the ordering
         // contract. All cross-component routing lives in these loops.
         // Frame buffers size against the shared WAL entry-body cap —
@@ -252,9 +251,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 break;
             }
             if let Some(out) = codec::next_owed(&mut s.codec) {
-                if surface::send_outbound(&mut s.surface, sys, &out) {
-                    codec::note_response_sent(&mut s.codec);
-                }
+                let _ = surface::send_outbound(&mut s.surface, sys, &out);
             }
         }
         for _ in 0..8 {
@@ -268,9 +265,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             match codec::next_applied(&mut s.codec, sys) {
                 None => break,
                 Some(out) => {
-                    if surface::send_outbound(&mut s.surface, sys, &out) {
-                        codec::note_response_sent(&mut s.codec);
-                    }
+                    let _ = surface::send_outbound(&mut s.surface, sys, &out);
                 }
             }
         }
@@ -306,9 +301,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
                 surface::Inbound::Oversize { conn_id } => {
                     let out = codec::reject_too_large(conn_id);
-                    if surface::send_outbound(&mut s.surface, sys, &out) {
-                        codec::note_response_sent(&mut s.codec);
-                    }
+                    let _ = surface::send_outbound(&mut s.surface, sys, &out);
                 }
                 surface::Inbound::ConnClosed { conn_id } => {
                     // Client conn closed: purge its correlation state
@@ -346,12 +339,18 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
-        let work_after = surface::work_count(&s.surface)
-            .wrapping_add(codec::work_count(&s.codec))
-            .wrapping_add(throttle::work_count(&s.throttle));
-        if work_after != work_before {
-            dev_report_step_effect(sys, step_effect::WORK_DONE);
+        // Answers the codec still owes, which the surface could carry now
+        // (a full egress steps this module when it drains); the TTL sweep;
+        // the metrics round.
+        let mut w = Wake::new(now);
+        w.again_if(codec::has_owed(&s.codec) && surface::ready_to_send(&mut s.surface, sys));
+        if let Some(at) = codec::next_expiry_at(&s.codec) {
+            w.at(at);
         }
+        if let Some(at) = s.ring.due_at(sys) {
+            w.at(at);
+        }
+        w.arm(sys);
         StepReturn::Continue
     }
 }
@@ -384,9 +383,7 @@ unsafe fn route_client(
     ) {
         codec::Route::Done => {}
         codec::Route::Respond(out) => {
-            if surface::send_outbound(&mut s.surface, sys, &out) {
-                codec::note_response_sent(&mut s.codec);
-            }
+            let _ = surface::send_outbound(&mut s.surface, sys, &out);
         }
         codec::Route::Propose(plen) => {
             if let Some(env) = throttle::on_proposal(&mut s.throttle, sys, &proposal[..plen]) {
@@ -406,8 +403,6 @@ unsafe fn route_client(
 /// `&SyscallTable` per the module ABI.
 unsafe fn reject_chain(s: &mut ModuleState, sys: &SyscallTable, env: &[u8]) {
     if let Some(out) = codec::on_reject_internal(&mut s.codec, env) {
-        if surface::send_outbound(&mut s.surface, sys, &out) {
-            codec::note_response_sent(&mut s.codec);
-        }
+        let _ = surface::send_outbound(&mut s.surface, sys, &out);
     }
 }

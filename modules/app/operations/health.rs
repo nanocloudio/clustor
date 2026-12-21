@@ -76,6 +76,12 @@ pub fn on_record(h: &mut Health, msg_type: u8, payload: &[u8], now: u64) {
     }
 }
 
+/// When `readyz` and `why` are next said, while a port for either is
+/// wired.
+pub fn next_emit_at(h: &Health) -> Option<u64> {
+    (h.out_readyz >= 0 || h.out_why >= 0).then(|| h.last_emit_ms.saturating_add(h.emit_interval_ms))
+}
+
 /// Per-step bound: [`DRAIN_MAX`] records, and one write on each of `readyz`
 /// and `why` when they are due.
 ///

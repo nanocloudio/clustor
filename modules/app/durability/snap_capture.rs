@@ -42,7 +42,6 @@ pub fn capture_active(s: &Snapshot) -> bool {
 
 pub(super) fn capture_moved(s: &mut Snapshot, now: u64) {
     s.capture_seen_ms = now;
-    s.capture_idle_steps = 0;
 }
 
 /// Ask the app state machine to capture its state now. The position is a
@@ -91,10 +90,7 @@ pub(super) unsafe fn capture_bound(s: &mut Snapshot, sys: &SyscallTable, now: u6
     if !s.app_capture_pending {
         return;
     }
-    s.capture_idle_steps = s.capture_idle_steps.saturating_add(1);
-    if s.capture_idle_steps > APP_CAPTURE_IDLE_STEPS
-        && now.saturating_sub(s.capture_seen_ms) > APP_CAPTURE_IDLE_MS
-    {
+    if now.saturating_sub(s.capture_seen_ms) > APP_CAPTURE_IDLE_MS {
         capture_drop(s, sys);
         s.app_captures_timed_out = s.app_captures_timed_out.saturating_add(1);
         dev_log(sys, 3, b"[snap] app timeout".as_ptr(), 18);

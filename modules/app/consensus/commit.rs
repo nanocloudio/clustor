@@ -15,7 +15,7 @@
 use super::abi::SyscallTable;
 use super::seam::HorizonLatch;
 use super::types::*;
-use super::{dev_millis, dev_report_step_effect, ring_metrics, step_effect, wire, wire_channels};
+use super::{dev_millis, ring_metrics, wire, wire_channels};
 
 const HEARTBEAT_INTERVAL_MS: u64 = 1000;
 
@@ -242,7 +242,6 @@ pub unsafe fn step(s: &mut Commit, sys: &SyscallTable) {
     // 4. Recompute commit index if anything changed
     if changed {
         advance_commit(s);
-        dev_report_step_effect(sys, step_effect::WORK_DONE);
     } else {
         // Re-raise the commit horizon even on quiet steps — the latches
         // are drained by the dispatch table the same step, so delivery
@@ -341,6 +340,18 @@ pub fn samples(s: &Commit) -> [ring_metrics::Sample; METRICS] {
 #[must_use]
 pub fn durable_sample(s: &Commit) -> Option<ring_metrics::Sample> {
     durable_index(s).map(|durable| ring_metrics::gauge("commit_durable_index", durable as i64))
+}
+
+/// The quorum commit index this tracker has reached.
+#[must_use]
+pub fn committed_index(s: &Commit) -> Index {
+    s.committed_index
+}
+
+/// When the next recurring commit line is due ([`heartbeat`]).
+#[must_use]
+pub fn heartbeat_at(s: &Commit) -> u64 {
+    s.last_heartbeat_ms.saturating_add(HEARTBEAT_INTERVAL_MS)
 }
 
 /// The recurring commit line on the log, which rig scenarios key on: it

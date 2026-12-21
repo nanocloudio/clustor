@@ -280,6 +280,19 @@ fn advance(m: &mut Migration, now: u64, to: u8) -> bool {
     true
 }
 
+/// The earliest of a running migration's phase deadline and its record's
+/// re-propose. A record not yet sent waits for the record port to drain.
+pub fn next_due_at(m: &Migration) -> Option<u64> {
+    if !is_active(m) {
+        return None;
+    }
+    let mut at = m.deadline_ms;
+    if m.record_pending && m.migration_id != 0 && m.out_record >= 0 && m.record_sent_ms != 0 {
+        at = at.min(m.record_sent_ms.saturating_add(RECORD_RETRY_MS));
+    }
+    Some(at)
+}
+
 /// Per-step bound: at most one record emit.
 ///
 /// # Safety

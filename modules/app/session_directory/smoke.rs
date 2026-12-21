@@ -27,7 +27,8 @@ pub(super) unsafe fn start_smoke(s: &mut ModuleState, sys: &SyscallTable) {
     }
 
     // 3.5) Timing smoke: arm the TTL'd key once duration admission
-    //      passes the freshness barrier (retries every step).
+    //      passes the freshness barrier (asked again on a short period:
+    //      see `arm`).
     if s.smoke_phase == SMOKE_KEY_ARM && ensure_time_fresh(s) {
         let mut cmd = [0u8; SR_MAX_CMD];
         let n = build_key_put(&mut cmd, &SMOKE_SID, 1, SMOKE_KEY_TTL_MS, b"smoke-key");

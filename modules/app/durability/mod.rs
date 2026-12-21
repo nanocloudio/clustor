@@ -129,6 +129,8 @@ pub mod store_dir;
 pub mod store_marker;
 #[path = "../../common/store_names.rs"]
 pub mod store_names;
+#[path = "../../common/wake.rs"]
+pub mod wake;
 
 pub mod app_ports;
 mod keys;
@@ -956,6 +958,51 @@ fn fan_slot_identity(s: &mut ModuleState, i: usize) {
     s.slots[i].snapshot.self_id = s.slots[i].self_id;
 }
 
+/// A mark over everything a step moves when it gets something done, in
+/// every hosted group, and whose turns the app's ports are.
+fn progress_mark(s: &ModuleState) -> u64 {
+    let mut h = app_ports::mark(&s.app);
+    let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x0100_0000_01B3);
+    for slot in &s.slots[..s.active_slots as usize] {
+        mix(wal::wal_wake::mark(&slot.wal));
+        mix(snapshot::mark(&slot.snapshot));
+    }
+    h
+}
+
+/// Arm the next step: at once after a step that moved `progress_mark` from
+/// `before`, so a pass that hit its bound, or handed one component's work
+/// to another, is carried on; otherwise at the earliest of every group's
+/// timers (the WAL's, the snapshot component's, key rotation), the app
+/// ports' export block, and the telemetry round.
+///
+/// # Safety
+///
+/// `sys` must reach live kernel routines per the module ABI.
+unsafe fn arm(s: &ModuleState, sys: &SyscallTable, now: u64, before: u64) {
+    let mut w = wake::Wake::new(now);
+    w.again_if(progress_mark(s) != before);
+    for slot in &s.slots[..s.active_slots as usize] {
+        for due in [
+            wal::wal_wake::next_due(&slot.wal, now),
+            snapshot::next_due(&slot.snapshot, now),
+            Some(keys::next_due(&slot.keys)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            w.at(due);
+        }
+    }
+    if let Some(at) = app_ports::next_due(&s.app) {
+        w.ahead(at);
+    }
+    if let Some(at) = s.ring.due_at(sys) {
+        w.at(at);
+    }
+    w.arm(sys);
+}
+
 /// Every hosted log has nothing it wrote left undecided (`wal::drained`).
 fn all_drained(s: &ModuleState) -> bool {
     s.slots[..s.active_slots as usize]
@@ -1045,6 +1092,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
         let now = dev_millis(sys);
+        let before = progress_mark(s);
 
         // Dispatch table — see the module header for the ordering
         // contract.
@@ -1240,6 +1288,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if wal_rc == StepReturn::Burst || cold_fs {
             StepReturn::Burst
         } else {
+            arm(s, sys, now, before);
             wal_rc
         }
     }

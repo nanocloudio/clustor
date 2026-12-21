@@ -38,10 +38,13 @@ pub mod chan_seam;
 pub mod ring_metrics;
 #[path = "../../common/step_accounting.rs"]
 pub mod step_accounting;
+#[path = "../../common/wake.rs"]
+pub mod wake;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
 pub mod wire_channels;
+use wake::Wake;
 
 mod cp;
 mod migration;
@@ -159,23 +162,10 @@ struct ModuleState {
     /// so a repeated record applies it once. Zero when none.
     cutover_migration: u64,
     cutovers: u32,
-    /// Frames consumed (step effect).
-    work: u32,
-
     /// Per-component step-time histograms (§8 rule 8), owned by the
     /// dispatch table: [cp, placement].
     comp_step: [step_accounting::CompStepHist; 2],
     ring: ring_metrics::RingClock,
-}
-
-/// Frames consumed plus records proposed and cutovers emitted: what the
-/// step-effect report compares across a step.
-fn work_count(s: &ModuleState) -> u32 {
-    s.work
-        .wrapping_add(s.cutovers)
-        .wrapping_add(s.epoch_records_proposed)
-        .wrapping_add(s.tenant_records_proposed)
-        .wrapping_add(s.shard_map_records_proposed)
 }
 
 /// Leader hint (`[leader_id:u8]`), the input to the controller-
@@ -194,7 +184,6 @@ unsafe fn drain_leader_state(s: &mut ModuleState, sys: &SyscallTable) {
         else {
             break;
         };
-        s.work = s.work.wrapping_add(1);
         if msg_type != wire::MSG_LEADER_HINT || (plen as usize) < 1 {
             continue;
         }
@@ -351,7 +340,6 @@ unsafe fn send_overrides(s: &mut ModuleState, sys: &SyscallTable) -> bool {
                 return false;
             }
             s.shard_map_epoch = epoch;
-            s.work = s.work.wrapping_add(1);
         }
         s.overrides[i].unsent = false;
     }
@@ -406,7 +394,6 @@ unsafe fn drain_committed_records(s: &mut ModuleState, sys: &SyscallTable, now: 
         else {
             continue;
         };
-        s.work = s.work.wrapping_add(1);
         let pl = plen as usize;
         // MSG_COMMITTED_ENTRY now leads with the partition id
         // (`wire::COMMITTED_ENTRY_HDR`); the control plane does not need
@@ -528,7 +515,6 @@ unsafe fn drain_migration_commands(s: &mut ModuleState, sys: &SyscallTable, now:
             if wire_channels::next_msg(sys, s.in_migration, &mut s.msg_buf).is_none() {
                 break;
             }
-            s.work = s.work.wrapping_add(1);
             s.migration_cmds_not_leader = s.migration_cmds_not_leader.wrapping_add(1);
         }
         return;
@@ -538,7 +524,6 @@ unsafe fn drain_migration_commands(s: &mut ModuleState, sys: &SyscallTable, now:
         else {
             break;
         };
-        s.work = s.work.wrapping_add(1);
         if msg_type != wire::MSG_MIGRATION_COMMAND || plen == 0 {
             continue;
         }
@@ -758,7 +743,6 @@ pub unsafe extern "C" fn module_new(
         // migration commands rather than assume it is the leader.
         s.leader_id = LEADER_UNKNOWN;
         s.migration_cmds_not_leader = 0;
-        s.work = 0;
         s.epoch_records_proposed = 0;
         s.topology_refused = 0;
         s.topology_auto_set = 0;
@@ -820,7 +804,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let now = dev_millis(sys);
 
         let mut t0 = dev_micros(sys);
-        let work_before = work_count(s);
         cp::step(&mut s.cp, sys, now);
         let t1 = dev_micros(sys);
         s.comp_step[0].record(t1.wrapping_sub(t0));
@@ -998,9 +981,28 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 report.hist8(sys, i, hist.counts());
             }
         }
-        if work_count(s) != work_before {
-            dev_report_step_effect(sys, step_effect::WORK_DONE);
+
+        // The proof refresh, a migration's deadline and record re-propose,
+        // and the re-propose of each control record already sent (one not
+        // yet sent waits for the record port to drain); the metrics round.
+        let mut w = Wake::new(now);
+        w.at(cp::next_fetch_at(&s.cp));
+        if let Some(at) = migration::next_due_at(&s.migration) {
+            w.at(at);
         }
+        if let Some(at) = placement::epoch_record_retry_at(&s.placement) {
+            w.at(at);
+        }
+        if s.pending_tenant.is_some() && s.tenant_sent_ms != 0 {
+            w.after(s.tenant_sent_ms, TENANT_RECORD_RETRY_MS);
+        }
+        if s.pending_shard_map.is_some() && s.shard_map_sent_ms != 0 {
+            w.after(s.shard_map_sent_ms, SHARD_MAP_RECORD_RETRY_MS);
+        }
+        if let Some(at) = s.ring.due_at(sys) {
+            w.at(at);
+        }
+        w.arm(sys);
         StepReturn::Continue
     }
 }

@@ -12,7 +12,7 @@
 //!
 //! Phased: wait `warmup_ms` for the single node to self-elect leader, then
 //! inject up to `batch_per_step` proposals per step (bounded by channel
-//! backpressure) until `total` is reached, then idle. Offered load is
+//! backpressure) until `total` is reached, then finish. Offered load is
 //! closed-loop / saturating — for peak throughput. (Open-loop Poisson
 //! arrival for coordinated-omission-free latency is L3 driver work,
 //! off-DUT.)
@@ -32,11 +32,14 @@ pub mod chan_seam;
 pub mod log_fmt;
 #[path = "../../common/ring_metrics.rs"]
 pub mod ring_metrics;
+#[path = "../../common/wake.rs"]
+pub mod wake;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
 pub mod wire_channels;
 use log_fmt::log_field;
+use wake::Wake;
 
 const BODY_MAX: usize = 1024;
 
@@ -59,12 +62,13 @@ fluxor_rt::define_params! {
     // Warmup window (ms) before injecting, to let the node elect a leader.
     4, warmup_ms, u16, 2000
         => |s, d, len| { s.warmup_ms = p_u16(d, len, 0, 2000); };
-    // Inject the batch only every Nth step (1 = every step). With a 1 ms
-    // tick this rate-limits offered load: batch_per_step / inject_period
-    // per ms. Keep offered rate at or below sustainable WAL throughput so
-    // the raft→wal channel doesn't overflow (raft has no backpressure on
-    // this path — it is normally fronted by the gateway's throttle, which this
-    // direct-injection bench deliberately bypasses to isolate consensus).
+    // Inject a batch at most once per this many milliseconds (0 = as fast
+    // as the channel takes them). This rate-limits offered load to
+    // batch_per_step / inject_period per ms. Keep offered rate at or below
+    // sustainable WAL throughput so the raft→wal channel doesn't overflow
+    // (raft has no backpressure on this path — it is normally fronted by
+    // the gateway's throttle, which this direct-injection bench
+    // deliberately bypasses to isolate consensus).
     5, inject_period, u16, 1
         => |s, d, len| { s.inject_period = p_u16(d, len, 0, 1); };
     // 0 = untagged body straight to consensus.proposals (isolates
@@ -92,8 +96,9 @@ struct ModuleState {
     tagged: u16,
 
     phase: u8,
-    step_ctr: u32,
     start_ms: u64,
+    /// When the last batch went out.
+    batch_ms: u64,
     sent: u32,
     blocked: u32,
     ring: ring_metrics::RingClock,
@@ -136,7 +141,7 @@ pub unsafe extern "C" fn module_new(
         s.out_proposals = out_chan;
 
         s.phase = PH_WARMUP;
-        s.step_ctr = 0;
+        s.batch_ms = 0;
         s.sent = 0;
         s.blocked = 0;
         s.start_ms = dev_millis(sys);
@@ -156,9 +161,6 @@ pub unsafe extern "C" fn module_new(
         if s.batch_per_step == 0 {
             s.batch_per_step = 8;
         }
-        if s.inject_period == 0 {
-            s.inject_period = 1;
-        }
         for (i, b) in s.body_buf.iter_mut().enumerate() {
             *b = (i as u8) ^ 0x3C;
         }
@@ -176,6 +178,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
         let now = dev_millis(sys);
+        let mut blocked = false;
 
         match s.phase {
             PH_WARMUP => {
@@ -186,21 +189,18 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
             }
             PH_INJECT => {
-                // Countdown gate (no `%`, which would emit a rem-by-zero
-                // panic path with no handler in no_std). inject_period is
-                // clamped >= 1 in module_new.
-                s.step_ctr = s.step_ctr.wrapping_add(1);
-                let due = s.step_ctr >= s.inject_period as u32;
-                if due {
-                    s.step_ctr = 0;
-                }
+                let period = u64::from(s.inject_period);
+                let due = period == 0 || now.wrapping_sub(s.batch_ms) >= period;
                 if due && s.out_proposals >= 0 {
+                    s.batch_ms = now;
                     let mut n = 0u16;
-                    let sent_before = s.sent;
                     while n < s.batch_per_step && s.sent < s.total {
                         if !wire_channels::writable(sys, s.out_proposals) {
+                            // Backpressure: the port's drain steps this
+                            // module again.
                             s.blocked = s.blocked.saturating_add(1);
-                            break; // backpressure — try again next step
+                            blocked = true;
+                            break;
                         }
                         let bs = s.body_size as usize;
                         let payload = if s.tagged != 0 {
@@ -235,14 +235,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         // (negative answer or short) means nothing landed: real
                         // backpressure -> count blocked and retry the SAME proposal.
                         if wrote < frame_len {
+                            // Nothing landed: the port's drain steps this
+                            // module again for the SAME proposal (lossless).
                             s.blocked = s.blocked.saturating_add(1);
-                            break; // frame didn't land — retry next step (lossless)
+                            blocked = true;
+                            break;
                         }
                         s.sent += 1;
                         n += 1;
-                    }
-                    if s.sent != sent_before {
-                        dev_report_step_effect(sys, step_effect::WORK_DONE);
                     }
                 }
                 if s.sent >= s.total {
@@ -261,6 +261,22 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if let Some(report) = s.ring.due(sys, now, 1) {
             report.run(sys, 0, ring_metrics::NODE, &samples(s));
         }
+        if s.phase == PH_DONE || (s.phase == PH_INJECT && s.out_proposals < 0) {
+            return StepReturn::Done;
+        }
+
+        // Warmup's end; the next batch (at once when unpaced, else on the
+        // pacing clock) unless the port is full; the metrics round.
+        let mut w = Wake::new(now);
+        if s.phase == PH_WARMUP {
+            w.after(s.start_ms, u64::from(s.warmup_ms));
+        } else if !blocked {
+            w.after(s.batch_ms, u64::from(s.inject_period));
+        }
+        if let Some(at) = s.ring.due_at(sys) {
+            w.at(at);
+        }
+        w.arm(sys);
         StepReturn::Continue
     }
 }

@@ -185,12 +185,15 @@ pub mod chan_seam;
 pub mod ring_metrics;
 #[path = "../../common/timing.rs"]
 pub mod timing;
+#[path = "../../common/wake.rs"]
+pub mod wake;
 #[path = "../../common/wal_frame.rs"]
 pub mod wal_frame;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
 pub mod wire_channels;
+use wake::Wake;
 
 use attachment_registry::{
     AtExportCursor, AtInstaller, AttachmentRegistry, AttachmentReply, AT_MAX_CMD, AT_PROFILE_PI5,
@@ -556,6 +559,8 @@ const SMOKE_BIND_SENT: u8 = 1;
 const SMOKE_RESERVE1_SENT: u8 = 2;
 const SMOKE_RESERVE2_SENT: u8 = 3;
 const SMOKE_KEY_ARM: u8 = 4;
+/// How soon the timing smoke asks again for duration admission.
+const SMOKE_KEY_RETRY_MS: u64 = 50;
 const SMOKE_KEY_SENT: u8 = 5;
 const SMOKE_DONE: u8 = 6;
 const SMOKE_OFF: u8 = 0xFF;
@@ -1106,21 +1111,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
-        // Any frame consumed, chunk exported or entry proposed: the step's
-        // effect for the pacer.
-        let mut worked = false;
-        let proposals_before = s.proposals_out;
-
-        worked |= take_assignments(s, sys);
+        take_assignments(s, sys);
         expire_pending(s, sys);
-        worked |= apply_entries(s, sys);
-        worked |= take_checks(s, sys);
-        worked |= take_requests(s, sys);
-        worked |= take_anchor_verbs(s, sys);
+        apply_entries(s, sys);
+        take_checks(s, sys);
+        take_requests(s, sys);
+        take_anchor_verbs(s, sys);
         start_smoke(s, sys);
-        worked |= take_snapshot_ctl(s, sys);
-        worked |= export_image(s, sys);
-        worked |= take_leader(s, sys);
+        take_snapshot_ctl(s, sys);
+        export_image(s, sys);
+        take_leader(s, sys);
         produce_time(s, sys);
         smoke_site_loss(s, sys);
         seed_vip_capability(s, sys);
@@ -1130,9 +1130,82 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         pump_op_replay(s);
 
         report(s, sys);
-        if worked || s.proposals_out != proposals_before {
-            dev_report_step_effect(sys, step_effect::WORK_DONE);
-        }
+        arm(s, sys);
         StepReturn::Continue
+    }
+}
+
+/// Arm this module's next step: a replay or image export still streaming
+/// while its port has room (a full port steps this module when it drains);
+/// a pending proposal's or a check's expiry; the leader's time production,
+/// site-loss smoke and VIP seed retry; the timing-state line while its port
+/// is wired; and the metrics round.
+///
+/// A clock whose proposal was refused this step is retried a period on, so
+/// a refusal that is not a full port cannot step the module on every pass.
+///
+/// # Safety
+/// The module ABI: `sys` is the live syscall table.
+unsafe fn arm(s: &ModuleState, sys: &SyscallTable) {
+    let now = dev_millis(sys);
+    let mut w = Wake::new(now);
+    let replaying = s.fo_replay_active || s.op_replay_active;
+    w.again_if(replaying && wire_channels::writable(sys, s.out_replies));
+    w.again_if(s.export_active && wire_channels::writable(sys, s.out_snapshot_export));
+    for i in 0..MAX_PENDING {
+        if s.pending_used[i] {
+            w.after(s.pending_born_ms[i], PENDING_TTL_MS + 1);
+        }
+    }
+    if let Some(at) = s.checks.next_expiry_at() {
+        w.at(at);
+    }
+    if is_leader(s) {
+        let logical = s.registry.timing.logical_now_ms();
+        let paced = if s.registry.timing.has_due() {
+            Some((s.last_drain_propose_ms, 50))
+        } else if s.registry.timing.live > 0 || s.reservations.horizon_pending(logical) {
+            Some((
+                s.last_advance_propose_ms,
+                u64::from(s.time_advance_period_ms),
+            ))
+        } else {
+            None
+        };
+        if let Some((last, period)) = paced {
+            retry_after(&mut w, last, period);
+        }
+        if s.smoke == SMOKE_SITE && !s.hold_applies {
+            retry_after(&mut w, s.site_smoke_ms, SITE_SMOKE_PERIOD_MS);
+        }
+        // The timing smoke's key waits for duration admission, which can
+        // refuse with nothing proposed (a clock guard still sampling, a
+        // full ring): it asks again on a short period until admitted.
+        if s.smoke_phase == SMOKE_KEY_ARM {
+            w.at(now.saturating_add(SMOKE_KEY_RETRY_MS));
+        }
+        if !s.hold_applies && !s.vip.seeded() {
+            if let Some(at) = s.seed_pacer.retry_at() {
+                w.ahead(at);
+            }
+        }
+    }
+    if s.out_timing_state >= 0 {
+        w.after(s.last_timing_state_ms, 1000);
+    }
+    if let Some(at) = s.ring.due_at(sys) {
+        w.at(at);
+    }
+    w.arm(sys);
+}
+
+/// Arm a clock that acts `period` ms after `last`: at that time while it is
+/// ahead, else a period from now (its proposal this step was refused).
+fn retry_after(w: &mut Wake, last: u64, period: u64) {
+    let at = last.saturating_add(period);
+    if at > w.now() {
+        w.at(at);
+    } else {
+        w.after(w.now(), period);
     }
 }

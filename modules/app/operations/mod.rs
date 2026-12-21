@@ -73,10 +73,13 @@ pub mod step_accounting;
 pub mod surface;
 #[path = "../../common/types.rs"]
 pub mod types;
+#[path = "../../common/wake.rs"]
+pub mod wake;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
 pub mod wire_channels;
+use wake::Wake;
 
 mod admin;
 mod health;
@@ -433,11 +436,34 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             );
         }
 
+        // A record `out_response` can never carry: holding it would wait
+        // for a drain that cannot help.
+        #[cfg(feature = "http")]
+        if http::refused(&s.http) != 0 {
+            return StepReturn::error(http::refused(&s.http));
+        }
         #[cfg(feature = "http")]
         if http::take_worked(&mut s.http) {
             return StepReturn::Burst;
         }
 
+        // The health line's clock, the http surface's next expiry while it
+        // can answer (a held answer steps this module when its port
+        // drains), and the metrics round.
+        let mut w = Wake::new(now);
+        if let Some(at) = health::next_emit_at(&s.health) {
+            w.at(at);
+        }
+        #[cfg(feature = "http")]
+        if http::ready_to_answer(&mut s.http, sys) {
+            if let Some(at) = http::next_expiry_at(&s.http) {
+                w.at(at);
+            }
+        }
+        if let Some(at) = s.ring.due_at(sys) {
+            w.at(at);
+        }
+        w.arm(sys);
         StepReturn::Continue
     }
 }

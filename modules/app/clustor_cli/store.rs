@@ -2092,6 +2092,86 @@ fn snap_bad(s: &mut State, fs: &impl Fs, why: &[u8]) -> Step {
 }
 
 /// The fs seam over the kernel table.
-pub fn sys_fs(sys: &fluxor_abi::SyscallTable) -> SysFs<'_> {
-    SysFs(sys)
+pub fn sys_fs(sys: &fluxor_abi::SyscallTable) -> Watched<SysFs<'_>> {
+    Watched::new(SysFs(sys))
+}
+
+/// [`Fs`] that remembers whether the last call it carried answered pending
+/// (`RETRY` or `IN_PROGRESS`). Such an answer makes the caller the
+/// provider's waiter, stepped when the provider moves; a job that stops on
+/// anything else is stepped again by its own wake.
+pub struct Watched<F> {
+    fs: F,
+    pending: core::cell::Cell<bool>,
+}
+
+impl<F: Fs> Watched<F> {
+    pub const fn new(fs: F) -> Self {
+        Self {
+            fs,
+            pending: core::cell::Cell::new(false),
+        }
+    }
+
+    /// Whether the last call answered pending.
+    pub fn pending(&self) -> bool {
+        self.pending.get()
+    }
+
+    fn note(&self, rc: i32) -> i32 {
+        self.pending.set(later(rc));
+        rc
+    }
+}
+
+impl<F: Fs> Fs for Watched<F> {
+    fn open(&self, path: &[u8]) -> i32 {
+        self.note(self.fs.open(path))
+    }
+    fn open_create(&self, path: &[u8]) -> i32 {
+        self.note(self.fs.open_create(path))
+    }
+    fn close(&self, file: i32) -> i32 {
+        self.note(self.fs.close(file))
+    }
+    fn seek(&self, file: i32, offset: u64) -> i32 {
+        self.note(self.fs.seek(file, offset))
+    }
+    fn stat(
+        &self,
+        file: i32,
+        out: &mut [u8; crate::abi::contracts::storage::fs::stat::LEN],
+    ) -> i32 {
+        self.note(self.fs.stat(file, out))
+    }
+    fn read(&self, file: i32, buf: &mut [u8]) -> i32 {
+        self.note(self.fs.read(file, buf))
+    }
+    fn write(&self, op: WriteOp, file: i32, data: &[u8]) -> i32 {
+        self.note(self.fs.write(op, file, data))
+    }
+    fn fsync(&self, file: i32) -> i32 {
+        self.note(self.fs.fsync(file))
+    }
+    fn fsync_submit(&self, file: i32, ticket: &mut [u8; 8]) -> i32 {
+        self.note(self.fs.fsync_submit(file, ticket))
+    }
+    fn fsync_poll(&self, file: i32, ticket: u64) -> i32 {
+        self.note(self.fs.fsync_poll(file, ticket))
+    }
+    fn fsync_name(&self, path: &[u8]) -> i32 {
+        self.note(self.fs.fsync_name(path))
+    }
+    fn mkdir(&self, path: &[u8]) -> i32 {
+        self.note(self.fs.mkdir(path))
+    }
+    fn unlink(&self, path: &[u8]) -> i32 {
+        self.note(self.fs.unlink(path))
+    }
+    fn preallocate(&self, file: i32, capacity: u32) -> i32 {
+        self.note(self.fs.preallocate(file, capacity))
+    }
+    fn caps(&self, out: &mut [u8; 4]) -> i32 {
+        self.note(self.fs.caps(out))
+    }
 }

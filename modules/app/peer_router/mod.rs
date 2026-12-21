@@ -58,10 +58,13 @@ pub mod peer_policy;
 pub mod ring_metrics;
 #[path = "../../common/surface.rs"]
 pub mod surface;
+#[path = "../../common/wake.rs"]
+pub mod wake;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
 pub mod wire_channels;
+use wake::Wake;
 
 #[path = "identity.rs"]
 mod identity;
@@ -800,15 +803,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
         let now = dev_millis(sys);
-        // Bytes moved either way and net events taken: the step's effect
-        // for the pacer. Read before `account`, which resets `net_events`.
-        let work = |s: &ModuleState| {
-            s.bytes_in
-                .wrapping_add(s.bytes_out)
-                .wrapping_add(u64::from(s.net_events))
-        };
-        let work_before = work(s);
-
         if !s.bound {
             try_bind(s, sys);
         }
@@ -841,21 +835,67 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         route_outbound_chan(s, sys, s.peer_tx);
         route_outbound_chan(s, sys, s.repl_tx);
         route_client_responses(s, sys);
-        if work(s) != work_before {
-            dev_report_step_effect(sys, step_effect::WORK_DONE);
-        }
         if let Some(report) = s.ring.due(sys, now, 1) {
             report.run(sys, 0, ring_metrics::NODE, &samples(s));
         }
         account(s, sys, now);
 
+        arm(s, sys, now);
         StepReturn::Continue
     }
 }
 
-/// One accounting line per second, unconditionally — this is a
-/// diagnostic of the LINK, and it must not depend on a metrics port
-/// being wired: `[pr] hb rx=a/b/c tx=a/b/c ev=N stall=N refused=N ...
+/// Arm the earliest of this module's clocks: the next dial to a peer it
+/// dials and has no link to, a link's liveness window, a learner re-ask, a
+/// retained inbound chunk's shedding, a client frame's identity wait, the
+/// accounting tick while a link is up (its claim and credential checks)
+/// or telemetry is collected, and the metrics round. Refused writes step
+/// this module when their port drains, so none is armed for them.
+///
+/// # Safety
+///
+/// Caller must supply a valid `&SyscallTable` per the module ABI.
+unsafe fn arm(s: &ModuleState, sys: &SyscallTable, now: u64) {
+    let mut w = Wake::new(now);
+    for i in 0..MAX_NODES {
+        let p = &s.peer_addrs[i];
+        if !p.configured || i == s.self_id as usize {
+            continue;
+        }
+        if p.connected {
+            w.after(p.last_rx_ms, PEER_LIVENESS_MS + 1);
+        } else if (i as u8) > s.self_id && links::dial_chan(s) >= 0 {
+            w.after(p.last_attempt_ms, RECONNECT_MS);
+        }
+    }
+    if s.learner_admin >= 0 && s.require_identity == REQUIRE_PRINCIPAL && s.voters != 0 {
+        for id in s.voters..8u8 {
+            if links::slot_of_replica(s, id) != MAX_CONNS {
+                w.ahead(s.learner_ask_at[id as usize]);
+            }
+        }
+    }
+    if s.inb_stash_len > 0 {
+        if let Some(at) = s.inb_gate.shed_at() {
+            w.at(at);
+        }
+    }
+    if s.client_stash_len > 0 {
+        w.ahead(s.client_stash_at.saturating_add(peer_policy::AWAIT_MS + 1));
+    }
+    let linked = s.conns[..s.conn_high as usize].iter().any(|c| c.active);
+    if linked || dev_telemetry_enabled(sys) {
+        w.after(s.last_account_ms, HEARTBEAT_INTERVAL_MS);
+    }
+    if let Some(at) = s.ring.due_at(sys) {
+        w.at(at);
+    }
+    w.arm(sys);
+}
+
+/// One accounting line per second while a link is up or telemetry is
+/// collected — this is a diagnostic of the LINK, and it must not depend
+/// on a metrics port being wired: `[pr] hb rx=a/b/c tx=a/b/c ev=N stall=N refused=N ...
 /// closes=sent_late/dropped/owed`, per-replica frame counts since the last
 /// line, net events taken off `net_in`, inbound chunks retained for a full
 /// destination, outbound writes refused, and the transport closes answered

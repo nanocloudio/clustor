@@ -53,10 +53,13 @@ pub mod ring_metrics;
 pub mod step_accounting;
 #[path = "../../common/types.rs"]
 pub mod types;
+#[path = "../../common/wake.rs"]
+pub mod wake;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
 pub mod wire_channels;
+use wake::Wake;
 
 mod flow;
 mod proof_cache;
@@ -189,11 +192,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
         let now = dev_millis(sys);
-        // The read gate's standing permit is a level, re-sent every step,
-        // so it is not counted as work.
-        let work_before =
-            proof_cache::work_count(&s.proof_cache).wrapping_add(flow::work_count(&s.flow));
-
         // Dispatch table — see the module header for the ordering
         // contract.
         // Cross-component routing owned here: a proof-cache state
@@ -206,7 +204,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let t1 = dev_micros(sys);
         s.comp_step[0].record(t1.wrapping_sub(t0));
         t0 = t1;
-        read_gate::step(&mut s.read_gate, sys);
+        read_gate::step(&mut s.read_gate, sys, now);
         let t1 = dev_micros(sys);
         s.comp_step[1].record(t1.wrapping_sub(t0));
         t0 = t1;
@@ -219,11 +217,21 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 report.hist8(sys, flow::METRICS + i, hist.counts());
             }
         }
-        let work_after =
-            proof_cache::work_count(&s.proof_cache).wrapping_add(flow::work_count(&s.flow));
-        if work_after != work_before {
-            dev_report_step_effect(sys, step_effect::WORK_DONE);
+
+        // The controller's sample clock, the cache's next fall, the
+        // standing permit's refresh and the metrics round.
+        let mut w = Wake::new(now);
+        w.at(flow::next_sample_at(&s.flow));
+        if let Some(at) = proof_cache::next_transition_at(&s.proof_cache) {
+            w.at(at);
         }
+        if let Some(at) = read_gate::next_permit_at(&s.read_gate) {
+            w.at(at);
+        }
+        if let Some(at) = s.ring.due_at(sys) {
+            w.at(at);
+        }
+        w.arm(sys);
         StepReturn::Continue
     }
 }

@@ -58,12 +58,13 @@ use super::{fs_step, sealed};
 pub mod wal_reserve;
 #[path = "wal_seal.rs"]
 pub mod wal_seal;
+#[path = "wal_wake.rs"]
+pub mod wal_wake;
 use super::fs_seam::{Fs, SysFs, WriteOp};
 use super::store_dir::{StoreDir, STORE_DIR_MAX};
 use super::store_names::{self, Record, NAME_MAX};
 use super::{
-    dev_input_flow_budget, dev_log, dev_micros, dev_millis, dev_report_step_effect, step_effect,
-    wire, wire_channels,
+    dev_input_flow_budget, dev_log, dev_micros, dev_millis, dev_wake_self, wire, wire_channels,
 };
 use fs_step::{later, Io};
 
@@ -1648,13 +1649,8 @@ pub unsafe fn step(s: &mut Wal, sys: &SyscallTable) -> StepReturn {
         }
     }
     s.pump_records = records as u8;
-    if records > 0 {
-        let effect = if !s.inbox_entries.is_empty() {
-            step_effect::RUNNABLE_BACKLOG
-        } else {
-            step_effect::WORK_DONE
-        };
-        dev_report_step_effect(sys, effect);
+    if records > 0 && !s.inbox_entries.is_empty() {
+        dev_wake_self(sys);
     }
 
     // 3. Service random-access read-back requests (replicator NACK retry),

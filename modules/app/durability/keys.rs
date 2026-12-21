@@ -54,3 +54,9 @@ pub unsafe fn step(k: &mut Keys, sys: &SyscallTable, now: u64) -> u32 {
     }
     k.dek_epoch
 }
+
+/// When the next key rotation is due.
+#[must_use]
+pub fn next_due(k: &Keys) -> u64 {
+    k.last_rotation_ms.saturating_add(k.rotation_interval_ms)
+}

@@ -94,6 +94,12 @@ impl HoldClock {
         self.since_ms != 0
     }
 
+    /// When a wait being timed reaches `limit_ms`, or `None` with none.
+    pub fn due_at(&self, limit_ms: u64) -> Option<u64> {
+        self.running()
+            .then(|| self.since_ms.saturating_add(limit_ms))
+    }
+
     /// The group took a proposal, or would.
     pub fn placed(&mut self) {
         *self = Self::default();

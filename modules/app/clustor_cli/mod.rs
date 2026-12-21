@@ -742,10 +742,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         // No standard input wired reads as an empty input.
         if s.in_chan >= 0 {
-            let (ended, took) = read_input(s, &SysChan::new(sys, s.in_chan));
-            if took {
-                dev_report_step_effect(sys, step_effect::WORK_DONE);
-            }
+            let (ended, _took) = read_input(s, &SysChan::new(sys, s.in_chan));
             if !ended {
                 return StepReturn::Continue;
             }
@@ -792,6 +789,7 @@ unsafe fn step_job(s: &mut State, sys: &SyscallTable) -> StepReturn {
         return StepReturn::Continue;
     }
     if !s.has_exit {
+        let fs = store::sys_fs(sys);
         let run = if online_verb(s.command) {
             if s.request_chan < 0 {
                 s.request_chan = dev_channel_port(sys, PORT_OUTPUT, 2);
@@ -817,11 +815,19 @@ unsafe fn step_job(s: &mut State, sys: &SyscallTable) -> StepReturn {
                 store::start(s)
             }
         } else {
-            store::step(s, &store::sys_fs(sys))
+            store::step(s, &fs)
         };
-        dev_report_step_effect(sys, step_effect::WORK_DONE);
         match run {
-            store::Run::More => return StepReturn::Continue,
+            store::Run::More => {
+                if online_verb(s.command) {
+                    online::arm(s, sys);
+                } else if !fs.pending() {
+                    // Stopped on its per-step bound or a full output, not
+                    // on the provider: carried on in the next pass.
+                    dev_wake_self(sys);
+                }
+                return StepReturn::Continue;
+            }
             store::Run::Exit(code) => {
                 s.exit_pending = code;
                 s.has_exit = true;

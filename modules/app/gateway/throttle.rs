@@ -246,10 +246,6 @@ unsafe fn refuse(
     env
 }
 
-pub fn work_count(t: &Throttle) -> u32 {
-    t.admitted_count.wrapping_add(t.rejected_count)
-}
-
 /// Readings in [`samples`].
 pub const METRICS: usize = 2;
 

@@ -42,6 +42,11 @@ impl<const N: usize> SeamRing<N> {
         self.used == 0
     }
 
+    /// Bytes queued.
+    pub fn used(&self) -> usize {
+        self.used as usize
+    }
+
     /// All-or-nothing enqueue of one framed record. Returns `false` —
     /// dropping the record whole — when `3 + payload.len()` exceeds
     /// the free space, mirroring an atomic channel write against a

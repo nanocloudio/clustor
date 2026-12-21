@@ -58,8 +58,7 @@ use super::ring_metrics;
 use super::seam::{SeamRing, PROBE_QUEUE_SLOTS};
 use super::types::*;
 use super::{
-    dev_log, dev_micros, dev_millis, dev_report_step_effect, heap_alloc, heap_free, step_effect,
-    wal_frame, wire, wire_channels,
+    dev_log, dev_micros, dev_millis, heap_alloc, heap_free, wal_frame, wire, wire_channels,
 };
 
 const DEDUP_SHARDS: usize = 16;
@@ -438,7 +437,6 @@ pub unsafe fn step(
         raft_horizon,
         commit_horizon,
     } = horizons;
-    let work_before = s.entries_applied;
 
     // 0) E6 RESET first (before any drain).
     if let Some((term, index)) = reset {
@@ -498,10 +496,6 @@ pub unsafe fn step(
     //    (apply_index ≥ required_commit AND CP permit is fresh),
     //    plus reject any that have timed out without freshness.
     drain_pending_reads(s, sys, now);
-
-    if s.entries_applied != work_before {
-        dev_report_step_effect(sys, step_effect::WORK_DONE);
-    }
 }
 
 /// Deliver one commit-horizon advance (seams E3/E6): per-shard
@@ -1261,6 +1255,26 @@ unsafe fn drain_read_probe_replies(
 /// configuration entries in the log).
 pub fn applied_index(s: &Apply) -> Index {
     s.apply_index
+}
+
+/// The earliest time past `now` at which a step has timed work: a missing
+/// entry asked for again, or a queued read refused for its timeout. `None`
+/// while nothing waits on the clock.
+pub fn next_due(s: &Apply, now: u64) -> Option<u64> {
+    let refetch = (s.awaiting_entry != 0).then(|| {
+        s.last_entry_request_ms
+            .saturating_add(ENTRY_REFETCH_RETRY_MS)
+    });
+    let reads = s
+        .pending_reads
+        .iter()
+        .filter(|r| !r.is_empty())
+        .map(|r| r.submitted_ms.saturating_add(READ_TIMEOUT_MS + 1));
+    refetch
+        .into_iter()
+        .chain(reads)
+        .filter(|&at| at > now)
+        .min()
 }
 
 unsafe fn enqueue_read(

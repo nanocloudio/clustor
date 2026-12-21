@@ -372,6 +372,50 @@ fn exchange(
     }
 }
 
+/// Arm the verb's next step: an exchange under way waits for its answer
+/// (the client's records step this module) or its `ANSWER_MS`; `admit` and
+/// `retire` wait out their steering pace and their overall `wait_s`; a verb
+/// ready to ask goes on in the next pass, unless the request port is full
+/// (its drain steps this module).
+///
+/// # Safety
+/// `sys` is the kernel's syscall table.
+pub unsafe fn arm(s: &State, sys: &SyscallTable) {
+    let now = dev_millis(sys);
+    if s.call.asked {
+        let at = s.call.asked_ms.saturating_add(ANSWER_MS);
+        wake_at(sys, now, at);
+        return;
+    }
+    if s.drive.started_ms != 0 && goal_of(s.command).is_some() {
+        let give_up = s
+            .drive
+            .started_ms
+            .saturating_add(u64::from(s.wait_s) * 1000);
+        if now < s.drive.next_ms {
+            wake_at(sys, now, s.drive.next_ms.min(give_up));
+            return;
+        }
+    }
+    if s.request_chan >= 0 {
+        let ready = SysChan::new(sys, s.request_chan).poll(super::POLL_OUT);
+        if ready > 0 && ready as u32 & super::POLL_OUT != 0 {
+            super::dev_wake_self(sys);
+        }
+    }
+}
+
+/// Arm the window for `at` on the millisecond clock, or the next pass when
+/// it has come.
+unsafe fn wake_at(sys: &SyscallTable, now: u64, at: u64) {
+    if at <= now {
+        super::dev_wake_self(sys);
+    } else {
+        let ms = (at - now).min(600_000) as u32;
+        super::dev_wake_in(sys, ms.saturating_mul(1000));
+    }
+}
+
 /// Read what the client has answered.
 fn collect(s: &mut State, ch: &impl Chan, now: u64) -> Got {
     for _ in 0..8 {

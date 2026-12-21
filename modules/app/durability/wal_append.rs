@@ -475,7 +475,7 @@ pub(super) unsafe fn flush_batch_pipelined(s: &mut Wal, sys: &SyscallTable) {
     while s.fence_ring_count > 0 {
         let (ticket, max_index, max_term) = s.fence_ring[s.fence_ring_head as usize];
         let rc = SysFs(sys).fsync_poll(s.file, ticket);
-        if rc == 1 || later(rc) {
+        if later(rc) {
             break; // oldest fence still in flight; nothing newer can be acked
         }
         if rc != 0 {
@@ -607,7 +607,7 @@ pub(super) unsafe fn flush_batch(s: &mut Wal, sys: &SyscallTable) {
         // write was submitted earlier; here we only observe completion.
         if s.fence_pending {
             let rc = SysFs(sys).fsync_poll(s.file, s.fence_ticket);
-            if rc == 1 || later(rc) {
+            if later(rc) {
                 // Still pending — the batch is not yet durable this step.
                 return;
             }

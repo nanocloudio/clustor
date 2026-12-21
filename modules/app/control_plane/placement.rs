@@ -346,6 +346,13 @@ pub fn note_epoch_recorded(p: &mut Placement, epoch: u32) {
 /// True when an epoch-record proposal may be written this tick: either
 /// none is outstanding, or the last one has gone unanswered for long
 /// enough to be presumed lost.
+/// When a pending epoch record that was sent is proposed again; `None`
+/// when none is pending or it waits to be sent the first time.
+pub fn epoch_record_retry_at(p: &Placement) -> Option<u64> {
+    (epoch_record_pending(p) && p.epoch_sent_ms != 0)
+        .then(|| p.epoch_sent_ms.saturating_add(EPOCH_RECORD_RETRY_MS))
+}
+
 pub fn epoch_record_due(p: &Placement, now: u64) -> bool {
     p.epoch_sent_ms == 0 || now.wrapping_sub(p.epoch_sent_ms) >= EPOCH_RECORD_RETRY_MS
 }

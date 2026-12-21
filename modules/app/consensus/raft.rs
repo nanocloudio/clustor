@@ -45,6 +45,8 @@ pub mod metrics;
 mod propose;
 #[path = "raft_reads.rs"]
 mod reads;
+#[path = "raft_wake.rs"]
+pub mod wake;
 
 use admin::*;
 pub use config::*;
@@ -68,10 +70,7 @@ use super::seam::{HorizonLatch, SeamRing, PROBE_QUEUE_SLOTS};
 use super::store_dir::{StoreDir, STORE_DIR_MAX};
 use super::store_names::{self, Record, NAME_MAX};
 use super::types::*;
-use super::{
-    dev_log, dev_micros, dev_millis, dev_report_step_effect, step_effect, wal_frame, wire,
-    wire_channels,
-};
+use super::{dev_log, dev_micros, dev_millis, dev_wake_self, wal_frame, wire, wire_channels};
 use fs_seam::{Fs, SysFs, WriteOp};
 use fs_step::{later, Io};
 
@@ -918,10 +917,10 @@ pub struct Raft {
     /// `materialize_meta_slots` for why this must be true before the
     /// first generation is adopted.
     meta_slots_materialized: bool,
-    /// Error-side backoff: steps remaining during which the throttled
-    /// durable-hint persist is skipped after a hard failure. The
-    /// vote/election persist sites always attempt regardless.
-    meta_backoff_steps: u16,
+    /// Error-side backoff: until when (ms) the throttled durable-hint
+    /// persist is skipped after a hard failure. The vote/election persist
+    /// sites always attempt regardless.
+    meta_backoff_until_ms: u64,
     /// Volatile posture only: wall-clock until which real vote grants
     /// and real election starts are held off after boot (0 = inactive).
     holdoff_until_ms: u64,
@@ -1378,7 +1377,7 @@ pub fn init(s: &mut Raft) {
     s.name_fence = NAME_FENCE_STRICT;
     s.meta_name_published = [false; META_SLOTS];
     s.meta_slots_materialized = false;
-    s.meta_backoff_steps = 0;
+    s.meta_backoff_until_ms = 0;
     s.holdoff_until_ms = 0;
     s.holdoff_over_logged = true;
     s.vote_floor_term = 0;
@@ -1726,12 +1725,6 @@ pub unsafe fn step(
     //      or save waiting on it.
     drive_meta(s, sys, now);
 
-    // 0b. Metadata persist-error backoff drains one step at a time
-    //     (consulted only by the throttled durable-hint save).
-    if s.meta_backoff_steps > 0 {
-        s.meta_backoff_steps -= 1;
-    }
-
     // 0c. Volatile posture: one-shot marker when the boot vote
     //     hold-off window ends, so the window is externally visible.
     if !s.holdoff_over_logged && now >= s.holdoff_until_ms {
@@ -1824,13 +1817,10 @@ pub unsafe fn step(
     //    can short-circuit non-leader proposals with CLIENT_REJECT_NOT_LEADER.
     emit_leader_hint(s, sys);
     emit_membership_state(s, sys, now);
-    if s.proposals_received.wrapping_add(s.entries_appended) != work_before {
-        let effect = if wire_channels::readable(sys, s.in_proposals_tagged) {
-            step_effect::RUNNABLE_BACKLOG
-        } else {
-            step_effect::WORK_DONE
-        };
-        dev_report_step_effect(sys, effect);
+    if s.proposals_received.wrapping_add(s.entries_appended) != work_before
+        && wire_channels::readable(sys, s.in_proposals_tagged)
+    {
+        dev_wake_self(sys);
     }
 }
 

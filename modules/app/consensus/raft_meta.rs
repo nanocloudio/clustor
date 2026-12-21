@@ -28,6 +28,10 @@ pub(super) fn build_meta_part_dir(
     (buf, len.saturating_sub(b"/meta0".len()))
 }
 
+/// How long, in ms, the throttled durable-hint persist stands off after a
+/// metadata write failed (`Raft::meta_backoff_until_ms`).
+const META_BACKOFF_MS: u64 = 200;
+
 // Slot-materialisation phases (`mz_phase`), per slot.
 pub(super) const MZ_START: u8 = 0;
 
@@ -321,7 +325,7 @@ pub(super) unsafe fn mark_meta_failure(
     s.mz_slot = 0;
     s.mj_phase = MJ_IDLE;
     s.meta_write_errors = s.meta_write_errors.saturating_add(1);
-    s.meta_backoff_steps = 200;
+    s.meta_backoff_until_ms = dev_millis(sys).saturating_add(META_BACKOFF_MS);
     if !s.meta_fail_logged {
         s.meta_fail_logged = true;
         dev_log(sys, 1, b"[raft] meta write fail".as_ptr(), 22);

@@ -120,8 +120,11 @@ pub mod store_dir;
 pub mod store_marker;
 #[path = "../../common/store_names.rs"]
 pub mod store_names;
+#[path = "../../common/wake.rs"]
+pub mod wake;
 
 use slot_route::{Activation, Disposition, OnFull};
+use wake::Wake;
 
 use types::MAX_NODES;
 
@@ -426,6 +429,8 @@ struct ModuleState {
     /// out[8] `lag_signal`: one frame for the whole engine.
     out_lag: i32,
     last_lag_ms: u64,
+    /// The last signal named some lag, so the next period owes another.
+    lag_shown: bool,
 
     /// out[3] `partition_state`: what `operations` answers from.
     out_partition_state: i32,
@@ -660,6 +665,7 @@ pub unsafe extern "C" fn module_new(
         s.slots[0].commit.out_retention_floor = dev_channel_port(sys, 1, 7);
         s.out_lag = dev_channel_port(sys, 1, 8);
         s.last_lag_ms = 0;
+        s.lag_shown = false;
         s.slots[0].repl.out_snapshot_import = dev_channel_port(sys, 1, 9);
         s.slots[0].repl.out_snapshot_request = dev_channel_port(sys, 1, 10);
         s.slots[0].repl.out_cross_durability_ack = dev_channel_port(sys, 1, 11);
@@ -1430,14 +1436,15 @@ fn meta_settled(s: &ModuleState) -> bool {
 /// Tell admission how far behind the groups this node leads are: the worst
 /// over them of each lag, since one admission pool feeds them all. Nothing
 /// is written while there is none, and a frame the edge has no room for is
-/// dropped: the next one, a period later, says the same.
+/// dropped: the next one, a period later, says the same. Answers whether
+/// there was any lag to tell.
 ///
 /// # Safety
 ///
 /// `sys` must reach live kernel routines per the module ABI.
-unsafe fn emit_lag_signal(s: &ModuleState, sys: &SyscallTable, now: u64) {
+unsafe fn emit_lag_signal(s: &ModuleState, sys: &SyscallTable, now: u64) -> bool {
     if s.out_lag < 0 {
-        return;
+        return false;
     }
     let (mut replication, mut durability) = (0u64, 0u64);
     for slot in &s.slots[..s.active_slots as usize] {
@@ -1455,7 +1462,7 @@ unsafe fn emit_lag_signal(s: &ModuleState, sys: &SyscallTable, now: u64) {
         }
     }
     if replication == 0 && durability == 0 {
-        return;
+        return false;
     }
     let mut buf = [0u8; wire::LAG_SIGNAL_LEN];
     wire::encode_lag_signal(
@@ -1464,6 +1471,74 @@ unsafe fn emit_lag_signal(s: &ModuleState, sys: &SyscallTable, now: u64) {
         durability.min(u64::from(u32::MAX)) as u32,
     );
     wire_channels::channel_write_msg(sys, s.out_lag, wire::MSG_LAG_SIGNAL, &buf);
+    true
+}
+
+/// A mark over everything a step moves when it gets something done, in
+/// every hosted group: raft's own (`raft::wake::mark`), the applied and
+/// committed indexes, the replicator's inboxes and apply's queues to raft.
+fn progress_mark(s: &ModuleState) -> u64 {
+    let mut h = 0u64;
+    let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x0100_0000_01B3);
+    for sl in &s.slots[..s.active_slots as usize] {
+        mix(raft::wake::mark(&sl.raft));
+        mix(apply::applied_index(&sl.apply));
+        mix(commit::committed_index(&sl.commit));
+        mix(u64::from(sl.repl.inbox_ack.cursor()) << 16 | u64::from(sl.repl.inbox_snap_rx.cursor()));
+        mix(sl.apply.admin_out.used() as u64 | u64::from(sl.apply.probe_out_count) << 32);
+    }
+    h
+}
+
+/// Arm the next step: at once after a step that moved `progress_mark` from
+/// `before`, so what one component handed another is taken, or while a
+/// group holds work its next step takes; otherwise at the earliest of every
+/// group's timers (elections, heartbeats, quorum checks, forwarded and
+/// probed requests, replication retries, read timeouts, the commit line),
+/// the proposal stall clocks, the lag signal, the partition state round and
+/// the telemetry round.
+///
+/// # Safety
+///
+/// `sys` must reach live kernel routines per the module ABI.
+unsafe fn arm(s: &ModuleState, sys: &SyscallTable, now: u64, before: u64) {
+    let mut w = Wake::new(now);
+    w.again_if(progress_mark(s) != before);
+    for sl in &s.slots[..s.active_slots as usize] {
+        let applied = apply::applied_index(&sl.apply);
+        w.again_if(raft::wake::wants_step(&sl.raft, applied) || replicator::wants_step(&sl.repl));
+        for due in [
+            raft::wake::next_due(&sl.raft, now),
+            replicator::next_due(&sl.repl, now),
+            apply::next_due(&sl.apply, now),
+            Some(commit::heartbeat_at(&sl.commit)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            w.at(due);
+        }
+        let limit = slot_route::STALL_TIMEOUTS * raft::election_timeout_ms(&sl.raft);
+        for hold in &sl.holds {
+            if let Some(at) = hold.due_at(limit) {
+                w.ahead(at);
+            }
+        }
+    }
+    let limit = slot_route::STALL_TIMEOUTS * raft::election_timeout_ms(&s.slots[0].raft);
+    if let Some(at) = s.direct_hold.due_at(limit) {
+        w.ahead(at);
+    }
+    if s.lag_shown {
+        w.after(s.last_lag_ms, lag_shape::LAG_SIGNAL_PERIOD_MS);
+    }
+    if s.out_partition_state >= 0 {
+        w.at(s.state_clock.next_at());
+    }
+    if let Some(at) = s.ring.due_at(sys) {
+        w.at(at);
+    }
+    w.arm(sys);
 }
 
 /// The graph is stopping. Raft keeps running, so a vote or candidacy whose
@@ -1533,6 +1608,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
         let now = dev_millis(sys);
+        let before = progress_mark(s);
 
         // Dispatch table — see the module header for the ordering
         // contract.
@@ -1896,7 +1972,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         if now.wrapping_sub(s.last_lag_ms) >= lag_shape::LAG_SIGNAL_PERIOD_MS {
             s.last_lag_ms = now;
-            emit_lag_signal(s, sys, now);
+            s.lag_shown = emit_lag_signal(s, sys, now);
         }
 
         if s.out_partition_state >= 0 {
@@ -1916,6 +1992,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.slots[0].raft.meta_fs_step {
             StepReturn::Burst
         } else {
+            arm(s, sys, now, before);
             StepReturn::Continue
         }
     }

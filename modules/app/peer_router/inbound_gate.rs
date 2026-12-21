@@ -62,6 +62,17 @@ pub struct Gate {
     pub episodes: [u32; DESTS],
 }
 
+impl Gate {
+    /// When a held refusal turns to shedding: the earliest input refusing
+    /// and not yet shed, `SHED_AFTER_MS` after its refusal began.
+    pub fn shed_at(&self) -> Option<u64> {
+        (0..DESTS)
+            .filter(|&d| self.refusing[d] && !self.shedding[d])
+            .map(|d| self.since[d].saturating_add(SHED_AFTER_MS))
+            .min()
+    }
+}
+
 /// What to do with a record its input refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {

@@ -35,22 +35,12 @@ pub struct Flow {
     pub sample_period_ms: u16,
     last_sample_ms: u64,
 
-    /// Lag frames consumed (step effect; the periodic credit refill is
-    /// not work).
-    work: u32,
-
     msg_buf: [u8; 32],
-}
-
-/// Work done so far, for the step-effect report.
-pub fn work_count(f: &Flow) -> u32 {
-    f.work
 }
 
 pub unsafe fn init(f: &mut Flow) {
     f.in_lag = -1;
     f.out_credits = -1;
-    f.work = 0;
     f.lag = LagWindow::new();
     f.entry_credit_max = 4096;
     f.byte_credit_max = 64 * 1024;
@@ -85,7 +75,6 @@ pub unsafe fn step(f: &mut Flow, sys: &SyscallTable, now: u64) {
             else {
                 break;
             };
-            f.work = f.work.wrapping_add(1);
             if msg_type != wire::MSG_LAG_SIGNAL {
                 continue;
             }
@@ -107,6 +96,13 @@ pub unsafe fn step(f: &mut Flow, sys: &SyscallTable, now: u64) {
             publish_pool(f, sys, pool);
         }
     }
+}
+
+/// When the next sample is due: the controller samples and publishes
+/// credits on this clock.
+pub fn next_sample_at(f: &Flow) -> u64 {
+    f.last_sample_ms
+        .saturating_add(u64::from(f.sample_period_ms))
 }
 
 /// Publish the pool as an absolute grant.

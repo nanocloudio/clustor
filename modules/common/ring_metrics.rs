@@ -84,6 +84,27 @@ impl RingClock {
         })
     }
 
+    /// When this clock next has a group to report, on the module's
+    /// millisecond clock: at once while a round is under way, else when the
+    /// next round starts.
+    #[must_use]
+    pub const fn next_at(&self) -> u64 {
+        if self.running {
+            0
+        } else {
+            self.last_ms.saturating_add(self.interval_ms as u64)
+        }
+    }
+
+    /// [`next_at`](Self::next_at) while telemetry is collected; `None`
+    /// while nothing reads the ring, so no step is spent on it.
+    ///
+    /// # Safety
+    /// `sys` must be the valid table the kernel gave this module.
+    pub unsafe fn due_at(&self, sys: &SyscallTable) -> Option<u64> {
+        super::dev_telemetry_enabled(sys).then(|| self.next_at())
+    }
+
     /// [`due`](Self::due) without the kernel: the round's arithmetic.
     pub fn take(&mut self, now: u64, groups: usize) -> Option<usize> {
         if !self.running {

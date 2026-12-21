@@ -59,11 +59,14 @@ use fs_step::{later, Io};
 pub mod chan_seam;
 #[path = "../../common/ring_metrics.rs"]
 pub mod ring_metrics;
+#[path = "../../common/wake.rs"]
+pub mod wake;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
 pub mod wire_channels;
 use log_fmt::{log_field, log_field_i32};
+use wake::Wake;
 
 use fluxor_abi::contracts::storage::fs::caps;
 
@@ -302,6 +305,9 @@ struct ModuleState {
     rand_seeked: bool,
     /// The created file's name has been fenced (or the provider cannot).
     name_fenced: bool,
+    /// This step's I/O stopped on the provider's pending answer (`RETRY` or
+    /// `IN_PROGRESS`): the provider steps this module when it moves.
+    fs_wait: bool,
 
     // Run state
     phase: u8,
@@ -404,6 +410,7 @@ pub unsafe extern "C" fn module_new(
         s.rand_armed = false;
         s.rand_seeked = false;
         s.name_fenced = false;
+        s.fs_wait = false;
 
         s.ring = ring_metrics::RingClock::new();
         set_defaults(s);
@@ -486,6 +493,7 @@ unsafe fn fsync_timed(s: &mut ModuleState, sys: &SyscallTable) -> Option<i32> {
     }
     let rc = SysFs(sys).fsync(s.file);
     if later(rc) {
+        s.fs_wait = true;
         return None;
     }
     s.fs_pending = false;
@@ -531,6 +539,7 @@ unsafe fn sync_block(s: &mut ModuleState, sys: &SyscallTable) -> BlockStep {
         match io {
             Io::Later => {
                 s.write_again = s.write_again.saturating_add(1);
+                s.fs_wait = true;
                 return BlockStep::Later;
             }
             Io::Fail(rc) => {
@@ -615,6 +624,7 @@ unsafe fn probe_fs_caps(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     let rc = SysFs(sys).caps(&mut word);
     if later(rc) {
         // The volume is still attaching: never latched as "absent".
+        s.fs_wait = true;
         return false;
     }
     s.fs_caps = if rc == 0 { u32::from_le_bytes(word) } else { 0 };
@@ -642,6 +652,7 @@ unsafe fn fence_submit(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     let rc = SysFs(sys).fsync_submit(s.file, &mut tb);
     if later(rc) {
         s.fence_again = s.fence_again.saturating_add(1);
+        s.fs_wait = true;
         return false;
     }
     if rc != 0 {
@@ -655,6 +666,8 @@ unsafe fn fence_submit(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     s.fence_count += 1;
     s.fences_submitted = s.fences_submitted.saturating_add(1);
     s.since_fsync = 0;
+    // The new fence is polled next step, which makes this module its waiter.
+    s.fs_wait = false;
     true
 }
 
@@ -686,9 +699,12 @@ unsafe fn step_seq_async(s: &mut ModuleState, sys: &SyscallTable, step_t0: u64) 
     while s.fence_count > 0 {
         let head = s.fence_head as usize % FENCE_RING_MAX;
         let rc = SysFs(sys).fsync_poll(s.file, s.fence_tickets[head]);
-        if rc == 1 || later(rc) {
+        if later(rc) {
+            // Oldest still in flight; nothing newer can be done. The
+            // provider steps this module when it lands.
+            s.fs_wait = true;
             break;
-        } // oldest still in flight; nothing newer can be done
+        }
         if rc != 0 {
             s.io_errors = s.io_errors.saturating_add(1);
             bench_abort(s, sys, b"[nvbench] FAIL fence poll rc=", rc);
@@ -724,8 +740,10 @@ unsafe fn step_seq_async(s: &mut ModuleState, sys: &SyscallTable, step_t0: u64) 
         let w = SysFs(sys).write(WriteOp::Async, s.file, &s.data_buf[off..off + rem]);
         if later(w) || w == 0 {
             s.write_again = s.write_again.saturating_add(1);
+            s.fs_wait = true;
             break;
         }
+        s.fs_wait = false;
         if w < 0 {
             s.io_errors = s.io_errors.saturating_add(1);
             bench_abort(s, sys, b"[nvbench] FAIL write async rc=", w);
@@ -830,8 +848,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let step_t0 = dev_micros(sys);
 
         // Liveness: proves the (input-less) bench is actually being stepped
-        // each tick on bare metal — i.e. that module_deferred_ready() took.
-        // A flat `steps` across boots means the deferred_ready race lost.
+        // on bare metal — i.e. that module_deferred_ready() took. A flat
+        // `steps` across boots means the deferred_ready race lost.
         s.steps = s.steps.wrapping_add(1);
 
         // Generator readiness (one-shot). `module_deferred_ready()` exempts us
@@ -848,6 +866,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 s.step_budget_us = derived_step_budget_us(sys);
             }
             heartbeat(s, sys);
+            arm(s, sys);
             return StepReturn::Ready; // StepOutcome::Ready
         }
 
@@ -858,13 +877,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // emitting during the wait, so liveness stays observable.
         if (dev_millis(sys) as u32) < s.start_delay_ms {
             heartbeat(s, sys);
+            arm(s, sys);
             return StepReturn::Continue;
         }
 
-        // The I/O phases move blocks every step they reach here, and a
-        // phase change is progress; the early returns above and below are
-        // waits and retries, which are not.
-        let phase_before = s.phase;
+        s.fs_wait = false;
         match s.phase {
             PH_OPEN => {
                 // One-shot: the last bracket line before silence localises a
@@ -886,6 +903,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 if s.file < 0 {
                     s.file = SysFs(sys).open_create(&path[..path.len()]);
                     s.last_open_rc = s.file;
+                    s.fs_wait = later(s.file);
                 }
                 if s.file < 0 {
                     // answer::RETRY means the FS provider (fat32 on bare metal) is
@@ -919,8 +937,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     // queue-depth-1 latency number as a pipelined-bandwidth
                     // one, which is the mislabelling this tier exists to end.
                     if !probe_fs_caps(s, sys) {
-                        // Asked again next step, on the same descriptor.
+                        // Asked again when the provider moves, on the same
+                        // descriptor.
                         heartbeat(s, sys);
+                        arm(s, sys);
                         return StepReturn::Continue;
                     }
                     if !s.name_fenced {
@@ -933,14 +953,18 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         } else {
                             let rc = SysFs(sys).fsync_name(&path[..path.len()]);
                             if later(rc) {
-                                // The same fence is asked again next step.
+                                // The same fence is asked again when the
+                                // provider moves.
+                                s.fs_wait = true;
                                 heartbeat(s, sys);
+                                arm(s, sys);
                                 return StepReturn::Continue;
                             }
                             if rc != 0 {
                                 s.io_errors = s.io_errors.saturating_add(1);
                                 bench_abort(s, sys, b"[nvbench] FAIL name fence rc=", rc);
                                 heartbeat(s, sys);
+                                arm(s, sys);
                                 return StepReturn::Continue;
                             }
                             s.name_fenced = true;
@@ -1020,7 +1044,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     if !s.rand_seeked {
                         let src = SysFs(sys).seek(s.file, u64::from(s.rand_off));
                         if later(src) {
-                            break; // the same block's seek is asked again
+                            // The same block's seek is asked again when the
+                            // provider moves.
+                            s.fs_wait = true;
+                            break;
                         }
                         // Success is any non-negative rc: providers may
                         // return the resulting absolute offset.
@@ -1090,10 +1117,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     let rfile = SysFs(sys).open(&path[..path.len()]);
                     s.last_open_rc = rfile;
                     if later(rfile) {
-                        // Provider not ready — retry next step (don't arm).
+                        // Provider not ready — retry when it moves (don't
+                        // arm the cursor).
                         s.open_retries += 1;
                         if s.open_retries < s.open_retry_max {
+                            s.fs_wait = true;
                             heartbeat(s, sys);
+                            arm(s, sys);
                             return StepReturn::Continue;
                         }
                         // Fall through to fail on persistent answer::RETRY.
@@ -1118,6 +1148,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         // so the open's directory walk and the first read chunk
                         // don't share one step's deadline.
                         heartbeat(s, sys);
+                        arm(s, sys);
                         return StepReturn::Continue;
                     }
                 }
@@ -1129,7 +1160,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         let n = SysFs(sys).read(s.file, &mut s.vbuf[..512]);
                         if later(n) {
                             // Not cached yet: the read resumes at the same
-                            // offset next step. Never a verify failure.
+                            // offset when the provider moves. Never a verify
+                            // failure.
+                            s.fs_wait = true;
                             break;
                         }
                         if n <= 0 {
@@ -1197,12 +1230,33 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             _ => {}
         }
 
-        if matches!(phase_before, PH_SEQ | PH_RAND | PH_VERIFY) || s.phase != phase_before {
-            dev_report_step_effect(sys, step_effect::WORK_DONE);
-        }
         heartbeat(s, sys);
+        arm(s, sys);
         StepReturn::Continue
     }
+}
+
+/// Arm the next step. A run under way is stepped again at once unless its
+/// I/O waits on the provider, which steps it when it moves. The heartbeat
+/// line is this module's output — the rig reads the run's results off it,
+/// re-emitted after the run — so its clock runs whether or not telemetry is
+/// collected.
+///
+/// # Safety
+/// `sys` must be a live syscall table.
+unsafe fn arm(s: &ModuleState, sys: &SyscallTable) {
+    let now = dev_millis(sys);
+    let mut w = Wake::new(now);
+    w.after(s.last_heartbeat_ms, HEARTBEAT_INTERVAL_MS);
+    if (now as u32) < s.start_delay_ms {
+        w.at(u64::from(s.start_delay_ms));
+    } else {
+        w.again_if(!matches!(s.phase, PH_DONE | PH_NOFS) && !s.fs_wait);
+    }
+    if let Some(at) = s.ring.due_at(sys) {
+        w.at(at);
+    }
+    w.arm(sys);
 }
 
 /// Readings in [`samples`].

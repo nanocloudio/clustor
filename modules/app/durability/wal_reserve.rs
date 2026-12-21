@@ -154,6 +154,30 @@ pub unsafe fn space_step(
     trigger
 }
 
+/// The earliest time the reserve's step has timed work: the snapshot
+/// re-trigger while the disk is full, the remake after a release, or the
+/// retry after a failed attempt. `None` while nothing waits on the clock.
+#[must_use]
+pub fn next_due(s: &Wal, now: u64) -> Option<u64> {
+    let r = &s.reserve;
+    let full = s.no_space || s.space_hold;
+    let trigger = full.then(|| r.trigger_ms.saturating_add(TRIGGER_MS));
+    let remake = (s.space_hold && !busy(r) && !r.present)
+        .then(|| r.released_ms.saturating_add(REMAKE_AFTER_MS));
+    let retry = (!r.disabled && !busy(r)).then_some(r.next_try_ms);
+    [trigger, remake, retry]
+        .into_iter()
+        .flatten()
+        .filter(|&t| t > now)
+        .min()
+}
+
+/// A mark over the reserve's progress, for the WAL's (`wal_wake::mark`).
+#[must_use]
+pub fn mark(r: &Reserve) -> u64 {
+    u64::from(r.phase) | u64::from(r.present) << 8 | u64::from(r.size) << 16
+}
+
 /// The size the reserve should have, given the last snapshot's body.
 pub fn target(param: u32, last_snapshot_bytes: u32) -> u32 {
     param

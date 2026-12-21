@@ -118,6 +118,13 @@ impl Inbox {
         self.count == 0
     }
 
+    /// Where the queue stands: differs after any push or pop short of a
+    /// whole ring's worth of both, so a caller can tell whether a pass
+    /// moved it.
+    pub fn cursor(&self) -> u16 {
+        (u16::from(self.head) << 8) | u16::from(self.count)
+    }
+
     /// True when this inbox can take another frame. The engine checks
     /// this BEFORE consuming from the channel, so a frame is never read
     /// and then dropped — the same gate-before-consume discipline

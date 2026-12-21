@@ -38,6 +38,8 @@ pub mod chan_seam;
 pub mod core_front;
 #[path = "../../common/ring_metrics.rs"]
 pub mod ring_metrics;
+#[path = "../../common/wake.rs"]
+pub mod wake;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 #[path = "../../common/wire_channels.rs"]
@@ -46,6 +48,7 @@ pub mod wire_channels;
 use core_front::{
     refusal_answer, FrontCore, FrontRefusal, FRONT_CMD_MAX, FRONT_REPLY_MAX, NS_AT, NS_OP, NS_RS,
 };
+use wake::Wake;
 
 fluxor_rt::define_params! {
     ModuleState;
@@ -193,16 +196,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let sys = &*s.syscalls;
         let now = dev_millis(sys);
 
-        // Any frame consumed or sent: the step's effect for the pacer.
-        let mut worked = false;
-
         // 1) Replies: a held one first, then the directory's port, each
         //    of ours handed back under the consumer's id.
         if s.held_len > 0 {
             let n = usize::from(s.held_len);
             if wire_channels::channel_write_msg(sys, s.out_answer, s.held_msg, &s.held[..n]) > 0 {
                 s.held_len = 0;
-                worked = true;
             }
         }
         let mut k = 0;
@@ -211,7 +210,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let Some((msg, plen)) = wire_channels::next_msg(sys, s.in_directory, &mut s.buf) else {
                 break;
             };
-            worked = true;
             let plen = usize::from(plen);
             let Some(a) = s.front.reply(msg, &s.buf[..plen], now) else {
                 continue;
@@ -233,7 +231,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let Some((msg, plen)) = wire_channels::next_msg(sys, s.in_request, &mut s.buf) else {
                 break;
             };
-            worked = true;
             let plen = usize::from(plen);
             if plen < 8 {
                 // No request id to answer under.
@@ -266,6 +263,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // 3) What is due on the directory's port: new requests and
         //    resends, while it has room.
         let mut k = 0;
+        let mut refused = false;
         while k < 8 {
             k += 1;
             let mut frame = [0u8; 8 + FRONT_CMD_MAX];
@@ -278,18 +276,30 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 None => break,
             };
             if wire_channels::channel_write_msg(sys, s.out_directory, msg, &frame[..n]) <= 0 {
+                refused = true;
                 break;
             }
             s.front.sent(slot, now);
-            worked = true;
         }
 
         if let Some(report) = s.ring.due(sys, now, 1) {
             report.run(sys, 0, ring_metrics::NODE, &samples(&s.front));
         }
-        if worked {
-            dev_report_step_effect(sys, step_effect::WORK_DONE);
+
+        // The next resend, and the next metrics round. A send the directory
+        // port refused waits for that port to drain, not for the clock.
+        let mut w = Wake::new(now);
+        if let Some(at) = s.front.next_due_at() {
+            if refused {
+                w.ahead(at);
+            } else {
+                w.at(at);
+            }
         }
+        if let Some(at) = s.ring.due_at(sys) {
+            w.at(at);
+        }
+        w.arm(sys);
         StepReturn::Continue
     }
 }

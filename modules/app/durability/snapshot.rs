@@ -145,11 +145,10 @@ const MAX_CHUNK_BODY: usize = wire::APP_SNAPSHOT_CHUNK_BODY;
 /// How long a capture may go without a chunk landing before it is given
 /// up: long enough for a worker busy draining a commit batch, short
 /// enough that a wedged partition costs the others waiting their turn
-/// little. Time the disk takes over a chunk is not counted.
+/// little. Time the disk takes over a chunk is not counted, and a body
+/// already waiting when the step runs is taken (the app's ports are read
+/// ahead of this component) before the wait is judged.
 const APP_CAPTURE_IDLE_MS: u64 = 2000;
-/// The fewest steps that idle time spans, so a host that stalled the
-/// whole process does not read as a silent app.
-const APP_CAPTURE_IDLE_STEPS: u32 = 64;
 /// How long an install may go without a chunk before its file is given
 /// up: the leader re-sends from the start, and until then the write
 /// stream would be closed to captures.
@@ -373,7 +372,6 @@ pub struct Snapshot {
     /// When the capture last moved, and the steps since — bounds the wait
     /// so a wedged or silent app can't block snapshotting forever.
     capture_seen_ms: u64,
-    capture_idle_steps: u32,
     /// Frames from the app that answer no capture or transfer under way.
     app_frames_stale: u32,
     /// The last local snapshot has still to be told to consensus, and to
@@ -697,7 +695,6 @@ pub unsafe fn init(s: &mut Snapshot) {
     s.app_capture_pending = false;
     s.capture_id = 0;
     s.capture_seen_ms = 0;
-    s.capture_idle_steps = 0;
     s.app_frames_stale = 0;
     s.installed_owed = false;
     s.durable_owed = false;
@@ -1549,4 +1546,55 @@ unsafe fn flush_owed(s: &mut Snapshot, sys: &SyscallTable) {
             s.durable_owed = false;
         }
     }
+}
+
+/// The earliest time this component's step has timed work: a transfer or
+/// an install whose stream stopped given up, a capture the app went silent
+/// on dropped, a hand-off whose acknowledgement never came failed, or a
+/// transfer's retention hold ended. `None` while nothing waits on the
+/// clock.
+#[must_use]
+pub fn next_due(s: &Snapshot, now: u64) -> Option<u64> {
+    let stall = export_active(s).then(|| s.xfer_seen_ms.saturating_add(XFER_STALL_MS + 1));
+    let install = (s.in_import >= 0 && s.in_progress_active && s.install_had_fs)
+        .then(|| s.in_progress_seen_ms.saturating_add(INSTALL_IDLE_MS + 1));
+    let capture = s
+        .app_capture_pending
+        .then(|| s.capture_seen_ms.saturating_add(APP_CAPTURE_IDLE_MS + 1));
+    let ack = (s.rs_phase == RS_AWAIT_ACK).then(|| s.rs_wait_ms.saturating_add(RS_ACK_MS + 1));
+    let hold = (s.xfer_phase == XFER_IDLE).then_some(s.xfer_floor_until_ms);
+    [stall, install, capture, ack, hold]
+        .into_iter()
+        .flatten()
+        .filter(|&t| t > now)
+        .min()
+}
+
+/// A mark over what a step moves when it gets something done: every
+/// phase machine, the transfer, install and hand-off offsets, the capture
+/// under way and both inboxes' positions.
+#[must_use]
+pub fn mark(s: &Snapshot) -> u64 {
+    let mut h = u64::from(s.boot_phase)
+        | u64::from(s.w_phase) << 8
+        | u64::from(s.p_phase) << 16
+        | u64::from(s.ul_phase) << 24
+        | u64::from(s.bl_phase) << 32
+        | u64::from(s.rs_phase) << 40
+        | u64::from(s.xfer_phase) << 48;
+    let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x0100_0000_01B3);
+    mix(u64::from(s.w_moved) << 32 | u64::from(s.wq_moved));
+    mix(u64::from(s.bl_consumed) << 32 | u64::from(s.xfer_held_len));
+    mix(s.rs_off);
+    mix(s.xfer_expect_off);
+    mix(s.in_progress_offset);
+    mix(u64::from(s.capture_id) << 1 | u64::from(s.app_capture_pending));
+    mix(u64::from(s.snapshots_taken) << 32 | u64::from(s.chunks_imported));
+    mix(u64::from(s.installed_owed)
+        | u64::from(s.durable_owed) << 1
+        | u64::from(s.pi_signal_owed) << 2
+        | u64::from(s.capture_wanted) << 3
+        | u64::from(s.xfer_wanted) << 4);
+    mix(u64::from(s.inbox_import.cursor()) << 16 | u64::from(s.inbox_install_req.cursor()));
+    h
 }
